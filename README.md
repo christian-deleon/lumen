@@ -9,12 +9,26 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 - **Multi-tier inline ghost autosuggestions** ranked by **frecency** (frequency + recency): checks history and persisted usage stats first, then falls back to installed commands/aliases/builtins, subcommands (built-in CLI catalog, learned subcommands, and local `justfile`/`Makefile` targets), and local file/directory paths (`→`, `End`, or `Ctrl+F` accepts the full suggestion; `Alt+→`, `Ctrl+→`, or `Alt+F` accepts the next word).
 - **Live syntax highlighting** for valid vs. unknown commands (builtins, functions, aliases, keywords, and `$PATH` executables), quoted strings, flags, operators, variables, `LS_COLORS` file paths, and matching brackets under the cursor.
 - **`fzf`-powered `Tab` completion** when multiple candidates match (single matches still complete inline with zero subprocess overhead; automatically falls back to standard Readline columns when `fzf` is absent).
+- **Subcommand-tree fuzzy finder (`Shift+Tab`)** that discovers and caches multi-level subcommand combinations (plus their `--help` descriptions) for the command on your line, lets you fuzzy-search across commands and descriptions in any order via `fzf`, and pastes the chosen command cleanly onto your prompt.
 - **Prefix-aware `↑` / `↓` history navigation** that filters history to what you have already typed on the current line.
 - **Quick `sudo` toggle (`Alt+S`)** that adds or removes `sudo ` without losing your cursor position.
 - **Alias expansion with dim preview (`Enter` or `Alt+E`)** that expands shell aliases into the full command on `Enter` (so scrollback and `~/.bash_history` record the real command) or in place without executing via `Alt+E`, automatically skips self-wrapping aliases (like `mkdir='mkdir -pv'`), and shows a subtle `→ <expansion>` preview while typing.
 - **Dot-path expansion & mid-line abbreviations (`Enter` or `Alt+E`)**: turns `...` into `../..`, `....` into `../../..`, and expands any custom mid-line abbreviations configured in `config.toml` (e.g., `L` → `| less`, `J` → `| jq`).
 - **Alias reminder** on execution when a shorter shell alias exists for the command you just typed (automatically skipped when the command was just expanded from an alias).
 - **Fast native history deduplication (`lumen dedup-history`)** that collapses duplicate `~/.bash_history` entries while preserving timestamps and `HISTIGNORE` rules.
+
+## Keybindings
+
+| Keybinding | Action |
+|---|---|
+| `→` / `End` / `Ctrl+F` | Accept full inline ghost autosuggestion (at end of line) |
+| `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of inline ghost autosuggestion (at end of line) |
+| `Tab` | Single-step completion (`fzf` picker when multiple candidates match) |
+| `Shift+Tab` | Fuzzy-search all multi-level subcommand combinations for the current command (`fzf`, cached `--help` discovery + built-in catalog) |
+| `↑` / `↓` | Prefix-filtered history navigation |
+| `Alt+S` | Toggle `sudo ` at the start of the line without losing cursor position |
+| `Alt+E` | Expand aliases, dot-paths (`...`), and abbreviations in place without executing |
+| `Enter` | Expand configured aliases, dot-paths, and abbreviations, then execute |
 
 ## Installation
 
@@ -65,6 +79,7 @@ highlight = true
 suggest = true
 frecency = true
 fzf_tab = true
+subcommand_tree = true
 history_search = true
 sudo_toggle = true
 alias_remind = true
@@ -85,7 +100,7 @@ enabled = true
 # G = "| grep"
 ```
 
-Environment variables (`LUMEN_GHOST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_HISTORY_SEARCH`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
+Environment variables (`LUMEN_GHOST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_SUBCOMMAND_TREE`, `LUMEN_HISTORY_SEARCH`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
 
 ## License
 

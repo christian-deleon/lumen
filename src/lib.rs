@@ -11,3 +11,4 @@ pub mod render;
 pub mod stats;
 pub mod subcommands;
 pub mod suggest;
+pub mod tree;

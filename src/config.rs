@@ -22,6 +22,7 @@ pub struct FeaturesConfig {
     pub suggest: bool,
     pub frecency: bool,
     pub fzf_tab: bool,
+    pub subcommand_tree: bool,
     pub history_search: bool,
     pub sudo_toggle: bool,
     pub alias_remind: bool,
@@ -34,6 +35,7 @@ impl Default for FeaturesConfig {
             suggest: true,
             frecency: true,
             fzf_tab: true,
+            subcommand_tree: true,
             history_search: true,
             sudo_toggle: true,
             alias_remind: true,
@@ -134,6 +136,7 @@ where
     apply("LUMEN_GHOST", &mut cfg.features.suggest);
     apply("LUMEN_FRECENCY", &mut cfg.features.frecency);
     apply("LUMEN_FZF_TAB", &mut cfg.features.fzf_tab);
+    apply("LUMEN_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
     apply("LUMEN_HISTORY_SEARCH", &mut cfg.features.history_search);
     apply("LUMEN_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
     apply("LUMEN_ALIAS_TIP", &mut cfg.features.alias_remind);

@@ -25,6 +25,10 @@ use crate::history::dedup_history_file;
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
 use crate::stats::{StatsStore, default_stats_path, now_epoch};
 use crate::suggest::{PrefixSearch, SuggestContext, next_suggestion_word, suggest_ghost};
+use crate::tree::{
+    TreeEntry, cache_file_path, deserialize_tree_cache, extract_picked_command, format_fzf_lines,
+    merge_tree_entries, parse_tree_line, serialize_tree_cache, walk_command_tree,
+};
 
 const BUILTIN_ENABLED: c_int = 0x01;
 const EXECUTION_SUCCESS: c_int = 0;
@@ -395,6 +399,8 @@ fn cmd_init() -> c_int {
         // Alt+S quick sudo toggle; Alt+E in-place alias/dot-path/abbreviation expansion.
         (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
         (sym.rl_bind_keyseq)(c"\x1be".as_ptr(), on_expand_line);
+        // Shift+Tab fuzzy-searches the full multi-level subcommand tree for the current command.
+        (sym.rl_bind_keyseq)(c"\x1b[Z".as_ptr(), on_subcommand_tree);
         // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
         // across Tab presses and clobbers fzf's inserted selection on chained Tabs).
         if cfg.features.fzf_tab {
@@ -453,7 +459,7 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, config={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -463,6 +469,7 @@ fn cmd_status() -> c_int {
         stats_count,
         cfg.features.highlight,
         cfg.features.fzf_tab,
+        cfg.features.subcommand_tree,
         cfg.features.alias_remind,
         cfg.alias_expand.enabled,
         cfg.alias_expand.preview,
@@ -998,6 +1005,271 @@ unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_int {
         0
     }))
     .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !current_effective_config().features.subcommand_tree || !has_fzf() {
+            return 0;
+        }
+        let Some((line, _)) = current_buffer(sym) else {
+            return 0;
+        };
+        let live_aliases = collect_aliases_map(sym);
+        let Some(query) = parse_tree_line(&line, &live_aliases) else {
+            return 0;
+        };
+
+        let state_dir = {
+            let st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stats_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        };
+        let discovered =
+            load_or_crawl_tree(&query.resolved_cmd, &query.alias_args, state_dir.as_deref());
+        let cwd = std::env::current_dir().ok();
+        let entries = merge_tree_entries(
+            discovered,
+            &query.resolved_cmd,
+            &query.alias_args,
+            cwd.as_deref(),
+        );
+        if entries.is_empty() {
+            return 0;
+        }
+
+        let lines = format_fzf_lines(&query.display_cmd, &entries);
+
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = true;
+        }
+        on_redisplay();
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = false;
+        }
+
+        let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
+        deprep();
+
+        let chosen = run_fzf_tree_picker(&lines, &query.initial_query);
+
+        let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
+        prep(1);
+
+        if let Some(choice) = chosen {
+            let picked = extract_picked_command(&choice);
+            let new_line = format!("{}{} ", query.leading_prefix, picked);
+            if let Ok(c_line) = CString::new(new_line.as_str()) {
+                (sym.rl_replace_line)(c_line.as_ptr(), 0);
+                *sym.rl_point = *sym.rl_end;
+                let mut st = state()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.last_ghost.clear();
+                st.prefix_search.reset();
+            }
+        }
+
+        let _ = (sym.rl_on_new_line)();
+        let _ = (sym.rl_forced_update_display)();
+        0
+    }))
+    .unwrap_or(0)
+}
+
+fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
+    let candidate = if cmd.contains('/') {
+        PathBuf::from(cmd)
+    } else {
+        let path_var = shell_var(c"PATH")?;
+        std::env::split_paths(&path_var)
+            .map(|dir| dir.join(cmd))
+            .find(|p| p.is_file())?
+    };
+    let meta = fs::metadata(&candidate).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some((mtime, meta.len()))
+}
+
+fn load_or_crawl_tree(
+    resolved_cmd: &str,
+    alias_args: &[String],
+    state_dir: Option<&Path>,
+) -> Vec<TreeEntry> {
+    let Some((mtime, size)) = resolve_binary_meta(resolved_cmd) else {
+        return Vec::new();
+    };
+    let cache_path = state_dir.map(|dir| cache_file_path(dir, resolved_cmd, alias_args));
+
+    if let Some(ref path) = cache_path
+        && let Ok(raw) = fs::read_to_string(path)
+        && let Some(cached) = deserialize_tree_cache(&raw, mtime, size)
+    {
+        return cached;
+    }
+
+    let mut root_args: Vec<&str> = Vec::with_capacity(1 + alias_args.len());
+    root_args.push(resolved_cmd);
+    for arg in alias_args {
+        root_args.push(arg.as_str());
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let discovered = walk_command_tree(&root_args, 3, 45, |args| {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        run_help_probe(args, deadline)
+    });
+
+    if let Some(ref path) = cache_path
+        && let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let payload = serialize_tree_cache(mtime, size, &discovered);
+        let tmp = path.with_extension("tsv.tmp");
+        if fs::write(&tmp, payload).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+
+    discovered
+}
+
+fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
+    let (cmd, rest) = args.split_first()?;
+    let mut child = Command::new(cmd)
+        .args(rest)
+        .arg("--help")
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let per_call_deadline = (Instant::now() + Duration::from_millis(400)).min(overall_deadline);
+    let mut stdout_buf = String::new();
+    let mut stderr_buf = String::new();
+
+    std::thread::scope(|scope| {
+        let out_handle = child.stdout.take().map(|mut s| {
+            scope.spawn(move || {
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                buf
+            })
+        });
+        let err_handle = child.stderr.take().map(|mut s| {
+            scope.spawn(move || {
+                let mut buf = String::new();
+                let _ = s.read_to_string(&mut buf);
+                buf
+            })
+        });
+
+        // Exited, reaped by Bash's SIGCHLD handler (ECHILD), or wait error all exit the loop.
+        while let Ok(None) = child.try_wait() {
+            if Instant::now() >= per_call_deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        if let Some(h) = out_handle
+            && let Ok(s) = h.join()
+        {
+            stdout_buf = s;
+        }
+        if let Some(h) = err_handle
+            && let Ok(s) = h.join()
+        {
+            stderr_buf = s;
+        }
+    });
+
+    if !stdout_buf.trim().is_empty() {
+        Some(stdout_buf)
+    } else if !stderr_buf.trim().is_empty() {
+        Some(stderr_buf)
+    } else {
+        None
+    }
+}
+
+fn run_fzf_tree_picker(candidates: &[String], initial_query: &str) -> Option<String> {
+    let tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let mut cmd = Command::new("fzf");
+    cmd.args([
+        "--read0",
+        "--ansi",
+        "--delimiter=\t",
+        "--with-nth=1,2",
+        "--height=~15",
+        "--layout=reverse",
+        "--cycle",
+        "--no-sort",
+        "--exit-0",
+        "--prompt=❯ ",
+    ]);
+    if !initial_query.is_empty() {
+        cmd.arg(format!("--query={initial_query}"));
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(tty))
+        .spawn()
+        .ok()?;
+
+    let mut out = String::new();
+    std::thread::scope(|scope| {
+        if let Some(mut stdin) = child.stdin.take() {
+            scope.spawn(move || {
+                for item in candidates {
+                    if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+    });
+    match child.wait() {
+        Ok(status) if !status.success() => return None,
+        Ok(_) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(_) => return None,
+    }
+    let picked = out.trim_end_matches(['\r', '\n']);
+    (!picked.is_empty()).then(|| picked.to_string())
 }
 
 unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
