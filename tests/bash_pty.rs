@@ -206,6 +206,7 @@ fn interactive_bash_loads_lumen_and_exercises_ghost_prefix_and_alias_tip() {
         &mut transcript,
         "alias: ehw='echo hello_world_alias'",
     );
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
 
     for forbidden in ["\x1b[>c", "\x1b[c", "\x1b[6n", "\x1bPtmux;"] {
         assert!(
@@ -215,5 +216,7 @@ fn interactive_bash_loads_lumen_and_exercises_ghost_prefix_and_alias_tip() {
     }
 
     let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
     let _ = child.wait();
 }
