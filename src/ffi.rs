@@ -1106,9 +1106,13 @@ fn run_fzf_picker(candidates: &[String]) -> Option<String> {
             let _ = stdout.read_to_string(&mut out);
         }
     });
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
+    match child.wait() {
+        Ok(status) if !status.success() => return None,
+        Ok(_) => {}
+        // Bash's SIGCHLD handler can reap fzf before waitpid runs (ECHILD).
+        // fzf only writes to stdout on acceptance (empty on Esc / Ctrl+C).
+        Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(_) => return None,
     }
     let picked = out.trim_end_matches(['\r', '\n']);
     (!picked.is_empty()).then(|| picked.to_string())
