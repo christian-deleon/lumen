@@ -116,7 +116,7 @@ fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::proces
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
-            #[allow(clippy::unnecessary_cast)]
+            #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
             let tiocsctty = libc::TIOCSCTTY as _;
             if libc::ioctl(slave_fd, tiocsctty, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
