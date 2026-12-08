@@ -1,2 +1,9 @@
+[test-groups.pty]
+max-threads = 1
+
 [profile.default]
 slow-timeout = { period = "15s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = "binary(bash_pty)"
+test-group = "pty"

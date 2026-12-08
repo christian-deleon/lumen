@@ -7,7 +7,6 @@ authors = ["Christian De Leon <christian@deleon.me>"]
 license = "MIT"
 description = "Fast native Bash line-editor plugin: ghost autosuggestions, syntax highlighting, prefix history search, and fzf Tab completion"
 repository = "https://github.com/christian-deleon/lumen"
-homepage = "https://github.com/christian-deleon/lumen"
 readme = "README.md"
 keywords = ["bash", "readline", "autosuggestions", "syntax-highlighting", "shell"]
 categories = ["command-line-utilities"]
