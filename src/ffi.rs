@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::io::{Read, Write};
@@ -21,7 +21,8 @@ use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::highlight::{HighlightEnv, LsColors, highlight_line};
 use crate::history::dedup_history_file;
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
-use crate::suggest::{PrefixSearch, ghost_suffix, next_suggestion_word};
+use crate::stats::{StatsStore, default_stats_path, now_epoch};
+use crate::suggest::{PrefixSearch, SuggestContext, next_suggestion_word, suggest_ghost};
 
 const BUILTIN_ENABLED: c_int = 0x01;
 const EXECUTION_SUCCESS: c_int = 0;
@@ -143,6 +144,13 @@ struct Symbols {
 unsafe impl Send for Symbols {}
 unsafe impl Sync for Symbols {}
 
+const BASH_BUILTINS: &[&str] = &[
+    "alias", "bg", "bind", "builtin", "cd", "command", "compgen", "complete", "declare", "dirs",
+    "disown", "echo", "enable", "eval", "exec", "exit", "export", "fg", "hash", "help", "history",
+    "jobs", "kill", "local", "popd", "printf", "pushd", "pwd", "read", "readonly", "return", "set",
+    "shopt", "source", "trap", "type", "ulimit", "umask", "unalias", "unset", "wait",
+];
+
 struct RuntimeState {
     attached: bool,
     suppress_ghost: bool,
@@ -151,8 +159,13 @@ struct RuntimeState {
     cached_path_raw: String,
     cached_path_at: Option<Instant>,
     path_bins: HashSet<String>,
+    all_commands: HashSet<String>,
+    aliases_map: HashMap<String, String>,
     cached_ls_raw: String,
     ls_colors: LsColors,
+    stats: StatsStore,
+    stats_path: Option<PathBuf>,
+    stats_seeded: bool,
 }
 
 impl Default for RuntimeState {
@@ -165,8 +178,13 @@ impl Default for RuntimeState {
             cached_path_raw: String::new(),
             cached_path_at: None,
             path_bins: HashSet::new(),
+            all_commands: HashSet::new(),
+            aliases_map: HashMap::new(),
             cached_ls_raw: String::new(),
             ls_colors: LsColors::default(),
+            stats: StatsStore::new(),
+            stats_path: None,
+            stats_seeded: false,
         }
     }
 }
@@ -360,19 +378,37 @@ fn cmd_init() -> c_int {
     }
 
     refresh_caches(sym, &mut st, true);
+
+    let lumen_state_dir = shell_var(c"LUMEN_STATE_DIR");
+    let xdg_state_home = shell_var(c"XDG_STATE_HOME");
+    let home = shell_var(c"HOME");
+    st.stats_path = default_stats_path(
+        lumen_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+    );
+    if let Some(ref path) = st.stats_path {
+        st.stats = StatsStore::load_file(path);
+    }
+    st.stats_seeded = st.stats.total_entries() > 0;
+
     st.attached = true;
     EXECUTION_SUCCESS
 }
 
 fn cmd_status() -> c_int {
-    let attached = state().lock().is_ok_and(|s| s.attached);
+    let (attached, stats_count) = state()
+        .lock()
+        .map_or((false, 0), |s| (s.attached, s.stats.total_entries()));
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, ghost={}, highlight={}, fzf_tab={}, alias_tip={})",
+        "lumen {} (symbols={}, attached={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, alias_tip={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
         flag_enabled(c"LUMEN_GHOST"),
+        flag_enabled(c"LUMEN_FRECENCY"),
+        stats_count,
         flag_enabled(c"LUMEN_HIGHLIGHT"),
         flag_enabled(c"LUMEN_FZF_TAB"),
         flag_enabled(c"LUMEN_ALIAS_TIP"),
@@ -440,6 +476,17 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
         st.cached_path_raw = path_raw;
         st.cached_path_at = Some(Instant::now());
         st.path_bins = bins;
+
+        let aliases_map = unsafe { collect_aliases_map(sym) };
+        let mut all_commands = st.path_bins.clone();
+        for &builtin in BASH_BUILTINS {
+            all_commands.insert(builtin.to_string());
+        }
+        for alias_name in aliases_map.keys() {
+            all_commands.insert(alias_name.clone());
+        }
+        st.aliases_map = aliases_map;
+        st.all_commands = all_commands;
     }
 
     let ls_raw = unsafe {
@@ -540,6 +587,7 @@ unsafe fn collect_history(sym: &Symbols) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "C" fn on_redisplay() {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
@@ -574,23 +622,36 @@ unsafe extern "C" fn on_redisplay() {
             refresh_caches(sym, &mut st, false);
 
             let want_ghost = !st.suppress_ghost && flag_enabled(c"LUMEN_GHOST");
+            let want_frecency = flag_enabled(c"LUMEN_FRECENCY");
             let want_hl = flag_enabled(c"LUMEN_HIGHLIGHT");
+            let home = shell_var(c"HOME");
 
-            let history = if want_ghost && !line.is_empty() && cursor_byte == line.len() {
-                collect_history(sym)
-            } else {
-                Vec::new()
-            };
-            let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
-            let ghost_opt = if want_ghost {
-                ghost_suffix(&line, cursor_byte, &hist_refs).map(str::to_string)
+            let ghost_opt = if want_ghost && !line.is_empty() && cursor_byte == line.len() {
+                let history = collect_history(sym);
+                let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+                let now = now_epoch();
+                if want_frecency && !st.stats_seeded && !hist_refs.is_empty() {
+                    st.stats.seed_from_history(&hist_refs, now);
+                    st.stats_seeded = true;
+                }
+                let cwd = std::env::current_dir().ok();
+                suggest_ghost(&SuggestContext {
+                    line: &line,
+                    cursor_byte,
+                    history: &hist_refs,
+                    stats: want_frecency.then_some(&st.stats),
+                    now,
+                    commands: &st.all_commands,
+                    aliases: &st.aliases_map,
+                    cwd: cwd.as_deref(),
+                    home: home.as_deref(),
+                })
             } else {
                 None
             };
             let prev_had_ghost = !st.last_ghost.is_empty();
             st.last_ghost = ghost_opt.clone().unwrap_or_default();
 
-            let home = shell_var(c"HOME");
             let spans = if want_hl {
                 let env = LiveEnv {
                     sym,
@@ -822,6 +883,21 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
 
         let rc = (sym.rl_newline)(count, key);
 
+        if flag_enabled(c"LUMEN_FRECENCY")
+            && let Some(ref line) = line_opt
+            && !line.is_empty()
+        {
+            let now = now_epoch();
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.stats.record(line, now);
+            st.stats_seeded = true;
+            if let Some(path) = st.stats_path.clone() {
+                let _ = st.stats.flush_to_file(&path, now);
+            }
+        }
+
         if let Some((alias_name, alias_val)) = tip {
             let outstream = *sym.rl_outstream;
             let msg = format!("\x1b[38;5;242m💡 alias: {alias_name}='{alias_val}'\x1b[0m\r\n");
@@ -833,6 +909,40 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
         rc
     }))
     .unwrap_or(0)
+}
+
+unsafe fn collect_aliases_map(sym: &Symbols) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(all_fn) = sym.all_aliases else {
+        return map;
+    };
+    let arr = unsafe { all_fn() };
+    if arr.is_null() {
+        return map;
+    }
+    let mut i = 0usize;
+    loop {
+        let entry = unsafe { *arr.add(i) };
+        if entry.is_null() {
+            break;
+        }
+        let name_ptr = unsafe { (*entry).name };
+        let val_ptr = unsafe { (*entry).value };
+        if !name_ptr.is_null() && !val_ptr.is_null() {
+            let name = unsafe { CStr::from_ptr(name_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            let val = unsafe { CStr::from_ptr(val_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            map.insert(name, val);
+        }
+        i += 1;
+    }
+    unsafe {
+        libc::free(arr.cast());
+    }
+    map
 }
 
 unsafe fn check_live_alias_tip(sym: &Symbols, line: &str) -> Option<(String, String)> {

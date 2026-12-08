@@ -220,3 +220,66 @@ fn interactive_bash_loads_lumen_and_exercises_ghost_prefix_and_alias_tip() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='LUMEN_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             export LUMEN_STATE_DIR='{}'\n\
+             enable -f '{}' lumen\n\
+             lumen init\n\
+             lumen status\n",
+            tmp.path().join("empty_history").display(),
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+
+    expect_out(&mut master, &mut transcript, "frecency=true");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    // Cold-start command fallback: `print` -> `f` (`printf` builtin).
+    transcript.clear();
+    master.write_all(b"print").expect("type print");
+    expect_out(&mut master, &mut transcript, "\x1b[0;38;5;242mf\x1b[0m");
+    master.write_all(b"\x15").expect("clear line");
+
+    // Cold-start subcommand fallback: `kubectl g` -> `et`.
+    transcript.clear();
+    master.write_all(b"kubectl g").expect("type kubectl g");
+    expect_out(&mut master, &mut transcript, "\x1b[0;38;5;242met\x1b[0m");
+    master.write_all(b"\x15").expect("clear line");
+
+    // Execute a command and verify stats.tsv is written.
+    transcript.clear();
+    master
+        .write_all(b"echo frecency_probe\r")
+        .expect("run echo");
+    expect_out(&mut master, &mut transcript, "frecency_probe\r\n");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    let stats_content =
+        fs::read_to_string(state_dir.join("stats.tsv")).expect("stats.tsv persisted");
+    assert!(stats_content.contains("L\t1\t"));
+    assert!(stats_content.contains("\techo frecency_probe\n"));
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

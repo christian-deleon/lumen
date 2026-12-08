@@ -6,7 +6,7 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 
 ## Features
 
-- **Inline ghost autosuggestions** from shell history (`→`, `End`, or `Ctrl+F` accepts the full suggestion; `Alt+→`, `Ctrl+→`, or `Alt+F` accepts the next word).
+- **Multi-tier inline ghost autosuggestions** ranked by **frecency** (frequency + recency): checks history and persisted usage stats first, then falls back to installed commands/aliases/builtins, subcommands (built-in CLI catalog, learned subcommands, and local `justfile`/`Makefile` targets), and local file/directory paths (`→`, `End`, or `Ctrl+F` accepts the full suggestion; `Alt+→`, `Ctrl+→`, or `Alt+F` accepts the next word).
 - **Live syntax highlighting** for valid vs. unknown commands (builtins, functions, aliases, keywords, and `$PATH` executables), quoted strings, flags, operators, variables, `LS_COLORS` file paths, and matching brackets under the cursor.
 - **`fzf`-powered `Tab` completion** when multiple candidates match (single matches still complete inline with zero subprocess overhead; automatically falls back to standard Readline columns when `fzf` is absent).
 - **Prefix-aware `↑` / `↓` history navigation** that filters history to what you have already typed on the current line.
@@ -57,6 +57,8 @@ Optional environment variables (read dynamically):
 | Variable | Default | Effect |
 |---|---|---|
 | `LUMEN_GHOST` | `1` | Set `0` to disable inline ghost autosuggestions |
+| `LUMEN_FRECENCY` | `1` | Set `0` to use plain recency instead of frecency stats |
+| `LUMEN_STATE_DIR` | `$XDG_STATE_HOME/lumen` | Directory where `stats.tsv` is persisted |
 | `LUMEN_HIGHLIGHT` | `1` | Set `0` to disable live syntax highlighting |
 | `LUMEN_FZF_TAB` | `1` | Set `0` to use stock Readline completion columns instead of `fzf` |
 | `LUMEN_ALIAS_TIP` | `1` | Set `0` to suppress alias reminders on `Enter` |
