@@ -141,7 +141,7 @@ impl StatsStore {
             bump(&mut self.pending_lines, trimmed, now);
         }
 
-        if let Some((cmd, sub)) = extract_cmd_and_sub(trimmed) {
+        if let Some((cmd, sub, sub2)) = extract_cmd_and_subs(trimmed) {
             bump(&mut self.commands, cmd, now);
             if track_pending {
                 bump(&mut self.pending_commands, cmd, now);
@@ -151,6 +151,13 @@ impl StatsStore {
                 bump(&mut self.subcommands, &pair, now);
                 if track_pending {
                     bump(&mut self.pending_subcommands, &pair, now);
+                }
+                if let Some(sub2_word) = sub2 {
+                    let triple = format!("{cmd} {sub_word} {sub2_word}");
+                    bump(&mut self.subcommands, &triple, now);
+                    if track_pending {
+                        bump(&mut self.pending_subcommands, &triple, now);
+                    }
                 }
             }
         }
@@ -237,6 +244,19 @@ impl StatsStore {
             .map(|e| (e.frecency(now), e.last_seen))
     }
 
+    pub fn nested_subcommand_score(
+        &self,
+        cmd: &str,
+        sub: &str,
+        sub2: &str,
+        now: u64,
+    ) -> Option<(f64, u64)> {
+        let key = format!("{cmd} {sub} {sub2}");
+        self.subcommands
+            .get(&key)
+            .map(|e| (e.frecency(now), e.last_seen))
+    }
+
     /// Iterate over all recorded full command lines and their stats.
     pub fn iter_lines(&self) -> impl Iterator<Item = (&str, StatEntry)> {
         self.lines.iter().map(|(k, v)| (k.as_str(), *v))
@@ -248,6 +268,17 @@ impl StatsStore {
         self.subcommands
             .keys()
             .filter_map(|k| k.strip_prefix(&prefix))
+            .filter(|rest| !rest.contains(' '))
+            .collect()
+    }
+
+    /// Collect all recorded nested subcommands for `(cmd, sub)`.
+    pub fn learned_nested_subcommands(&self, cmd: &str, sub: &str) -> Vec<&str> {
+        let prefix = format!("{cmd} {sub} ");
+        self.subcommands
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix))
+            .filter(|rest| !rest.contains(' '))
             .collect()
     }
 
@@ -283,9 +314,9 @@ pub fn now_epoch() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Extract `(command, optional_subcommand)` from a command line, skipping leading env
-/// assignments (`FOO=1`) and `sudo` wrappers.
-pub fn extract_cmd_and_sub(line: &str) -> Option<(&str, Option<&str>)> {
+/// Extract `(command, optional_subcommand, optional_nested_subcommand)` from a command line,
+/// skipping leading env assignments (`FOO=1`) and `sudo` wrappers.
+pub fn extract_cmd_and_subs(line: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     let mut tokens = line.split_whitespace().peekable();
     // Skip leading VAR=val assignments.
     while let Some(&tok) = tokens.peek() {
@@ -316,7 +347,12 @@ pub fn extract_cmd_and_sub(line: &str) -> Option<(&str, Option<&str>)> {
     }
 
     let sub = tokens.next().filter(|t| is_subcommand_token(t));
-    Some((cmd, sub))
+    let sub2 = if sub.is_some() {
+        tokens.next().filter(|t| is_subcommand_token(t))
+    } else {
+        None
+    };
+    Some((cmd, sub, sub2))
 }
 
 fn is_env_assignment(tok: &str) -> bool {

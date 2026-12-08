@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::stats::StatsStore;
-use crate::subcommands::{builtin_subcommands, dynamic_local_subcommands};
+use crate::subcommands::{
+    builtin_nested_subcommands, builtin_subcommands, dynamic_local_subcommands,
+};
 
 const MAX_DIR_ENTRIES: usize = 500;
 
@@ -66,6 +68,25 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
             if !sub_prefix.starts_with('-') {
                 let dirs_only = cmd == "cd" || cmd == "pushd";
                 return match_path(sub_prefix, dirs_only, ctx.cwd, ctx.home);
+            }
+            None
+        }
+        CursorRole::NestedSubcommand {
+            cmd,
+            sub,
+            sub2_prefix,
+        } => {
+            if !sub2_prefix.starts_with('-') && !sub2_prefix.contains('/') {
+                let resolved = resolve_alias_cmd(cmd, ctx.aliases);
+                if let Some(suffix) =
+                    match_nested_subcommand(resolved, sub, sub2_prefix, ctx.stats, ctx.now)
+                {
+                    return Some(suffix);
+                }
+            }
+            if !sub2_prefix.starts_with('-') {
+                let dirs_only = cmd == "cd" || cmd == "pushd";
+                return match_path(sub2_prefix, dirs_only, ctx.cwd, ctx.home);
             }
             None
         }
@@ -259,6 +280,73 @@ fn match_subcommand(
     best.map(|(sub, _, _, _)| sub[sub_prefix.len()..].to_string())
 }
 
+fn match_nested_subcommand(
+    cmd: &str,
+    sub: &str,
+    sub2_prefix: &str,
+    stats: Option<&StatsStore>,
+    now: u64,
+) -> Option<String> {
+    if cmd.is_empty() || sub.is_empty() || sub2_prefix.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<(String, usize)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for (idx, &item) in builtin_nested_subcommands(cmd, sub).iter().enumerate() {
+        if item.len() > sub2_prefix.len()
+            && item.starts_with(sub2_prefix)
+            && seen.insert(item.to_string())
+        {
+            candidates.push((item.to_string(), idx));
+        }
+    }
+
+    let learned_offset = candidates.len();
+    if let Some(store) = stats {
+        for (idx, item) in store
+            .learned_nested_subcommands(cmd, sub)
+            .into_iter()
+            .enumerate()
+        {
+            if item.len() > sub2_prefix.len()
+                && item.starts_with(sub2_prefix)
+                && seen.insert(item.to_string())
+            {
+                candidates.push((item.to_string(), learned_offset + idx));
+            }
+        }
+    }
+
+    let mut best: Option<(&str, f64, u64, usize)> = None;
+    for (cand, order) in &candidates {
+        let (score, last_seen) = stats
+            .and_then(|s| s.nested_subcommand_score(cmd, sub, cand, now))
+            .unwrap_or((0.0, 0));
+        let rank = (cand.as_str(), score, last_seen, *order);
+        let is_better = match best {
+            None => true,
+            Some(cur) => match rank.1.total_cmp(&cur.1) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => match rank.2.cmp(&cur.2) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => {
+                        (rank.3, rank.0.len(), rank.0) < (cur.3, cur.0.len(), cur.0)
+                    }
+                },
+            },
+        };
+        if is_better {
+            best = Some(rank);
+        }
+    }
+
+    best.map(|(sub2, _, _, _)| sub2[sub2_prefix.len()..].to_string())
+}
+
 fn match_path(
     raw_prefix: &str,
     dirs_only: bool,
@@ -352,8 +440,19 @@ fn resolve_alias_cmd<'a>(cmd: &'a str, aliases: &'a HashMap<String, String>) -> 
 #[derive(Debug, PartialEq, Eq)]
 enum CursorRole<'a> {
     Command(&'a str),
-    Subcommand { cmd: &'a str, sub_prefix: &'a str },
-    Argument { cmd: &'a str, arg_prefix: &'a str },
+    Subcommand {
+        cmd: &'a str,
+        sub_prefix: &'a str,
+    },
+    NestedSubcommand {
+        cmd: &'a str,
+        sub: &'a str,
+        sub2_prefix: &'a str,
+    },
+    Argument {
+        cmd: &'a str,
+        arg_prefix: &'a str,
+    },
     None,
 }
 
@@ -440,6 +539,11 @@ fn classify_position(segment: &str) -> CursorRole<'_> {
         2 => CursorRole::Subcommand {
             cmd: rest[0],
             sub_prefix: rest[1],
+        },
+        3 => CursorRole::NestedSubcommand {
+            cmd: rest[0],
+            sub: rest[1],
+            sub2_prefix: rest[2],
         },
         _ => CursorRole::Argument {
             cmd: rest[0],
@@ -736,6 +840,33 @@ mod tests {
             home: None,
         };
         assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete"));
+
+        // Nested subcommands: `flux resume kus` -> `tomization`, `k get po` -> `ds`.
+        let ctx_flux = SuggestContext {
+            line: "flux resume kus",
+            cursor_byte: 15,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_flux).as_deref(), Some("tomization"));
+
+        let ctx_k_pods = SuggestContext {
+            line: "k get po",
+            cursor_byte: 8,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_k_pods).as_deref(), Some("ds"));
     }
 
     #[test]

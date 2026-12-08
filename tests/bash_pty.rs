@@ -237,9 +237,11 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
             "PS1='LUMEN_PROMPT> '\n\
              HISTFILE='{}'\n\
              export LUMEN_STATE_DIR='{}'\n\
+             bind '\"\\C-i\": menu-complete'\n\
              enable -f '{}' lumen\n\
              lumen init\n\
-             lumen status\n",
+             lumen status\n\
+             bind -q complete\n",
             tmp.path().join("empty_history").display(),
             state_dir.display(),
             lib.display()
@@ -251,6 +253,8 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     let mut transcript = String::new();
 
     expect_out(&mut master, &mut transcript, "frecency=true");
+    expect_out(&mut master, &mut transcript, "complete can be invoked via");
+    expect_out(&mut master, &mut transcript, "\\C-i");
     expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
 
     // Cold-start command fallback: `print` -> `f` (`printf` builtin).
@@ -263,6 +267,18 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     transcript.clear();
     master.write_all(b"kubectl g").expect("type kubectl g");
     expect_out(&mut master, &mut transcript, "\x1b[0;38;5;242met\x1b[0m");
+    master.write_all(b"\x15").expect("clear line");
+
+    // Cold-start nested subcommand fallback: `flux resume kus` -> `tomization`.
+    transcript.clear();
+    master
+        .write_all(b"flux resume kus")
+        .expect("type flux resume kus");
+    expect_out(
+        &mut master,
+        &mut transcript,
+        "\x1b[0;38;5;242mtomization\x1b[0m",
+    );
     master.write_all(b"\x15").expect("clear line");
 
     // Execute a command and verify stats.tsv is written.

@@ -325,6 +325,107 @@ pub fn builtin_subcommands(cmd: &str) -> &'static [&'static str] {
     }
 }
 
+/// Return built-in second-level subcommands / resource types for `(cmd, sub)`, if known.
+#[allow(clippy::too_many_lines)]
+pub fn builtin_nested_subcommands(cmd: &str, sub: &str) -> &'static [&'static str] {
+    match (cmd, sub) {
+        ("flux", "resume" | "suspend") => &[
+            "kustomization",
+            "helmrelease",
+            "source",
+            "alert",
+            "alert-provider",
+            "artifact",
+            "image",
+            "receiver",
+        ],
+        ("flux", "reconcile" | "get" | "create" | "delete" | "export") => &[
+            "kustomization",
+            "helmrelease",
+            "source",
+            "all",
+            "sources",
+            "alert",
+            "alert-provider",
+            "artifact",
+            "image",
+            "receiver",
+            "secret",
+        ],
+        ("flux", "diff") => &["kustomization", "artifact"],
+        ("kubectl", "get" | "describe" | "delete" | "edit" | "patch" | "label" | "annotate") => &[
+            "pods",
+            "deployments",
+            "services",
+            "nodes",
+            "namespaces",
+            "ingress",
+            "configmaps",
+            "secrets",
+            "events",
+            "jobs",
+            "cronjobs",
+            "statefulsets",
+            "daemonsets",
+            "replicasets",
+            "pvc",
+            "pv",
+            "kustomizations",
+            "helmreleases",
+            "all",
+        ],
+        ("kubectl", "rollout") => &["status", "restart", "history", "undo", "pause", "resume"],
+        ("kubectl", "config") => &[
+            "use-context",
+            "get-contexts",
+            "current-context",
+            "view",
+            "set-context",
+            "delete-context",
+        ],
+        ("kubectl", "top") => &["pods", "nodes"],
+        ("kubectl", "auth") => &["can-i", "whoami", "reconcile"],
+        ("docker", "compose") => &[
+            "up", "down", "ps", "logs", "build", "restart", "exec", "pull", "stop", "start", "run",
+            "config", "top", "images",
+        ],
+        ("docker", "system") => &["prune", "df", "info", "events"],
+        ("docker", "network" | "volume") => &["ls", "inspect", "rm", "prune", "create"],
+        ("docker", "buildx") => &["build", "bake", "ls", "inspect", "create", "use", "rm"],
+        ("gh", "pr") => &[
+            "list", "view", "create", "checkout", "merge", "checks", "diff", "review", "edit",
+            "close", "reopen", "status",
+        ],
+        ("gh", "issue") => &[
+            "list", "view", "create", "edit", "close", "reopen", "comment", "status",
+        ],
+        ("gh", "repo") => &[
+            "view", "clone", "create", "edit", "list", "fork", "sync", "delete",
+        ],
+        ("gh", "run") => &["list", "view", "watch", "rerun", "cancel", "download"],
+        ("gh", "release") => &["list", "view", "create", "delete", "download", "upload"],
+        ("gh", "auth") => &["status", "login", "logout", "refresh", "token"],
+        ("git", "worktree") => &["list", "add", "remove", "prune", "move", "lock", "unlock"],
+        ("git", "stash") => &["push", "pop", "apply", "list", "show", "drop", "clear"],
+        ("git", "remote") => &["add", "remove", "rename", "set-url", "show", "prune"],
+        ("git", "submodule") => &["update", "status", "init", "sync", "add", "foreach"],
+        ("helm", "repo") => &["add", "update", "list", "remove", "index"],
+        ("helm", "dependency") => &["update", "build", "list"],
+        ("tofu" | "terraform", "state") => &["list", "show", "mv", "rm", "pull", "push"],
+        ("tofu" | "terraform", "workspace") => &["list", "select", "new", "delete", "show"],
+        ("cargo", "nextest") => &["run", "list"],
+        ("dot", "profile") => &["list", "show", "use"],
+        ("dot", "agent") => &["link", "unlink", "status", "list"],
+        ("wto", "claim") => &["status", "list", "add", "rm", "clear"],
+        ("gt", "issue" | "pr") => &["list", "view", "create", "edit", "close", "comment"],
+        ("aws", "s3") => &["ls", "cp", "sync", "rm", "mb", "rb"],
+        ("aws", "sts") => &["get-caller-identity", "assume-role"],
+        ("aws", "eks") => &["update-kubeconfig", "list-clusters", "describe-cluster"],
+        ("aws", "sso") => &["login", "logout"],
+        _ => &[],
+    }
+}
+
 /// Discover dynamic local targets for `just` (from `justfile`/`Justfile`) or `make`
 /// (from `Makefile`/`makefile`) in `cwd`. Fast filesystem-only read, no subprocesses.
 pub fn dynamic_local_subcommands(cmd: &str, cwd: &Path) -> Vec<String> {

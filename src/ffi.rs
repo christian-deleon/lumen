@@ -124,6 +124,8 @@ struct Symbols {
     rl_newline: RlCommandFn,
     rl_get_previous_history: RlCommandFn,
     rl_get_next_history: RlCommandFn,
+    rl_complete: RlCommandFn,
+    rl_last_func: Option<*mut Option<RlCommandFn>>,
     rl_completion_display_matches_hook: *mut Option<DisplayMatchesFn>,
     rl_display_match_list: DisplayMatchesFn,
     rl_filename_completion_desired: *mut c_int,
@@ -224,6 +226,8 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut *const AliasEntry>(p)
         })
     };
+    let rl_last_func =
+        unsafe { lookup(c"rl_last_func").map(<*mut c_void>::cast::<Option<RlCommandFn>>) };
 
     Some(Symbols {
         rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
@@ -263,6 +267,8 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
         rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
         rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
+        rl_complete: sym_fn!(c"rl_complete", RlCommandFn),
+        rl_last_func,
         rl_completion_display_matches_hook: sym_ptr!(
             c"rl_completion_display_matches_hook",
             Option<DisplayMatchesFn>
@@ -371,6 +377,11 @@ fn cmd_init() -> c_int {
         }
         // Alt+S quick sudo toggle.
         (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
+        // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
+        // across Tab presses and clobbers fzf's inserted selection on chained Tabs).
+        if flag_enabled(c"LUMEN_FZF_TAB") {
+            (sym.rl_bind_keyseq)(c"\t".as_ptr(), sym.rl_complete);
+        }
         // Enter clears unaccepted ghost text and prints optional alias tip before newline.
         for seq in [c"\r", c"\n"] {
             (sym.rl_bind_keyseq)(seq.as_ptr(), on_accept_line);
@@ -1039,6 +1050,9 @@ unsafe extern "C" fn on_display_matches(
         if let Some(choice) = chosen {
             apply_completion_choice(sym, &common, &choice);
         }
+        if let Some(last_func) = sym.rl_last_func {
+            *last_func = None;
+        }
 
         let _ = (sym.rl_on_new_line)();
         let _ = (sym.rl_forced_update_display)();
@@ -1076,17 +1090,22 @@ fn run_fzf_picker(candidates: &[String]) -> Option<String> {
         .spawn()
         .ok()?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        for item in candidates {
-            let _ = stdin.write_all(item.as_bytes());
-            let _ = stdin.write_all(b"\0");
-        }
-    }
-
     let mut out = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
-    }
+    std::thread::scope(|scope| {
+        if let Some(mut stdin) = child.stdin.take() {
+            scope.spawn(move || {
+                for item in candidates {
+                    if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut out);
+        }
+    });
     let status = child.wait().ok()?;
     if !status.success() {
         return None;
