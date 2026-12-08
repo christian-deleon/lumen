@@ -26,8 +26,9 @@ use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
 use crate::stats::{StatsStore, default_stats_path, now_epoch};
 use crate::suggest::{PrefixSearch, SuggestContext, next_suggestion_word, suggest_ghost};
 use crate::tree::{
-    TreeEntry, cache_file_path, deserialize_tree_cache, extract_picked_command, format_fzf_lines,
-    merge_tree_entries, parse_tree_line, serialize_tree_cache, walk_command_tree,
+    TreeQuery, cache_file_path, deserialize_tree_cache, extract_picked_command, format_fzf_line,
+    format_fzf_lines, merge_tree_entries, parse_tree_line, serialize_tree_cache,
+    walk_command_tree_batched,
 };
 
 const BUILTIN_ENABLED: c_int = 0x01;
@@ -1032,20 +1033,30 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
                 .and_then(Path::parent)
                 .map(Path::to_path_buf)
         };
-        let discovered =
-            load_or_crawl_tree(&query.resolved_cmd, &query.alias_args, state_dir.as_deref());
         let cwd = std::env::current_dir().ok();
-        let entries = merge_tree_entries(
-            discovered,
-            &query.resolved_cmd,
-            &query.alias_args,
-            cwd.as_deref(),
-        );
-        if entries.is_empty() {
+        let bin_meta = resolve_binary_meta(&query.resolved_cmd);
+        let cache_path = state_dir
+            .as_deref()
+            .map(|dir| cache_file_path(dir, &query.resolved_cmd, &query.alias_args));
+
+        let cached_entries = bin_meta.and_then(|(mtime, size)| {
+            let path = cache_path.as_ref()?;
+            let raw = fs::read_to_string(path).ok()?;
+            deserialize_tree_cache(&raw, mtime, size)
+        });
+
+        // If the binary isn't on PATH and there are no built-in/local entries, don't flash fzf.
+        if bin_meta.is_none()
+            && merge_tree_entries(
+                Vec::new(),
+                &query.resolved_cmd,
+                &query.alias_args,
+                cwd.as_deref(),
+            )
+            .is_empty()
+        {
             return 0;
         }
-
-        let lines = format_fzf_lines(&query.display_cmd, &entries);
 
         {
             let mut st = state()
@@ -1064,7 +1075,13 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
         let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
         deprep();
 
-        let chosen = run_fzf_tree_picker(&lines, &query.initial_query);
+        let chosen = pick_subcommand_tree(
+            &query,
+            cached_entries,
+            bin_meta,
+            cache_path.as_deref(),
+            cwd.as_deref(),
+        );
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
         prep(1);
@@ -1090,6 +1107,33 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
     .unwrap_or(0)
 }
 
+fn pick_subcommand_tree(
+    query: &TreeQuery,
+    cached_entries: Option<Vec<crate::tree::TreeEntry>>,
+    bin_meta: Option<(u64, u64)>,
+    cache_path: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<String> {
+    if let Some(cached) = cached_entries {
+        let entries = merge_tree_entries(cached, &query.resolved_cmd, &query.alias_args, cwd);
+        if entries.is_empty() {
+            return None;
+        }
+        let lines = format_fzf_lines(&query.display_cmd, &entries);
+        run_fzf_tree_picker(&query.initial_query, |stdin| {
+            for item in &lines {
+                if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
+                    break;
+                }
+            }
+        })
+    } else {
+        run_fzf_tree_picker(&query.initial_query, |stdin| {
+            stream_and_cache_tree(query, bin_meta, cache_path, cwd, stdin);
+        })
+    }
+}
+
 fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
     let candidate = if cmd.contains('/') {
         PathBuf::from(cmd)
@@ -1108,38 +1152,61 @@ fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
     Some((mtime, meta.len()))
 }
 
-fn load_or_crawl_tree(
-    resolved_cmd: &str,
-    alias_args: &[String],
-    state_dir: Option<&Path>,
-) -> Vec<TreeEntry> {
-    let Some((mtime, size)) = resolve_binary_meta(resolved_cmd) else {
-        return Vec::new();
-    };
-    let cache_path = state_dir.map(|dir| cache_file_path(dir, resolved_cmd, alias_args));
+fn stream_and_cache_tree(
+    query: &TreeQuery,
+    bin_meta: Option<(u64, u64)>,
+    cache_path: Option<&Path>,
+    cwd: Option<&Path>,
+    stdin: &mut impl Write,
+) {
+    const STREAM_PAD_WIDTH: usize = 36;
+    let mut streamed_paths = HashSet::new();
+    let mut broken_pipe = false;
 
-    if let Some(ref path) = cache_path
-        && let Ok(raw) = fs::read_to_string(path)
-        && let Some(cached) = deserialize_tree_cache(&raw, mtime, size)
-    {
-        return cached;
-    }
-
-    let mut root_args: Vec<&str> = Vec::with_capacity(1 + alias_args.len());
-    root_args.push(resolved_cmd);
-    for arg in alias_args {
-        root_args.push(arg.as_str());
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(2500);
-    let discovered = walk_command_tree(&root_args, 3, 45, |args| {
-        if Instant::now() >= deadline {
-            return None;
+    let discovered = if bin_meta.is_some() {
+        let mut root_args: Vec<&str> = Vec::with_capacity(1 + query.alias_args.len());
+        root_args.push(query.resolved_cmd.as_str());
+        for arg in &query.alias_args {
+            root_args.push(arg.as_str());
         }
-        run_help_probe(args, deadline)
-    });
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        walk_command_tree_batched(
+            &root_args,
+            3,
+            45,
+            |batch| run_help_batch_parallel(batch, deadline),
+            |entry| {
+                streamed_paths.insert(entry.path.clone());
+                let line = format_fzf_line(&query.display_cmd, entry, STREAM_PAD_WIDTH);
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
+                    broken_pipe = true;
+                    return false;
+                }
+                let _ = stdin.flush();
+                true
+            },
+        )
+    } else {
+        Vec::new()
+    };
 
-    if let Some(ref path) = cache_path
+    if !broken_pipe {
+        let fallback = merge_tree_entries(Vec::new(), &query.resolved_cmd, &query.alias_args, cwd);
+        for entry in fallback {
+            if streamed_paths.insert(entry.path.clone()) {
+                let line = format_fzf_line(&query.display_cmd, &entry, STREAM_PAD_WIDTH);
+                if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = stdin.flush();
+    }
+
+    // Only persist the cache if the walk completed without early user interruption.
+    if !broken_pipe
+        && let Some((mtime, size)) = bin_meta
+        && let Some(path) = cache_path
         && let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_ok()
     {
@@ -1149,8 +1216,42 @@ fn load_or_crawl_tree(
             let _ = fs::rename(&tmp, path);
         }
     }
+}
 
-    discovered
+fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Option<String>> {
+    const MAX_WORKERS: usize = 6;
+    if batch.is_empty() || Instant::now() >= deadline {
+        return vec![None; batch.len()];
+    }
+    if batch.len() == 1 {
+        let refs: Vec<&str> = batch[0].iter().map(String::as_str).collect();
+        return vec![run_help_probe(&refs, deadline)];
+    }
+
+    let mut results = Vec::with_capacity(batch.len());
+    for chunk in batch.chunks(MAX_WORKERS) {
+        if Instant::now() >= deadline {
+            results.resize(batch.len(), None);
+            break;
+        }
+        let chunk_out: Vec<Option<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|args| {
+                    scope.spawn(move || {
+                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        run_help_probe(&refs, deadline)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        results.extend(chunk_out);
+    }
+    results
 }
 
 fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
@@ -1217,7 +1318,10 @@ fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     }
 }
 
-fn run_fzf_tree_picker(candidates: &[String], initial_query: &str) -> Option<String> {
+fn run_fzf_tree_picker<F>(initial_query: &str, feed: F) -> Option<String>
+where
+    F: FnOnce(&mut std::process::ChildStdin) + Send,
+{
     let tty = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -1229,10 +1333,10 @@ fn run_fzf_tree_picker(candidates: &[String], initial_query: &str) -> Option<Str
         "--ansi",
         "--delimiter=\t",
         "--with-nth=1,2",
+        "--tiebreak=begin,length,index",
         "--height=~15",
         "--layout=reverse",
         "--cycle",
-        "--no-sort",
         "--exit-0",
         "--prompt=❯ ",
     ]);
@@ -1250,12 +1354,7 @@ fn run_fzf_tree_picker(candidates: &[String], initial_query: &str) -> Option<Str
     std::thread::scope(|scope| {
         if let Some(mut stdin) = child.stdin.take() {
             scope.spawn(move || {
-                for item in candidates {
-                    if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err()
-                    {
-                        break;
-                    }
-                }
+                feed(&mut stdin);
             });
         }
         if let Some(mut stdout) = child.stdout.take() {

@@ -1,6 +1,6 @@
 //! Multi-level subcommand tree discovery, caching, and `fzf` formatting for `Shift+Tab`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::subcommands::{
@@ -181,6 +181,85 @@ fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Walk a CLI's subcommand tree breadth-first in batches (one BFS level at a time), calling
+/// `on_entry` as each new subcommand is discovered so callers can stream directly into `fzf`.
+/// Returning `false` from `on_entry` stops the walk early (e.g. if the user already picked a match).
+pub fn walk_command_tree_batched<B, E>(
+    root_args: &[&str],
+    max_depth: usize,
+    max_calls: usize,
+    mut run_batch: B,
+    mut on_entry: E,
+) -> Vec<TreeEntry>
+where
+    B: FnMut(&[Vec<String>]) -> Vec<Option<String>>,
+    E: FnMut(&TreeEntry) -> bool,
+{
+    if root_args.is_empty() || max_depth == 0 || max_calls == 0 {
+        return Vec::new();
+    }
+
+    let mut entries = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let mut calls = 0usize;
+    let mut current_level: Vec<Vec<String>> = vec![Vec::new()];
+
+    for depth in 0..max_depth {
+        if current_level.is_empty() || calls >= max_calls {
+            break;
+        }
+        let budget = max_calls - calls;
+        if current_level.len() > budget {
+            current_level.truncate(budget);
+        }
+        calls += current_level.len();
+
+        let full_requests: Vec<Vec<String>> = current_level
+            .iter()
+            .map(|rel| {
+                let mut full: Vec<String> = root_args.iter().map(|s| (*s).to_string()).collect();
+                full.extend(rel.iter().cloned());
+                full
+            })
+            .collect();
+
+        let outputs = run_batch(&full_requests);
+        let mut next_level = Vec::new();
+
+        for (rel_tokens, help_opt) in current_level.into_iter().zip(outputs) {
+            let Some(help_out) = help_opt else {
+                continue;
+            };
+            for child in parse_help_subcommands(&help_out) {
+                if rel_tokens.iter().any(|t| t == &child.path) {
+                    continue;
+                }
+                let mut next_tokens = rel_tokens.clone();
+                next_tokens.push(child.path);
+                let full_path = next_tokens.join(" ");
+                if seen_paths.insert(full_path.clone()) {
+                    let entry = TreeEntry {
+                        path: full_path,
+                        description: child.description,
+                    };
+                    let keep_going = on_entry(&entry);
+                    entries.push(entry);
+                    if !keep_going {
+                        return entries;
+                    }
+                    if depth + 1 < max_depth {
+                        next_level.push(next_tokens);
+                    }
+                }
+            }
+        }
+
+        current_level = next_level;
+    }
+
+    entries
+}
+
 /// Walk a CLI's subcommand tree breadth-first up to `max_depth` levels and `max_calls` `--help` invocations.
 pub fn walk_command_tree<F>(
     root_args: &[&str],
@@ -191,55 +270,21 @@ pub fn walk_command_tree<F>(
 where
     F: FnMut(&[&str]) -> Option<String>,
 {
-    if root_args.is_empty() || max_depth == 0 || max_calls == 0 {
-        return Vec::new();
-    }
-
-    let mut entries = Vec::new();
-    let mut seen_paths = HashSet::new();
-    let mut calls = 0usize;
-
-    // Queue items: (subcommand path tokens relative to root_args, current depth).
-    let mut queue: VecDeque<(Vec<String>, usize)> = VecDeque::new();
-    queue.push_back((Vec::new(), 0));
-
-    while let Some((rel_tokens, depth)) = queue.pop_front() {
-        if depth >= max_depth || calls >= max_calls {
-            continue;
-        }
-        calls += 1;
-
-        let mut full_args: Vec<&str> = Vec::with_capacity(root_args.len() + rel_tokens.len());
-        full_args.extend_from_slice(root_args);
-        for tok in &rel_tokens {
-            full_args.push(tok.as_str());
-        }
-
-        let Some(help_out) = run_help(&full_args) else {
-            continue;
-        };
-
-        for child in parse_help_subcommands(&help_out) {
-            // Avoid trivial self-loops if a subcommand echoes its own parent's help.
-            if rel_tokens.iter().any(|t| t == &child.path) {
-                continue;
-            }
-            let mut next_tokens = rel_tokens.clone();
-            next_tokens.push(child.path);
-            let full_path = next_tokens.join(" ");
-            if seen_paths.insert(full_path.clone()) {
-                entries.push(TreeEntry {
-                    path: full_path,
-                    description: child.description,
-                });
-                if depth + 1 < max_depth {
-                    queue.push_back((next_tokens, depth + 1));
-                }
-            }
-        }
-    }
-
-    entries
+    walk_command_tree_batched(
+        root_args,
+        max_depth,
+        max_calls,
+        |batch| {
+            batch
+                .iter()
+                .map(|args| {
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    run_help(&refs)
+                })
+                .collect()
+        },
+        |_| true,
+    )
 }
 
 /// Merge discovered `--help` entries with built-in catalog and local dynamic subcommands.
@@ -421,6 +466,21 @@ pub fn parse_tree_line<S: std::hash::BuildHasher>(
     })
 }
 
+/// Format a single entry into an aligned `fzf --ansi --delimiter=\t` line.
+pub fn format_fzf_line(display_cmd: &str, entry: &TreeEntry, pad_width: usize) -> String {
+    let full = format!("{display_cmd} {}", entry.path);
+    if entry.description.is_empty() {
+        full
+    } else {
+        let pad = pad_width.saturating_sub(full.len()) + 2;
+        format!(
+            "{full}{}\t\x1b[38;5;242m{}\x1b[0m",
+            " ".repeat(pad),
+            entry.description
+        )
+    }
+}
+
 /// Format entries into aligned `fzf --ansi --delimiter=\t` lines.
 pub fn format_fzf_lines(display_cmd: &str, entries: &[TreeEntry]) -> Vec<String> {
     let max_width = entries
@@ -432,19 +492,7 @@ pub fn format_fzf_lines(display_cmd: &str, entries: &[TreeEntry]) -> Vec<String>
 
     entries
         .iter()
-        .map(|e| {
-            let full = format!("{display_cmd} {}", e.path);
-            if e.description.is_empty() {
-                full
-            } else {
-                let pad = max_width.saturating_sub(full.len()) + 2;
-                format!(
-                    "{full}{}\t\x1b[38;5;242m{}\x1b[0m",
-                    " ".repeat(pad),
-                    e.description
-                )
-            }
-        })
+        .map(|e| format_fzf_line(display_cmd, e, max_width))
         .collect()
 }
 
@@ -729,5 +777,33 @@ Options:
             "flux reconcile kustomization"
         );
         assert_eq!(extract_picked_command(&lines[1]), "flux get all");
+    }
+
+    #[test]
+    fn batched_walker_streams_entries_and_stops_early() {
+        let mut streamed = Vec::new();
+        let entries = walk_command_tree_batched(
+            &["flux"],
+            2,
+            10,
+            |batch| {
+                batch
+                    .iter()
+                    .map(|args| match args.len() {
+                        1 => Some(
+                            "Available Commands:\n  reconcile  Reconcile resources\n  get        Get resources\n"
+                                .into(),
+                        ),
+                        _ => Some("Available Commands:\n  kustomization  Sync\n".into()),
+                    })
+                    .collect()
+            },
+            |entry| {
+                streamed.push(entry.path.clone());
+                streamed.len() < 2
+            },
+        );
+        assert_eq!(streamed, vec!["reconcile", "get"]);
+        assert_eq!(entries.len(), 2);
     }
 }
