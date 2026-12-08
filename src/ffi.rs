@@ -175,6 +175,7 @@ struct RuntimeState {
     config: LumenConfig,
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
+    last_expanded_prefix: Option<String>,
 }
 
 impl Default for RuntimeState {
@@ -198,6 +199,7 @@ impl Default for RuntimeState {
             config: LumenConfig::default(),
             config_path: None,
             config_mtime: None,
+            last_expanded_prefix: None,
         }
     }
 }
@@ -390,8 +392,9 @@ fn cmd_init() -> c_int {
         for seq in [c"\x1b[B", c"\x1bOB"] {
             (sym.rl_bind_keyseq)(seq.as_ptr(), on_history_down);
         }
-        // Alt+S quick sudo toggle.
+        // Alt+S quick sudo toggle; Alt+E in-place alias/dot-path/abbreviation expansion.
         (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
+        (sym.rl_bind_keyseq)(c"\x1be".as_ptr(), on_expand_line);
         // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
         // across Tab presses and clobbers fzf's inserted selection on chained Tabs).
         if cfg.features.fzf_tab {
@@ -967,6 +970,36 @@ unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_int {
     .unwrap_or(0)
 }
 
+unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let Some((line, _)) = current_buffer(sym) else {
+            return 0;
+        };
+        let cfg = current_effective_config();
+        let live_aliases = collect_aliases_map(sym);
+        let expanded = expand_line(&line, &live_aliases, &cfg);
+        if expanded.changed
+            && let Ok(c_expanded) = CString::new(expanded.line.as_str())
+        {
+            (sym.rl_replace_line)(c_expanded.as_ptr(), 0);
+            *sym.rl_point = *sym.rl_end;
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.last_ghost.clear();
+            st.prefix_search.reset();
+            if expanded.expanded_alias {
+                st.last_expanded_prefix = Some(expanded.line);
+            }
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
 unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
@@ -990,13 +1023,20 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
         }
 
         // Repaint once with ghost suppressed so the expanded line renders cleanly with no ghost residue.
-        {
+        let prev_expanded_prefix = {
             let mut st = state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.suppress_ghost = true;
             st.last_ghost.clear();
             st.prefix_search.reset();
+            st.last_expanded_prefix.take()
+        };
+        if prev_expanded_prefix
+            .as_deref()
+            .is_some_and(|p| line_opt.as_deref().is_some_and(|l| l.starts_with(p)))
+        {
+            expanded_alias = true;
         }
         on_redisplay();
         {
