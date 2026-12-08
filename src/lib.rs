@@ -1,6 +1,8 @@
 //! Lumen: native Bash 5+ line-editor enhancer.
 
+pub mod config;
 pub mod edit;
+pub mod expand;
 #[cfg(unix)]
 pub mod ffi;
 pub mod highlight;

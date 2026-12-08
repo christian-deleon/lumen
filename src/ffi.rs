@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::config::{LumenConfig, apply_env_overrides, default_config_path, load_config_file};
 use crate::edit::{find_alias_tip, toggle_sudo};
+use crate::expand::{expand_line, preview_alias_expand};
 use crate::highlight::{HighlightEnv, LsColors, highlight_line};
 use crate::history::dedup_history_file;
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
@@ -87,7 +89,7 @@ static LONG_DOC: NullTermDocs = NullTermDocs([
     c"Attach native ghost autosuggestions, syntax highlighting, prefix history".as_ptr(),
     c"search, and fzf Tab completion to GNU Readline.".as_ptr(),
     c"".as_ptr(),
-    c"Subcommands: init | status | dedup-history [PATH]".as_ptr(),
+    c"Subcommands: init | reload | status | dedup-history [PATH]".as_ptr(),
     ptr::null(),
 ]);
 
@@ -97,7 +99,7 @@ pub static mut lumen_struct: BashBuiltin = BashBuiltin {
     function: lumen_builtin,
     flags: BUILTIN_ENABLED,
     long_doc: LONG_DOC.0.as_ptr(),
-    short_doc: c"lumen [init | status | dedup-history [PATH]]".as_ptr(),
+    short_doc: c"lumen [init | reload | status | dedup-history [PATH]]".as_ptr(),
     handle: ptr::null(),
 };
 
@@ -153,10 +155,12 @@ const BASH_BUILTINS: &[&str] = &[
     "shopt", "source", "trap", "type", "ulimit", "umask", "unalias", "unset", "wait",
 ];
 
+#[allow(clippy::struct_excessive_bools)]
 struct RuntimeState {
     attached: bool,
     suppress_ghost: bool,
     last_ghost: String,
+    last_had_display_ghost: bool,
     prefix_search: PrefixSearch,
     cached_path_raw: String,
     cached_path_at: Option<Instant>,
@@ -168,6 +172,9 @@ struct RuntimeState {
     stats: StatsStore,
     stats_path: Option<PathBuf>,
     stats_seeded: bool,
+    config: LumenConfig,
+    config_path: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
 }
 
 impl Default for RuntimeState {
@@ -176,6 +183,7 @@ impl Default for RuntimeState {
             attached: false,
             suppress_ghost: false,
             last_ghost: String::new(),
+            last_had_display_ghost: false,
             prefix_search: PrefixSearch::new(),
             cached_path_raw: String::new(),
             cached_path_at: None,
@@ -187,6 +195,9 @@ impl Default for RuntimeState {
             stats: StatsStore::new(),
             stats_path: None,
             stats_seeded: false,
+            config: LumenConfig::default(),
+            config_path: None,
+            config_mtime: None,
         }
     }
 }
@@ -330,11 +341,12 @@ unsafe fn run_builtin(mut list: *mut WordList) -> c_int {
 
     match args.first().map(String::as_str) {
         None | Some("init") => cmd_init(),
+        Some("reload") => cmd_reload(),
         Some("status") => cmd_status(),
         Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
         Some(other) => {
             eprintln!(
-                "lumen: unknown subcommand '{other}' (expected: init, status, dedup-history)"
+                "lumen: unknown subcommand '{other}' (expected: init, reload, status, dedup-history)"
             );
             EXECUTION_FAILURE
         }
@@ -349,6 +361,9 @@ fn cmd_init() -> c_int {
     let mut st = state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reload_config(&mut st, true);
+    let cfg = effective_config(&st);
+
     unsafe {
         if *sym.bash_readline_initialized == 0 {
             (sym.initialize_readline)();
@@ -379,10 +394,10 @@ fn cmd_init() -> c_int {
         (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
         // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
         // across Tab presses and clobbers fzf's inserted selection on chained Tabs).
-        if flag_enabled(c"LUMEN_FZF_TAB") {
+        if cfg.features.fzf_tab {
             (sym.rl_bind_keyseq)(c"\t".as_ptr(), sym.rl_complete);
         }
-        // Enter clears unaccepted ghost text and prints optional alias tip before newline.
+        // Enter runs configured expansions, clears unaccepted ghost text, and prints optional alias tip.
         for seq in [c"\r", c"\n"] {
             (sym.rl_bind_keyseq)(seq.as_ptr(), on_accept_line);
         }
@@ -407,22 +422,49 @@ fn cmd_init() -> c_int {
     EXECUTION_SUCCESS
 }
 
-fn cmd_status() -> c_int {
-    let (attached, stats_count) = state()
+fn cmd_reload() -> c_int {
+    let mut st = state()
         .lock()
-        .map_or((false, 0), |s| (s.attached, s.stats.total_entries()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reload_config(&mut st, true);
+    EXECUTION_SUCCESS
+}
+
+fn cmd_status() -> c_int {
+    let (attached, stats_count, cfg, cfg_path) = {
+        let mut st = state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reload_config(&mut st, false);
+        let path_str = st
+            .config_path
+            .as_ref()
+            .filter(|p| p.exists())
+            .map_or_else(|| "default".to_string(), |p| p.display().to_string());
+        (
+            st.attached,
+            st.stats.total_entries(),
+            effective_config(&st),
+            path_str,
+        )
+    };
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, alias_tip={})",
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
-        flag_enabled(c"LUMEN_GHOST"),
-        flag_enabled(c"LUMEN_FRECENCY"),
+        cfg_path,
+        cfg.features.suggest,
+        cfg.features.frecency,
         stats_count,
-        flag_enabled(c"LUMEN_HIGHLIGHT"),
-        flag_enabled(c"LUMEN_FZF_TAB"),
-        flag_enabled(c"LUMEN_ALIAS_TIP"),
+        cfg.features.highlight,
+        cfg.features.fzf_tab,
+        cfg.features.alias_remind,
+        cfg.alias_expand.enabled,
+        cfg.alias_expand.preview,
+        cfg.dot_expand.enabled,
+        cfg.abbreviations.len(),
     );
     EXECUTION_SUCCESS
 }
@@ -457,8 +499,39 @@ fn shell_var(name: &CStr) -> Option<String> {
     name.to_str().ok().and_then(|k| std::env::var(k).ok())
 }
 
-fn flag_enabled(name: &CStr) -> bool {
-    !matches!(shell_var(name).as_deref(), Some("0" | "false" | "off"))
+fn reload_config(st: &mut RuntimeState, force: bool) {
+    let lumen_config = shell_var(c"LUMEN_CONFIG");
+    let xdg_config_home = shell_var(c"XDG_CONFIG_HOME");
+    let home = shell_var(c"HOME");
+    let path = default_config_path(
+        lumen_config.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    );
+    let mtime = path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    if force || path != st.config_path || mtime != st.config_mtime {
+        st.config = load_config_file(path.as_deref());
+        st.config_path = path;
+        st.config_mtime = mtime;
+    }
+}
+
+fn effective_config(st: &RuntimeState) -> LumenConfig {
+    let mut cfg = st.config.clone();
+    apply_env_overrides(&mut cfg, |name| {
+        CString::new(name).ok().and_then(|cs| shell_var(&cs))
+    });
+    cfg
+}
+
+fn current_effective_config() -> LumenConfig {
+    let st = state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    effective_config(&st)
 }
 
 fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
@@ -498,6 +571,7 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
         }
         st.aliases_map = aliases_map;
         st.all_commands = all_commands;
+        reload_config(st, false);
     }
 
     let ls_raw = unsafe {
@@ -632,12 +706,33 @@ unsafe extern "C" fn on_redisplay() {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             refresh_caches(sym, &mut st, false);
 
-            let want_ghost = !st.suppress_ghost && flag_enabled(c"LUMEN_GHOST");
-            let want_frecency = flag_enabled(c"LUMEN_FRECENCY");
-            let want_hl = flag_enabled(c"LUMEN_HIGHLIGHT");
+            let cfg = effective_config(&st);
+            let want_ghost = !st.suppress_ghost && cfg.features.suggest;
+            let want_frecency = cfg.features.frecency;
+            let want_hl = cfg.features.highlight;
             let home = shell_var(c"HOME");
 
-            let ghost_opt = if want_ghost && !line.is_empty() && cursor_byte == line.len() {
+            // Display-only alias preview takes precedence when sitting on an exact expandable
+            // alias so partial command-name matches (e.g. `k` -> `kmod`) don't hide the preview.
+            // It never populates `st.last_ghost`, so RightArrow won't insert it.
+            let preview_opt = if !st.suppress_ghost
+                && cfg.alias_expand.enabled
+                && cfg.alias_expand.preview
+                && !line.is_empty()
+                && cursor_byte == line.len()
+            {
+                let live_aliases = collect_aliases_map(sym);
+                st.aliases_map = live_aliases;
+                preview_alias_expand(&line, &st.aliases_map, &cfg.alias_expand)
+            } else {
+                None
+            };
+
+            let ghost_opt = if preview_opt.is_none()
+                && want_ghost
+                && !line.is_empty()
+                && cursor_byte == line.len()
+            {
                 let history = collect_history(sym);
                 let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
                 let now = now_epoch();
@@ -660,8 +755,11 @@ unsafe extern "C" fn on_redisplay() {
             } else {
                 None
             };
-            let prev_had_ghost = !st.last_ghost.is_empty();
             st.last_ghost = ghost_opt.clone().unwrap_or_default();
+
+            let display_ghost = preview_opt.or(ghost_opt);
+            let prev_had_ghost = st.last_had_display_ghost;
+            st.last_had_display_ghost = display_ghost.is_some();
 
             let spans = if want_hl {
                 let env = LiveEnv {
@@ -690,14 +788,14 @@ unsafe extern "C" fn on_redisplay() {
             let prompt_cols = prompt_last_line_cols(&prompt_text);
             let screen_width = usize::try_from((*sym.rl_screenwidth).max(0)).unwrap_or(80);
 
-            if (!line.is_empty() || ghost_opt.is_some() || prev_had_ghost)
+            if (!line.is_empty() || display_ghost.is_some() || prev_had_ghost)
                 && let Some(frame) = compose_frame(&FrameParams {
                     prompt_cols,
                     screen_width,
                     line: &line,
                     cursor_byte,
                     spans: &spans,
-                    ghost: ghost_opt.as_deref(),
+                    ghost: display_ghost.as_deref(),
                 })
                 && !outstream.is_null()
             {
@@ -758,7 +856,7 @@ unsafe fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
     let Some((line, point)) = (unsafe { current_buffer(sym) }) else {
         return false;
     };
-    if line.is_empty() || point != line.len() || !flag_enabled(c"LUMEN_GHOST") {
+    if line.is_empty() || point != line.len() || !current_effective_config().features.suggest {
         return false;
     }
     let ghost = {
@@ -793,6 +891,9 @@ unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int {
         let Some(sym) = symbols() else {
             return 0;
         };
+        if !current_effective_config().features.history_search {
+            return (sym.rl_get_previous_history)(count, key);
+        }
         let Some((line, _)) = current_buffer(sym) else {
             return (sym.rl_get_previous_history)(count, key);
         };
@@ -820,6 +921,9 @@ unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_int {
         let Some(sym) = symbols() else {
             return 0;
         };
+        if !current_effective_config().features.history_search {
+            return (sym.rl_get_next_history)(count, key);
+        }
         let Some((line, _)) = current_buffer(sym) else {
             return (sym.rl_get_next_history)(count, key);
         };
@@ -847,6 +951,9 @@ unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_int {
         let Some(sym) = symbols() else {
             return 0;
         };
+        if !current_effective_config().features.sudo_toggle {
+            return 0;
+        }
         let Some((line, point)) = current_buffer(sym) else {
             return 0;
         };
@@ -865,9 +972,24 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
         let Some(sym) = symbols() else {
             return 0;
         };
-        let line_opt = current_buffer(sym).map(|(l, _)| l);
+        let cfg = current_effective_config();
+        let mut line_opt = current_buffer(sym).map(|(l, _)| l);
+        let live_aliases = collect_aliases_map(sym);
+        let mut expanded_alias = false;
 
-        // Repaint once with ghost suppressed so unaccepted ghost text never remains in scrollback.
+        if let Some(ref line) = line_opt {
+            let expanded = expand_line(line, &live_aliases, &cfg);
+            if expanded.changed
+                && let Ok(c_expanded) = CString::new(expanded.line.as_str())
+            {
+                (sym.rl_replace_line)(c_expanded.as_ptr(), 0);
+                *sym.rl_point = *sym.rl_end;
+                line_opt = Some(expanded.line);
+                expanded_alias = expanded.expanded_alias;
+            }
+        }
+
+        // Repaint once with ghost suppressed so the expanded line renders cleanly with no ghost residue.
         {
             let mut st = state()
                 .lock()
@@ -884,17 +1006,22 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
             st.suppress_ghost = false;
         }
 
-        let tip = if flag_enabled(c"LUMEN_ALIAS_TIP")
+        let tip = if cfg.features.alias_remind
+            && !expanded_alias
             && let Some(ref line) = line_opt
         {
-            check_live_alias_tip(sym, line)
+            let pairs: Vec<(&str, &str)> = live_aliases
+                .iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .collect();
+            find_alias_tip(line, &pairs).map(|(n, v)| (n.to_string(), v.to_string()))
         } else {
             None
         };
 
         let rc = (sym.rl_newline)(count, key);
 
-        if flag_enabled(c"LUMEN_FRECENCY")
+        if cfg.features.frecency
             && let Some(ref line) = line_opt
             && !line.is_empty()
         {
@@ -956,43 +1083,6 @@ unsafe fn collect_aliases_map(sym: &Symbols) -> HashMap<String, String> {
     map
 }
 
-unsafe fn check_live_alias_tip(sym: &Symbols, line: &str) -> Option<(String, String)> {
-    let all_fn = sym.all_aliases?;
-    let arr = unsafe { all_fn() };
-    if arr.is_null() {
-        return None;
-    }
-    let mut owned: Vec<(String, String)> = Vec::new();
-    let mut i = 0usize;
-    loop {
-        let entry = unsafe { *arr.add(i) };
-        if entry.is_null() {
-            break;
-        }
-        let name_ptr = unsafe { (*entry).name };
-        let val_ptr = unsafe { (*entry).value };
-        if !name_ptr.is_null() && !val_ptr.is_null() {
-            let name = unsafe { CStr::from_ptr(name_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            let val = unsafe { CStr::from_ptr(val_ptr) }
-                .to_string_lossy()
-                .into_owned();
-            owned.push((name, val));
-        }
-        i += 1;
-    }
-    unsafe {
-        libc::free(arr.cast());
-    }
-
-    let pairs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_str()))
-        .collect();
-    find_alias_tip(line, &pairs).map(|(n, v)| (n.to_string(), v.to_string()))
-}
-
 unsafe extern "C" fn on_display_matches(
     matches: *mut *mut c_char,
     num_matches: c_int,
@@ -1002,7 +1092,11 @@ unsafe extern "C" fn on_display_matches(
         let Some(sym) = symbols() else {
             return;
         };
-        if num_matches < 2 || matches.is_null() || !flag_enabled(c"LUMEN_FZF_TAB") || !has_fzf() {
+        if num_matches < 2
+            || matches.is_null()
+            || !current_effective_config().features.fzf_tab
+            || !has_fzf()
+        {
             (sym.rl_display_match_list)(matches, num_matches, max_length);
             let _ = (sym.rl_forced_update_display)();
             return;

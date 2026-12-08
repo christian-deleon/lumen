@@ -11,7 +11,9 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 - **`fzf`-powered `Tab` completion** when multiple candidates match (single matches still complete inline with zero subprocess overhead; automatically falls back to standard Readline columns when `fzf` is absent).
 - **Prefix-aware `↑` / `↓` history navigation** that filters history to what you have already typed on the current line.
 - **Quick `sudo` toggle (`Alt+S`)** that adds or removes `sudo ` without losing your cursor position.
-- **Alias reminder** on execution when a shorter shell alias exists for the command you just typed.
+- **Enter-time alias expansion with dim preview** that expands shell aliases into the full command right on `Enter` (so scrollback and `~/.bash_history` record the real command), automatically skips self-wrapping aliases (like `mkdir='mkdir -pv'`), and shows a subtle `→ <expansion>` preview while typing.
+- **Dot-path expansion & trailing abbreviations** on `Enter`: turns `...` into `../..`, `....` into `../../..`, and expands any custom mid-line abbreviations configured in `config.toml` (e.g., `L` → `| less`, `J` → `| jq`).
+- **Alias reminder** on execution when a shorter shell alias exists for the command you just typed (automatically skipped when the command was just expanded from an alias).
 - **Fast native history deduplication (`lumen dedup-history`)** that collapses duplicate `~/.bash_history` entries while preserving timestamps and `HISTIGNORE` rules.
 
 ## Installation
@@ -48,20 +50,42 @@ just install-local
 
 ```bash
 lumen init                   # Attach Readline hooks and keybindings (idempotent)
-lumen status                 # Print version and active feature state
+lumen reload                 # Reload ~/.config/lumen/config.toml immediately
+lumen status                 # Print version, config path, and active feature state
 lumen dedup-history [PATH]   # Deduplicate HISTFILE (defaults to $HISTFILE or ~/.bash_history)
 ```
 
-Optional environment variables (read dynamically):
+### Configuration file
 
-| Variable | Default | Effect |
-|---|---|---|
-| `LUMEN_GHOST` | `1` | Set `0` to disable inline ghost autosuggestions |
-| `LUMEN_FRECENCY` | `1` | Set `0` to use plain recency instead of frecency stats |
-| `LUMEN_STATE_DIR` | `$XDG_STATE_HOME/lumen` | Directory where `stats.tsv` is persisted |
-| `LUMEN_HIGHLIGHT` | `1` | Set `0` to disable live syntax highlighting |
-| `LUMEN_FZF_TAB` | `1` | Set `0` to use stock Readline completion columns instead of `fzf` |
-| `LUMEN_ALIAS_TIP` | `1` | Set `0` to suppress alias reminders on `Enter` |
+Lumen reads `~/.config/lumen/config.toml` (or `$XDG_CONFIG_HOME/lumen/config.toml`, overridden by `LUMEN_CONFIG`) and reloads automatically when the file changes:
+
+```toml
+[features]
+highlight = true
+suggest = true
+frecency = true
+fzf_tab = true
+history_search = true
+sudo_toggle = true
+alias_remind = true
+
+[alias_expand]
+enabled = true
+preview = true
+skip_self_wrapping = true
+ignore = ["ls", "la", "ll", "v", "nv", "vim", "assume"]
+
+[dot_expand]
+enabled = true
+
+[abbreviations]
+# Standalone mid-line tokens expanded on Enter (empty by default)
+# L = "| less"
+# J = "| jq"
+# G = "| grep"
+```
+
+Environment variables (`LUMEN_GHOST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_HISTORY_SEARCH`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
 
 ## License
 
