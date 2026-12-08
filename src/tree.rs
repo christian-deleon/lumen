@@ -29,6 +29,36 @@ pub struct TreeQuery {
     pub alias_args: Vec<String>,
     /// Text already typed after the command, passed as `fzf --query`.
     pub initial_query: String,
+    /// Whether the raw buffer ended with whitespace (used to scope into a typed subcommand like `aws ec2 `).
+    pub trailing_space: bool,
+}
+
+/// Strip ANSI CSI/SGR escape sequences and groff backspace-overstrike sequences (`x\bx`).
+pub fn strip_ansi_and_overstrike(raw: &str) -> String {
+    let mut no_overstrike = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\x08' {
+            no_overstrike.pop();
+        } else {
+            no_overstrike.push(ch);
+        }
+    }
+
+    let mut out = String::with_capacity(no_overstrike.len());
+    let mut chars = no_overstrike.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Meta-subcommands that add noise and should not be crawled or listed in the tree.
@@ -40,7 +70,7 @@ fn is_ignored_subcommand(name: &str) -> bool {
 }
 
 fn is_valid_subcommand_token(tok: &str) -> bool {
-    if tok.is_empty() || tok.len() > 32 {
+    if tok.is_empty() || tok.len() > 64 {
         return false;
     }
     let bytes = tok.as_bytes();
@@ -53,7 +83,7 @@ fn is_valid_subcommand_token(tok: &str) -> bool {
 }
 
 /// Returns `true` when a non-indented heading starts a subcommand section
-/// (e.g. `Available Commands:`, `Commands:`, `CORE COMMANDS`, `Basic Commands (Beginner):`).
+/// (e.g. `Available Commands:`, `Available Services`, `Commands:`, `CORE COMMANDS`, `Basic Commands (Beginner):`).
 fn is_command_section_header(trimmed: &str) -> bool {
     let clean = trimmed.trim_end_matches(':');
     if clean.is_empty() || clean.len() > 64 {
@@ -62,19 +92,22 @@ fn is_command_section_header(trimmed: &str) -> bool {
     let lower = clean.to_ascii_lowercase();
     lower == "commands"
         || lower == "subcommands"
+        || lower == "services"
         || lower.ends_with(" commands")
         || lower.ends_with(" subcommands")
+        || lower.ends_with(" services")
         || (lower.contains("commands (") && lower.ends_with(')'))
 }
 
-/// Parse immediate subcommands and their descriptions from a CLI's `--help` output.
+/// Parse immediate subcommands and their descriptions from a CLI's `--help` or `help` output.
 pub fn parse_help_subcommands(help_text: &str) -> Vec<TreeEntry> {
+    let cleaned = strip_ansi_and_overstrike(help_text);
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut in_section = false;
     let mut section_indent: Option<usize> = None;
 
-    for raw_line in help_text.lines() {
+    for raw_line in cleaned.lines() {
         let line = raw_line.trim_end_matches('\r');
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -121,11 +154,19 @@ pub fn parse_help_subcommands(help_text: &str) -> Vec<TreeEntry> {
 /// - `reconcile     Reconcile sources and resources`
 /// - `pr:           Manage pull requests`
 /// - `ls, list      List resources`
+/// - `* ec2` / `o ec2` (man/AWS CLI bullet style)
 fn parse_command_line(trimmed: &str) -> Option<(String, String)> {
     // Reject flag lines like `-h, --help` or `--flag`.
     if trimmed.starts_with('-') {
         return None;
     }
+
+    // Strip leading man/groff bullet (`* `, `o `, `• `) used by AWS CLI and similar tools.
+    let trimmed = trimmed
+        .strip_prefix("* ")
+        .or_else(|| trimmed.strip_prefix("o "))
+        .or_else(|| trimmed.strip_prefix("• "))
+        .map_or(trimmed, str::trim_start);
 
     // Split into the command column and description column on >=2 spaces, a tab, or `:` + space.
     let (cmd_col, desc_col) = split_command_and_desc(trimmed)?;
@@ -181,6 +222,9 @@ fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Maximum children from a single node before skipping deeper recursion (e.g. `aws` has ~380 services).
+pub const MAX_FANOUT_FOR_DEEP_CRAWL: usize = 60;
+
 /// Walk a CLI's subcommand tree breadth-first in batches (one BFS level at a time), calling
 /// `on_entry` as each new subcommand is discovered so callers can stream directly into `fzf`.
 /// Returning `false` from `on_entry` stops the walk early (e.g. if the user already picked a match).
@@ -230,7 +274,9 @@ where
             let Some(help_out) = help_opt else {
                 continue;
             };
-            for child in parse_help_subcommands(&help_out) {
+            let parsed = parse_help_subcommands(&help_out);
+            let recurse_children = parsed.len() <= MAX_FANOUT_FOR_DEEP_CRAWL;
+            for child in parsed {
                 if rel_tokens.iter().any(|t| t == &child.path) {
                     continue;
                 }
@@ -247,7 +293,7 @@ where
                     if !keep_going {
                         return entries;
                     }
-                    if depth + 1 < max_depth {
+                    if recurse_children && depth + 1 < max_depth {
                         next_level.push(next_tokens);
                     }
                 }
@@ -342,7 +388,7 @@ pub fn merge_tree_entries(
 
 /// Serialize a cached command tree tagged with the executable's `(mtime_secs, size_bytes)`.
 pub fn serialize_tree_cache(mtime_secs: u64, size_bytes: u64, entries: &[TreeEntry]) -> String {
-    let mut out = format!("# mtime={mtime_secs} size={size_bytes}\n");
+    let mut out = format!("# v2 mtime={mtime_secs} size={size_bytes}\n");
     for entry in entries {
         let path = entry.path.replace(['\t', '\n', '\r'], " ");
         let desc = entry.description.replace(['\t', '\n', '\r'], " ");
@@ -362,7 +408,7 @@ pub fn deserialize_tree_cache(
 ) -> Option<Vec<TreeEntry>> {
     let mut lines = content.lines();
     let header = lines.next()?;
-    let expected_header = format!("# mtime={expected_mtime_secs} size={expected_size_bytes}");
+    let expected_header = format!("# v2 mtime={expected_mtime_secs} size={expected_size_bytes}");
     if header.trim() != expected_header {
         return None;
     }
@@ -463,6 +509,39 @@ pub fn parse_tree_line<S: std::hash::BuildHasher>(
         resolved_cmd,
         alias_args,
         initial_query: after_cmd.to_string(),
+        trailing_space: line.ends_with(char::is_whitespace),
+    })
+}
+
+/// If the user has already typed a complete top-level subcommand of a wide CLI (e.g. `aws ec2 `
+/// or `aws ec2 inst` where `ec2` is a known top-level service), narrow the query to that subtree.
+pub fn scope_tree_query(query: &TreeQuery, top_level: &[TreeEntry]) -> Option<TreeQuery> {
+    if query.initial_query.is_empty() {
+        return None;
+    }
+    let (first, rest) = if let Some(idx) = query.initial_query.find(char::is_whitespace) {
+        (
+            &query.initial_query[..idx],
+            query.initial_query[idx..].trim(),
+        )
+    } else {
+        if !query.trailing_space {
+            return None;
+        }
+        (query.initial_query.as_str(), "")
+    };
+    if first.is_empty() || !top_level.iter().any(|e| e.path == first) {
+        return None;
+    }
+    let mut alias_args = query.alias_args.clone();
+    alias_args.push(first.to_string());
+    Some(TreeQuery {
+        leading_prefix: query.leading_prefix.clone(),
+        display_cmd: format!("{} {first}", query.display_cmd),
+        resolved_cmd: query.resolved_cmd.clone(),
+        alias_args,
+        initial_query: rest.to_string(),
+        trailing_space: query.trailing_space,
     })
 }
 
@@ -719,6 +798,7 @@ Options:
                 resolved_cmd: "flux".into(),
                 alias_args: Vec::new(),
                 initial_query: "kusto rec".into(),
+                trailing_space: false,
             })
         );
 
@@ -730,6 +810,7 @@ Options:
                 resolved_cmd: "kubectl".into(),
                 alias_args: Vec::new(),
                 initial_query: "roll".into(),
+                trailing_space: false,
             })
         );
 
@@ -741,6 +822,7 @@ Options:
                 resolved_cmd: "kubectl".into(),
                 alias_args: vec!["get".into()],
                 initial_query: "pod".into(),
+                trailing_space: false,
             })
         );
 
@@ -752,6 +834,7 @@ Options:
                 resolved_cmd: "docker".into(),
                 alias_args: Vec::new(),
                 initial_query: "comp".into(),
+                trailing_space: false,
             })
         );
     }
@@ -805,5 +888,88 @@ Options:
         );
         assert_eq!(streamed, vec!["reconcile", "get"]);
         assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn parses_aws_man_style_ansi_and_bullet_sections() {
+        let help = "\
+\x1b[1mAvailable Services\x1b[0m
+     * ec2
+
+     * s3
+
+     * eks
+
+\x1b[1mSee Also\x1b[0m
+     * aws help topics
+";
+        let entries = parse_help_subcommands(help);
+        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, vec!["ec2", "s3", "eks"]);
+
+        let s3_help = "\
+A\x08Av\x08va\x08ai\x08il\x08la\x08ab\x08bl\x08le\x08e C\x08Co\x08om\x08mm\x08ma\x08an\x08nd\x08ds\x08s
+     * cp
+     * ls
+     * sync
+";
+        let s3_entries = parse_help_subcommands(s3_help);
+        let s3_paths: Vec<&str> = s3_entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(s3_paths, vec!["cp", "ls", "sync"]);
+    }
+
+    #[test]
+    fn skips_deep_crawl_when_level_exceeds_fanout_limit() {
+        use std::fmt::Write as _;
+        let mut help_lines = String::from("Available Services\n");
+        for i in 0..80 {
+            let _ = writeln!(help_lines, "     * svc{i}");
+        }
+        let mut batch_calls = 0usize;
+        let entries = walk_command_tree_batched(
+            &["aws"],
+            3,
+            45,
+            |batch| {
+                batch_calls += batch.len();
+                batch.iter().map(|_| Some(help_lines.clone())).collect()
+            },
+            |_| true,
+        );
+        assert_eq!(batch_calls, 1);
+        assert_eq!(entries.len(), 80);
+    }
+
+    #[test]
+    fn scopes_query_into_known_top_level_subcommand() {
+        let top = vec![
+            TreeEntry {
+                path: "ec2".into(),
+                description: String::new(),
+            },
+            TreeEntry {
+                path: "s3".into(),
+                description: String::new(),
+            },
+        ];
+        let aliases = HashMap::new();
+
+        // No trailing space on "aws s3" keeps root listing (so s3, s3api, etc. stay visible).
+        let q1 = parse_tree_line("aws s3", &aliases).expect("q1");
+        assert_eq!(scope_tree_query(&q1, &top), None);
+
+        // Trailing space on "aws s3 " narrows into the s3 subtree.
+        let q2 = parse_tree_line("aws s3 ", &aliases).expect("q2");
+        let s2 = scope_tree_query(&q2, &top).expect("s2");
+        assert_eq!(s2.display_cmd, "aws s3");
+        assert_eq!(s2.alias_args, vec!["s3"]);
+        assert_eq!(s2.initial_query, "");
+
+        // Second word on "aws ec2 inst" narrows into ec2 with initial_query "inst".
+        let q3 = parse_tree_line("aws ec2 inst", &aliases).expect("q3");
+        let s3 = scope_tree_query(&q3, &top).expect("s3");
+        assert_eq!(s3.display_cmd, "aws ec2");
+        assert_eq!(s3.alias_args, vec!["ec2"]);
+        assert_eq!(s3.initial_query, "inst");
     }
 }

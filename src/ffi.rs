@@ -26,8 +26,9 @@ use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
 use crate::stats::{StatsStore, default_stats_path, now_epoch};
 use crate::suggest::{PrefixSearch, SuggestContext, next_suggestion_word, suggest_ghost};
 use crate::tree::{
-    TreeQuery, cache_file_path, deserialize_tree_cache, extract_picked_command, format_fzf_line,
-    format_fzf_lines, merge_tree_entries, parse_tree_line, serialize_tree_cache,
+    MAX_FANOUT_FOR_DEEP_CRAWL, TreeQuery, cache_file_path, deserialize_tree_cache,
+    extract_picked_command, format_fzf_line, format_fzf_lines, merge_tree_entries,
+    parse_help_subcommands, parse_tree_line, scope_tree_query, serialize_tree_cache,
     walk_command_tree_batched,
 };
 
@@ -1020,7 +1021,7 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
             return 0;
         };
         let live_aliases = collect_aliases_map(sym);
-        let Some(query) = parse_tree_line(&line, &live_aliases) else {
+        let Some(mut query) = parse_tree_line(&line, &live_aliases) else {
             return 0;
         };
 
@@ -1035,15 +1036,32 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
         };
         let cwd = std::env::current_dir().ok();
         let bin_meta = resolve_binary_meta(&query.resolved_cmd);
-        let cache_path = state_dir
+        let mut cache_path = state_dir
             .as_deref()
             .map(|dir| cache_file_path(dir, &query.resolved_cmd, &query.alias_args));
 
-        let cached_entries = bin_meta.and_then(|(mtime, size)| {
+        let mut cached_entries = bin_meta.and_then(|(mtime, size)| {
             let path = cache_path.as_ref()?;
             let raw = fs::read_to_string(path).ok()?;
             deserialize_tree_cache(&raw, mtime, size)
         });
+
+        // For wide CLIs whose root tree stopped at depth 1 (e.g. `aws` with ~380 services),
+        // typing `aws ec2 ` or `aws ec2 inst` scopes Shift+Tab directly into that service's subcommands.
+        if let Some(ref root_entries) = cached_entries
+            && root_entries.len() > MAX_FANOUT_FOR_DEEP_CRAWL
+            && let Some(scoped) = scope_tree_query(&query, root_entries)
+        {
+            query = scoped;
+            cache_path = state_dir
+                .as_deref()
+                .map(|dir| cache_file_path(dir, &query.resolved_cmd, &query.alias_args));
+            cached_entries = bin_meta.and_then(|(mtime, size)| {
+                let path = cache_path.as_ref()?;
+                let raw = fs::read_to_string(path).ok()?;
+                deserialize_tree_cache(&raw, mtime, size)
+            });
+        }
 
         // If the binary isn't on PATH and there are no built-in/local entries, don't flash fzf.
         if bin_meta.is_none()
@@ -1255,19 +1273,46 @@ fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Opti
 }
 
 fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
+    let first = run_help_once(args, "--help", overall_deadline);
+    if let Some(ref text) = first
+        && !parse_help_subcommands(text).is_empty()
+    {
+        return first;
+    }
+    // Fall back to `<cmd> [sub...] help` for CLIs like `aws` that use a `help` subcommand.
+    if first
+        .as_deref()
+        .is_none_or(|t| t.contains(" help") || args.len() == 1)
+    {
+        let fallback = run_help_once(args, "help", overall_deadline);
+        if fallback
+            .as_deref()
+            .is_some_and(|t| !parse_help_subcommands(t).is_empty())
+        {
+            return fallback;
+        }
+    }
+    first
+}
+
+fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Option<String> {
     let (cmd, rest) = args.split_first()?;
     let mut child = Command::new(cmd)
         .args(rest)
-        .arg("--help")
+        .arg(help_arg)
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
+        .env("PAGER", "cat")
+        .env("AWS_PAGER", "")
+        .env("MANPAGER", "cat")
+        .env("GIT_PAGER", "cat")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
 
-    let per_call_deadline = (Instant::now() + Duration::from_millis(400)).min(overall_deadline);
+    let per_call_deadline = (Instant::now() + Duration::from_millis(800)).min(overall_deadline);
     let mut stdout_buf = String::new();
     let mut stderr_buf = String::new();
 
