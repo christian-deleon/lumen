@@ -1,0 +1,1069 @@
+//! Bash 5+ dynamically loadable builtin (`enable -f`) and GNU Readline hooks.
+//!
+//! All Bash and Readline symbols are resolved at runtime via `dlsym(RTLD_DEFAULT, ...)` so one
+//! shared object works across distros that link `libreadline.so` dynamically (Arch, Homebrew) and
+//! distros that bundle Readline statically inside `/bin/bash` (Debian, Ubuntu, Amazon Linux 2023).
+
+#![allow(unsafe_code)]
+
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fs;
+use std::io::{Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::ptr;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::edit::{find_alias_tip, toggle_sudo};
+use crate::highlight::{HighlightEnv, LsColors, highlight_line};
+use crate::history::dedup_history_file;
+use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
+use crate::suggest::{PrefixSearch, ghost_suffix, next_suggestion_word};
+
+const BUILTIN_ENABLED: c_int = 0x01;
+const EXECUTION_SUCCESS: c_int = 0;
+const EXECUTION_FAILURE: c_int = 1;
+
+// Readline state flags that own the prompt/message area; skip overpainting while active.
+const RL_STATE_ISEARCH: libc::c_ulong = 0x0000_0080;
+const RL_STATE_NSEARCH: libc::c_ulong = 0x0000_0100;
+const RL_STATE_SEARCH: libc::c_ulong = 0x0000_0200;
+const RL_STATE_NUMERICARG: libc::c_ulong = 0x0000_0400;
+const RL_STATE_MOREINPUT: libc::c_ulong = 0x0002_0000;
+
+#[repr(C)]
+pub struct WordDesc {
+    pub word: *mut c_char,
+    pub flags: c_int,
+}
+
+#[repr(C)]
+pub struct WordList {
+    pub next: *mut Self,
+    pub word: *mut WordDesc,
+}
+
+#[repr(C)]
+struct HistEntry {
+    line: *const c_char,
+    timestamp: *const c_char,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct AliasEntry {
+    name: *const c_char,
+    value: *const c_char,
+    flags: c_char,
+}
+
+type BuiltinFn = unsafe extern "C" fn(*mut WordList) -> c_int;
+type VoidFn = unsafe extern "C" fn();
+type VIntFn = unsafe extern "C" fn(c_int);
+type RlCommandFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
+type DisplayMatchesFn = unsafe extern "C" fn(*mut *mut c_char, c_int, c_int);
+
+#[repr(C)]
+pub struct BashBuiltin {
+    pub name: *const c_char,
+    pub function: BuiltinFn,
+    pub flags: c_int,
+    pub long_doc: *const *const c_char,
+    pub short_doc: *const c_char,
+    pub handle: *const c_char,
+}
+
+unsafe impl Sync for BashBuiltin {}
+
+#[repr(C)]
+struct NullTermDocs([*const c_char; 5]);
+unsafe impl Sync for NullTermDocs {}
+
+static LONG_DOC: NullTermDocs = NullTermDocs([
+    c"Attach native ghost autosuggestions, syntax highlighting, prefix history".as_ptr(),
+    c"search, and fzf Tab completion to GNU Readline.".as_ptr(),
+    c"".as_ptr(),
+    c"Subcommands: init | status | dedup-history [PATH]".as_ptr(),
+    ptr::null(),
+]);
+
+#[unsafe(no_mangle)]
+pub static mut lumen_struct: BashBuiltin = BashBuiltin {
+    name: c"lumen".as_ptr(),
+    function: lumen_builtin,
+    flags: BUILTIN_ENABLED,
+    long_doc: LONG_DOC.0.as_ptr(),
+    short_doc: c"lumen [init | status | dedup-history [PATH]]".as_ptr(),
+    handle: ptr::null(),
+};
+
+struct Symbols {
+    rl_redisplay_function: *mut Option<VoidFn>,
+    rl_redisplay: VoidFn,
+    rl_forced_update_display: unsafe extern "C" fn() -> c_int,
+    rl_on_new_line: unsafe extern "C" fn() -> c_int,
+    rl_line_buffer: *mut *mut c_char,
+    rl_point: *mut c_int,
+    rl_end: *mut c_int,
+    rl_prompt: *mut *const c_char,
+    rl_display_prompt: *mut *const c_char,
+    rl_readline_state: *mut libc::c_ulong,
+    rl_outstream: *mut *mut libc::FILE,
+    rl_screenwidth: *mut c_int,
+    rl_insert_text: unsafe extern "C" fn(*const c_char) -> c_int,
+    rl_delete_text: unsafe extern "C" fn(c_int, c_int) -> c_int,
+    rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
+    rl_bind_keyseq: unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int,
+    rl_forward_char: RlCommandFn,
+    rl_forward_word: RlCommandFn,
+    rl_end_of_line: RlCommandFn,
+    rl_newline: RlCommandFn,
+    rl_get_previous_history: RlCommandFn,
+    rl_get_next_history: RlCommandFn,
+    rl_completion_display_matches_hook: *mut Option<DisplayMatchesFn>,
+    rl_display_match_list: DisplayMatchesFn,
+    rl_filename_completion_desired: *mut c_int,
+    rl_deprep_term_function: *mut Option<VoidFn>,
+    rl_deprep_terminal: VoidFn,
+    rl_prep_term_function: *mut Option<VIntFn>,
+    rl_prep_terminal: VIntFn,
+    history_list: unsafe extern "C" fn() -> *const *const HistEntry,
+    bash_readline_initialized: *mut c_int,
+    initialize_readline: VoidFn,
+    find_shell_builtin: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    find_function: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    find_alias: unsafe extern "C" fn(*const c_char) -> *const AliasEntry,
+    all_aliases: Option<unsafe extern "C" fn() -> *mut *const AliasEntry>,
+    get_string_value: unsafe extern "C" fn(*const c_char) -> *const c_char,
+}
+
+unsafe impl Send for Symbols {}
+unsafe impl Sync for Symbols {}
+
+struct RuntimeState {
+    attached: bool,
+    suppress_ghost: bool,
+    last_ghost: String,
+    prefix_search: PrefixSearch,
+    cached_path_raw: String,
+    cached_path_at: Option<Instant>,
+    path_bins: HashSet<String>,
+    cached_ls_raw: String,
+    ls_colors: LsColors,
+}
+
+impl Default for RuntimeState {
+    fn default() -> Self {
+        Self {
+            attached: false,
+            suppress_ghost: false,
+            last_ghost: String::new(),
+            prefix_search: PrefixSearch::new(),
+            cached_path_raw: String::new(),
+            cached_path_at: None,
+            path_bins: HashSet::new(),
+            cached_ls_raw: String::new(),
+            ls_colors: LsColors::default(),
+        }
+    }
+}
+
+static SYMBOLS: OnceLock<Option<Symbols>> = OnceLock::new();
+static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
+
+fn state() -> &'static Mutex<RuntimeState> {
+    STATE.get_or_init(|| Mutex::new(RuntimeState::default()))
+}
+
+fn symbols() -> Option<&'static Symbols> {
+    SYMBOLS
+        .get_or_init(|| unsafe { resolve_symbols() })
+        .as_ref()
+}
+
+unsafe fn lookup(name: &CStr) -> Option<*mut c_void> {
+    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
+unsafe fn resolve_symbols() -> Option<Symbols> {
+    macro_rules! sym_ptr {
+        ($cstr:literal, $ty:ty) => {
+            unsafe { lookup($cstr)?.cast::<$ty>() }
+        };
+    }
+    macro_rules! sym_fn {
+        ($cstr:literal, $ty:ty) => {
+            unsafe { std::mem::transmute::<*mut c_void, $ty>(lookup($cstr)?) }
+        };
+    }
+
+    let all_aliases = unsafe {
+        lookup(c"all_aliases").map(|p| {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut *const AliasEntry>(p)
+        })
+    };
+
+    Some(Symbols {
+        rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
+        rl_redisplay: sym_fn!(c"rl_redisplay", VoidFn),
+        rl_forced_update_display: sym_fn!(
+            c"rl_forced_update_display",
+            unsafe extern "C" fn() -> c_int
+        ),
+        rl_on_new_line: sym_fn!(c"rl_on_new_line", unsafe extern "C" fn() -> c_int),
+        rl_line_buffer: sym_ptr!(c"rl_line_buffer", *mut c_char),
+        rl_point: sym_ptr!(c"rl_point", c_int),
+        rl_end: sym_ptr!(c"rl_end", c_int),
+        rl_prompt: sym_ptr!(c"rl_prompt", *const c_char),
+        rl_display_prompt: sym_ptr!(c"rl_display_prompt", *const c_char),
+        rl_readline_state: sym_ptr!(c"rl_readline_state", libc::c_ulong),
+        rl_outstream: sym_ptr!(c"rl_outstream", *mut libc::FILE),
+        rl_screenwidth: sym_ptr!(c"_rl_screenwidth", c_int),
+        rl_insert_text: sym_fn!(
+            c"rl_insert_text",
+            unsafe extern "C" fn(*const c_char) -> c_int
+        ),
+        rl_delete_text: sym_fn!(
+            c"rl_delete_text",
+            unsafe extern "C" fn(c_int, c_int) -> c_int
+        ),
+        rl_replace_line: sym_fn!(
+            c"rl_replace_line",
+            unsafe extern "C" fn(*const c_char, c_int)
+        ),
+        rl_bind_keyseq: sym_fn!(
+            c"rl_bind_keyseq",
+            unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int
+        ),
+        rl_forward_char: sym_fn!(c"rl_forward_char", RlCommandFn),
+        rl_forward_word: sym_fn!(c"rl_forward_word", RlCommandFn),
+        rl_end_of_line: sym_fn!(c"rl_end_of_line", RlCommandFn),
+        rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
+        rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
+        rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
+        rl_completion_display_matches_hook: sym_ptr!(
+            c"rl_completion_display_matches_hook",
+            Option<DisplayMatchesFn>
+        ),
+        rl_display_match_list: sym_fn!(c"rl_display_match_list", DisplayMatchesFn),
+        rl_filename_completion_desired: sym_ptr!(c"rl_filename_completion_desired", c_int),
+        rl_deprep_term_function: sym_ptr!(c"rl_deprep_term_function", Option<VoidFn>),
+        rl_deprep_terminal: sym_fn!(c"rl_deprep_terminal", VoidFn),
+        rl_prep_term_function: sym_ptr!(c"rl_prep_term_function", Option<VIntFn>),
+        rl_prep_terminal: sym_fn!(c"rl_prep_terminal", VIntFn),
+        history_list: sym_fn!(
+            c"history_list",
+            unsafe extern "C" fn() -> *const *const HistEntry
+        ),
+        bash_readline_initialized: sym_ptr!(c"bash_readline_initialized", c_int),
+        initialize_readline: sym_fn!(c"initialize_readline", VoidFn),
+        find_shell_builtin: sym_fn!(
+            c"find_shell_builtin",
+            unsafe extern "C" fn(*const c_char) -> *const c_void
+        ),
+        find_function: sym_fn!(
+            c"find_function",
+            unsafe extern "C" fn(*const c_char) -> *const c_void
+        ),
+        find_alias: sym_fn!(
+            c"find_alias",
+            unsafe extern "C" fn(*const c_char) -> *const AliasEntry
+        ),
+        all_aliases,
+        get_string_value: sym_fn!(
+            c"get_string_value",
+            unsafe extern "C" fn(*const c_char) -> *const c_char
+        ),
+    })
+}
+
+/// Entry point invoked by Bash when `lumen` runs after `enable -f`.
+///
+/// # Safety
+///
+/// `list` must be either null or a valid Bash `WORD_LIST` linked list for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_builtin(list: *mut WordList) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe { run_builtin(list) })).unwrap_or(EXECUTION_FAILURE)
+}
+
+unsafe fn run_builtin(mut list: *mut WordList) -> c_int {
+    let mut args = Vec::new();
+    while !list.is_null() {
+        let desc = unsafe { (*list).word };
+        if !desc.is_null() && unsafe { !(*desc).word.is_null() } {
+            let s = unsafe { CStr::from_ptr((*desc).word) }
+                .to_string_lossy()
+                .into_owned();
+            args.push(s);
+        }
+        list = unsafe { (*list).next };
+    }
+
+    match args.first().map(String::as_str) {
+        None | Some("init") => cmd_init(),
+        Some("status") => cmd_status(),
+        Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
+        Some(other) => {
+            eprintln!(
+                "lumen: unknown subcommand '{other}' (expected: init, status, dedup-history)"
+            );
+            EXECUTION_FAILURE
+        }
+    }
+}
+
+fn cmd_init() -> c_int {
+    let Some(sym) = symbols() else {
+        return EXECUTION_FAILURE;
+    };
+
+    let mut st = state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    unsafe {
+        if *sym.bash_readline_initialized == 0 {
+            (sym.initialize_readline)();
+        }
+
+        *sym.rl_redisplay_function = Some(on_redisplay);
+        *sym.rl_completion_display_matches_hook = Some(on_display_matches);
+
+        // Right arrow / Ctrl+F / End accept full ghost suggestion at EOL.
+        for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_forward_or_accept);
+        }
+        for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_end_or_accept);
+        }
+        // Alt+F / Alt+Right / Ctrl+Right accept one ghost word at EOL.
+        for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_forward_word_or_accept);
+        }
+        // Up / Down prefix-aware history search.
+        for seq in [c"\x1b[A", c"\x1bOA"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_history_up);
+        }
+        for seq in [c"\x1b[B", c"\x1bOB"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_history_down);
+        }
+        // Alt+S quick sudo toggle.
+        (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
+        // Enter clears unaccepted ghost text and prints optional alias tip before newline.
+        for seq in [c"\r", c"\n"] {
+            (sym.rl_bind_keyseq)(seq.as_ptr(), on_accept_line);
+        }
+    }
+
+    refresh_caches(sym, &mut st, true);
+    st.attached = true;
+    EXECUTION_SUCCESS
+}
+
+fn cmd_status() -> c_int {
+    let attached = state().lock().is_ok_and(|s| s.attached);
+    let sym_ok = symbols().is_some();
+    println!(
+        "lumen {} (symbols={}, attached={}, ghost={}, highlight={}, fzf_tab={}, alias_tip={})",
+        env!("CARGO_PKG_VERSION"),
+        sym_ok,
+        attached,
+        flag_enabled(c"LUMEN_GHOST"),
+        flag_enabled(c"LUMEN_HIGHLIGHT"),
+        flag_enabled(c"LUMEN_FZF_TAB"),
+        flag_enabled(c"LUMEN_ALIAS_TIP"),
+    );
+    EXECUTION_SUCCESS
+}
+
+fn cmd_dedup_history(explicit_path: Option<&str>) -> c_int {
+    let path = explicit_path
+        .map(PathBuf::from)
+        .or_else(|| shell_var(c"HISTFILE").map(PathBuf::from))
+        .or_else(|| shell_var(c"HOME").map(|h| PathBuf::from(h).join(".bash_history")));
+    let Some(hist_path) = path else {
+        return EXECUTION_SUCCESS;
+    };
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+    let force = explicit_path.is_some();
+    match dedup_history_file(&hist_path, &histignore, force) {
+        Ok(_) => EXECUTION_SUCCESS,
+        Err(_) => EXECUTION_FAILURE,
+    }
+}
+
+fn shell_var(name: &CStr) -> Option<String> {
+    if let Some(sym) = symbols() {
+        let ptr = unsafe { (sym.get_string_value)(name.as_ptr()) };
+        if !ptr.is_null() {
+            return Some(
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    name.to_str().ok().and_then(|k| std::env::var(k).ok())
+}
+
+fn flag_enabled(name: &CStr) -> bool {
+    !matches!(shell_var(name).as_deref(), Some("0" | "false" | "off"))
+}
+
+fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
+    let path_raw = unsafe {
+        let p = (sym.get_string_value)(c"PATH".as_ptr());
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    };
+    let expired = st
+        .cached_path_at
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(15));
+    if force_path || path_raw != st.cached_path_raw || expired {
+        let mut bins = HashSet::with_capacity(2048);
+        for dir in std::env::split_paths(&path_raw) {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        bins.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        st.cached_path_raw = path_raw;
+        st.cached_path_at = Some(Instant::now());
+        st.path_bins = bins;
+    }
+
+    let ls_raw = unsafe {
+        let p = (sym.get_string_value)(c"LS_COLORS".as_ptr());
+        if p.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    };
+    if ls_raw != st.cached_ls_raw {
+        st.ls_colors = LsColors::from_env_str(&ls_raw);
+        st.cached_ls_raw = ls_raw;
+    }
+}
+
+struct LiveEnv<'a> {
+    sym: &'a Symbols,
+    path_bins: &'a HashSet<String>,
+    ls_colors: &'a LsColors,
+    home: Option<String>,
+}
+
+impl HighlightEnv for LiveEnv<'_> {
+    fn is_valid_command(&self, word: &str) -> bool {
+        if word.is_empty() {
+            return false;
+        }
+        if word.contains('/') {
+            let expanded = if let Some(rest) = word.strip_prefix("~/")
+                && let Some(h) = &self.home
+            {
+                PathBuf::from(h).join(rest)
+            } else {
+                PathBuf::from(word)
+            };
+            if let Ok(meta) = fs::metadata(&expanded) {
+                use std::os::unix::fs::PermissionsExt;
+                return meta.is_file() && (meta.permissions().mode() & 0o111 != 0);
+            }
+            return false;
+        }
+        if self.path_bins.contains(word) {
+            return true;
+        }
+        let Ok(cword) = CString::new(word) else {
+            return false;
+        };
+        unsafe {
+            !(self.sym.find_shell_builtin)(cword.as_ptr()).is_null()
+                || !(self.sym.find_function)(cword.as_ptr()).is_null()
+                || !(self.sym.find_alias)(cword.as_ptr()).is_null()
+        }
+    }
+
+    fn classify_path(&self, word: &str) -> Option<String> {
+        self.ls_colors.style_for_fs_path(word, self.home.as_deref())
+    }
+}
+
+unsafe fn current_buffer(sym: &Symbols) -> Option<(String, usize)> {
+    let buf_ptr = unsafe { *sym.rl_line_buffer };
+    if buf_ptr.is_null() {
+        return None;
+    }
+    let end = usize::try_from(unsafe { (*sym.rl_end).max(0) }).unwrap_or(0);
+    let point = usize::try_from(unsafe { (*sym.rl_point).max(0) })
+        .unwrap_or(0)
+        .min(end);
+    let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>(), end) };
+    let line = std::str::from_utf8(slice).ok()?.to_string();
+    if !line.is_char_boundary(point) {
+        return None;
+    }
+    Some((line, point))
+}
+
+unsafe fn collect_history(sym: &Symbols) -> Vec<String> {
+    let list_ptr = unsafe { (sym.history_list)() };
+    if list_ptr.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let entry_ptr = unsafe { *list_ptr.add(idx) };
+        if entry_ptr.is_null() {
+            break;
+        }
+        let line_ptr = unsafe { (*entry_ptr).line };
+        if !line_ptr.is_null()
+            && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+        {
+            out.push(s.to_string());
+        }
+        idx += 1;
+    }
+    out
+}
+
+unsafe extern "C" fn on_redisplay() {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return;
+        };
+        let outstream = *sym.rl_outstream;
+        if !outstream.is_null() {
+            let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
+        }
+
+        (sym.rl_redisplay)();
+
+        let special_mask = RL_STATE_ISEARCH
+            | RL_STATE_NSEARCH
+            | RL_STATE_SEARCH
+            | RL_STATE_NUMERICARG
+            | RL_STATE_MOREINPUT;
+        let rl_state = *sym.rl_readline_state;
+        let prompt_ptr = *sym.rl_prompt;
+        let disp_ptr = *sym.rl_display_prompt;
+        let custom_prompt = !prompt_ptr.is_null()
+            && !disp_ptr.is_null()
+            && CStr::from_ptr(prompt_ptr) != CStr::from_ptr(disp_ptr);
+
+        if (rl_state & special_mask) == 0
+            && !custom_prompt
+            && let Some((line, cursor_byte)) = current_buffer(sym)
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            refresh_caches(sym, &mut st, false);
+
+            let want_ghost = !st.suppress_ghost && flag_enabled(c"LUMEN_GHOST");
+            let want_hl = flag_enabled(c"LUMEN_HIGHLIGHT");
+
+            let history = if want_ghost && !line.is_empty() && cursor_byte == line.len() {
+                collect_history(sym)
+            } else {
+                Vec::new()
+            };
+            let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            let ghost_opt = if want_ghost {
+                ghost_suffix(&line, cursor_byte, &hist_refs).map(str::to_string)
+            } else {
+                None
+            };
+            let prev_had_ghost = !st.last_ghost.is_empty();
+            st.last_ghost = ghost_opt.clone().unwrap_or_default();
+
+            let home = shell_var(c"HOME");
+            let spans = if want_hl {
+                let env = LiveEnv {
+                    sym,
+                    path_bins: &st.path_bins,
+                    ls_colors: &st.ls_colors,
+                    home,
+                };
+                highlight_line(&line, Some(cursor_byte), &env)
+            } else {
+                Vec::new()
+            };
+
+            let active_prompt_ptr = if disp_ptr.is_null() {
+                prompt_ptr
+            } else {
+                disp_ptr
+            };
+            let prompt_text = if active_prompt_ptr.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(active_prompt_ptr)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let prompt_cols = prompt_last_line_cols(&prompt_text);
+            let screen_width = usize::try_from((*sym.rl_screenwidth).max(0)).unwrap_or(80);
+
+            if (!line.is_empty() || ghost_opt.is_some() || prev_had_ghost)
+                && let Some(frame) = compose_frame(&FrameParams {
+                    prompt_cols,
+                    screen_width,
+                    line: &line,
+                    cursor_byte,
+                    spans: &spans,
+                    ghost: ghost_opt.as_deref(),
+                })
+                && !outstream.is_null()
+            {
+                let _ = libc::fwrite(frame.as_ptr().cast(), 1, frame.len(), outstream);
+            }
+        }
+
+        if !outstream.is_null() {
+            let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
+            let _ = libc::fflush(outstream);
+        }
+    }));
+}
+
+unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, false) {
+            0
+        } else {
+            (sym.rl_forward_char)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_end_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, false) {
+            0
+        } else {
+            (sym.rl_end_of_line)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_forward_word_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, true) {
+            0
+        } else {
+            (sym.rl_forward_word)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
+    let Some((line, point)) = (unsafe { current_buffer(sym) }) else {
+        return false;
+    };
+    if line.is_empty() || point != line.len() || !flag_enabled(c"LUMEN_GHOST") {
+        return false;
+    }
+    let ghost = {
+        let mut st = state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.last_ghost.is_empty() {
+            return false;
+        }
+        let chunk = if word_only {
+            next_suggestion_word(&st.last_ghost).to_string()
+        } else {
+            std::mem::take(&mut st.last_ghost)
+        };
+        st.prefix_search.reset();
+        chunk
+    };
+    if ghost.is_empty() {
+        return false;
+    }
+    let Ok(c_ghost) = CString::new(ghost) else {
+        return false;
+    };
+    unsafe {
+        (sym.rl_insert_text)(c_ghost.as_ptr());
+    }
+    true
+}
+
+unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let Some((line, _)) = current_buffer(sym) else {
+            return (sym.rl_get_previous_history)(count, key);
+        };
+        let history = collect_history(sym);
+        let refs: Vec<&str> = history.iter().map(String::as_str).collect();
+        let replacement = {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.prefix_search.step_up(&line, &refs)
+        };
+        if let Some(new_line) = replacement
+            && let Ok(c_line) = CString::new(new_line.as_str())
+        {
+            (sym.rl_replace_line)(c_line.as_ptr(), 0);
+            *sym.rl_point = *sym.rl_end;
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let Some((line, _)) = current_buffer(sym) else {
+            return (sym.rl_get_next_history)(count, key);
+        };
+        let replacement = {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.prefix_search.step_down(&line)
+        };
+        if let Some(new_line) = replacement {
+            if let Ok(c_line) = CString::new(new_line.as_str()) {
+                (sym.rl_replace_line)(c_line.as_ptr(), 0);
+                *sym.rl_point = *sym.rl_end;
+            }
+            0
+        } else {
+            (sym.rl_get_next_history)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let Some((line, point)) = current_buffer(sym) else {
+            return 0;
+        };
+        let (updated, new_point) = toggle_sudo(&line, point);
+        if let Ok(c_updated) = CString::new(updated) {
+            (sym.rl_replace_line)(c_updated.as_ptr(), 0);
+            *sym.rl_point = c_int::try_from(new_point).unwrap_or(*sym.rl_end);
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let line_opt = current_buffer(sym).map(|(l, _)| l);
+
+        // Repaint once with ghost suppressed so unaccepted ghost text never remains in scrollback.
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = true;
+            st.last_ghost.clear();
+            st.prefix_search.reset();
+        }
+        on_redisplay();
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = false;
+        }
+
+        let tip = if flag_enabled(c"LUMEN_ALIAS_TIP")
+            && let Some(ref line) = line_opt
+        {
+            check_live_alias_tip(sym, line)
+        } else {
+            None
+        };
+
+        let rc = (sym.rl_newline)(count, key);
+
+        if let Some((alias_name, alias_val)) = tip {
+            let outstream = *sym.rl_outstream;
+            let msg = format!("\x1b[38;5;242m💡 alias: {alias_name}='{alias_val}'\x1b[0m\r\n");
+            if !outstream.is_null() {
+                let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);
+                let _ = libc::fflush(outstream);
+            }
+        }
+        rc
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn check_live_alias_tip(sym: &Symbols, line: &str) -> Option<(String, String)> {
+    let all_fn = sym.all_aliases?;
+    let arr = unsafe { all_fn() };
+    if arr.is_null() {
+        return None;
+    }
+    let mut owned: Vec<(String, String)> = Vec::new();
+    let mut i = 0usize;
+    loop {
+        let entry = unsafe { *arr.add(i) };
+        if entry.is_null() {
+            break;
+        }
+        let name_ptr = unsafe { (*entry).name };
+        let val_ptr = unsafe { (*entry).value };
+        if !name_ptr.is_null() && !val_ptr.is_null() {
+            let name = unsafe { CStr::from_ptr(name_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            let val = unsafe { CStr::from_ptr(val_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            owned.push((name, val));
+        }
+        i += 1;
+    }
+    unsafe {
+        libc::free(arr.cast());
+    }
+
+    let pairs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    find_alias_tip(line, &pairs).map(|(n, v)| (n.to_string(), v.to_string()))
+}
+
+unsafe extern "C" fn on_display_matches(
+    matches: *mut *mut c_char,
+    num_matches: c_int,
+    max_length: c_int,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return;
+        };
+        if num_matches < 2 || matches.is_null() || !flag_enabled(c"LUMEN_FZF_TAB") || !has_fzf() {
+            (sym.rl_display_match_list)(matches, num_matches, max_length);
+            let _ = (sym.rl_forced_update_display)();
+            return;
+        }
+
+        let common = ptr_to_str(*matches).unwrap_or_default();
+        let total = usize::try_from(num_matches).unwrap_or(0);
+        let mut candidates = Vec::with_capacity(total);
+        let mut seen = HashSet::with_capacity(total);
+        for idx in 1..=total {
+            if let Some(item) = ptr_to_str(*matches.add(idx))
+                && !item.is_empty()
+                && seen.insert(item.clone())
+            {
+                candidates.push(item);
+            }
+        }
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Wipe ghost suffix and restore cooked terminal state before fzf opens /dev/tty.
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = true;
+        }
+        on_redisplay();
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = false;
+        }
+
+        let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
+        deprep();
+
+        let chosen = run_fzf_picker(&candidates);
+
+        let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
+        prep(1);
+
+        if let Some(choice) = chosen {
+            apply_completion_choice(sym, &common, &choice);
+        }
+
+        let _ = (sym.rl_on_new_line)();
+        let _ = (sym.rl_forced_update_display)();
+    }));
+}
+
+unsafe fn ptr_to_str(p: *mut c_char) -> Option<String> {
+    (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
+}
+
+fn has_fzf() -> bool {
+    state().lock().is_ok_and(|s| s.path_bins.contains("fzf"))
+}
+
+fn run_fzf_picker(candidates: &[String]) -> Option<String> {
+    let tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let mut child = Command::new("fzf")
+        .args([
+            "--read0",
+            "--height=~12",
+            "--layout=reverse",
+            "--cycle",
+            "--no-sort",
+            "--select-1",
+            "--exit-0",
+            "--prompt=❯ ",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(tty))
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        for item in candidates {
+            let _ = stdin.write_all(item.as_bytes());
+            let _ = stdin.write_all(b"\0");
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut out);
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let picked = out.trim_end_matches(['\r', '\n']);
+    (!picked.is_empty()).then(|| picked.to_string())
+}
+
+unsafe fn apply_completion_choice(sym: &Symbols, common: &str, choice: &str) {
+    let is_filename = unsafe { *sym.rl_filename_completion_desired != 0 };
+    let in_quote =
+        unsafe { current_buffer(sym) }.is_some_and(|(line, pt)| is_inside_open_quote(&line[..pt]));
+
+    let mut suffix = if let Some(rest) = choice.strip_prefix(common) {
+        rest.to_string()
+    } else {
+        if let Some((line, pt)) = unsafe { current_buffer(sym) }
+            && pt >= common.len()
+            && line[pt - common.len()..pt].eq_ignore_ascii_case(common)
+        {
+            let start = c_int::try_from(pt - common.len()).unwrap_or(0);
+            let end = c_int::try_from(pt).unwrap_or(0);
+            unsafe {
+                (sym.rl_delete_text)(start, end);
+                *sym.rl_point = start;
+            }
+        }
+        choice.to_string()
+    };
+
+    if is_filename && !in_quote {
+        suffix = escape_filename_chars(&suffix);
+    }
+
+    if is_filename && Path::new(choice).is_dir() {
+        if !choice.ends_with('/') {
+            suffix.push('/');
+        }
+    } else if !in_quote && !choice.ends_with('/') && !choice.ends_with('=') {
+        suffix.push(' ');
+    }
+
+    if let Ok(c_text) = CString::new(suffix) {
+        unsafe {
+            (sym.rl_insert_text)(c_text.as_ptr());
+        }
+    }
+}
+
+fn is_inside_open_quote(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            None => match b {
+                b'\\' => i += 1,
+                b'\'' | b'"' => quote = Some(b),
+                _ => {}
+            },
+            Some(b'\'') => {
+                if b == b'\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => match b {
+                b'\\' => i += 1,
+                b'"' => quote = None,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    quote.is_some()
+}
+
+fn escape_filename_chars(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            ' ' | '\t' | '(' | ')' | '[' | ']' | '&' | ';' | '\'' | '"'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}

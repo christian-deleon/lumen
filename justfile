@@ -15,7 +15,7 @@ fmt:
 check:
     cargo fmt --all --check
     cargo clippy --all-targets --all-features -- -D warnings
-    cargo nextest run --no-tests=warn --all-features
+    cargo nextest run --all-features
     cargo test --doc
 
 # Run test suite via nextest

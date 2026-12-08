@@ -1,0 +1,217 @@
+//! End-to-end PTY integration test driving a real interactive Bash 5+ process with `enable -f`.
+
+#![cfg(unix)]
+#![allow(unsafe_code)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn shared_lib_path() -> PathBuf {
+    let status = Command::new(env!("CARGO"))
+        .args(["build", "--lib", "--quiet"])
+        .status()
+        .expect("cargo build --lib");
+    assert!(status.success(), "cargo build --lib failed");
+
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"),
+        PathBuf::from,
+    );
+    let debug_dir = target_dir.join("debug");
+
+    for candidate in ["liblumen.so", "liblumen.dylib"] {
+        let p = debug_dir.join(candidate);
+        if p.exists() {
+            return p;
+        }
+    }
+    panic!("shared library not found in {}", debug_dir.display());
+}
+
+fn find_modern_bash() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/bash",
+        "/usr/bin/bash",
+        "/bin/bash",
+    ] {
+        let path = Path::new(candidate);
+        if !path.exists() {
+            continue;
+        }
+        let out = Command::new(path)
+            .args(["-c", "printf '%s' \"${BASH_VERSINFO[0]}\""])
+            .output()
+            .ok()?;
+        if let Ok(major_str) = std::str::from_utf8(&out.stdout)
+            && let Ok(major) = major_str.trim().parse::<u32>()
+            && major >= 5
+        {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+fn expect_out(master: &mut fs::File, transcript: &mut String, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        if transcript.contains(needle) {
+            return;
+        }
+        let fd = std::os::fd::AsRawFd::as_raw_fd(master);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => transcript.push_str(&String::from_utf8_lossy(&buf[..n])),
+            }
+        }
+    }
+    panic!("timed out waiting for {needle:?} in PTY transcript:\n{transcript}");
+}
+
+fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::process::Child) {
+    let mut master_fd: libc::c_int = 0;
+    let mut slave_fd: libc::c_int = 0;
+    let mut ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 100,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc_pty = unsafe {
+        libc::openpty(
+            &raw mut master_fd,
+            &raw mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &raw mut ws,
+        )
+    };
+    assert_eq!(rc_pty, 0, "openpty failed");
+
+    let mut cmd = Command::new(bash);
+    cmd.args(["--noprofile", "--rcfile"])
+        .arg(rc)
+        .arg("-i")
+        .env("TERM", "xterm-256color")
+        .env("HOME", home)
+        .env("INPUTRC", "/dev/null");
+
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::close(master_fd);
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::dup2(slave_fd, 0);
+            libc::dup2(slave_fd, 1);
+            libc::dup2(slave_fd, 2);
+            if slave_fd > 2 {
+                libc::close(slave_fd);
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().expect("spawn bash");
+    unsafe {
+        libc::close(slave_fd);
+    }
+    let master = unsafe { fs::File::from_raw_fd(master_fd) };
+    (master, child)
+}
+
+#[test]
+fn interactive_bash_loads_lumen_and_exercises_ghost_prefix_and_alias_tip() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let hist = tmp.path().join("history");
+    fs::write(&hist, "echo alpha_bravo_charlie\npwd\n").expect("seed history");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='LUMEN_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             history -r\n\
+             alias ehw='echo hello_world_alias'\n\
+             enable -f '{}' lumen\n\
+             lumen init\n\
+             lumen status\n",
+            hist.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+
+    expect_out(&mut master, &mut transcript, "attached=true");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    transcript.clear();
+    master.write_all(b"echo alpha_").expect("type prefix");
+    expect_out(&mut master, &mut transcript, "bravo_charlie");
+
+    transcript.clear();
+    master.write_all(b"\x1b[C\r").expect("accept ghost + enter");
+    expect_out(&mut master, &mut transcript, "alpha_bravo_charlie\r\n");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    transcript.clear();
+    master.write_all(b"pwd\r").expect("run pwd");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+    transcript.clear();
+    master.write_all(b"echo \x1b[A\r").expect("prefix up");
+    expect_out(&mut master, &mut transcript, "alpha_bravo_charlie\r\n");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    transcript.clear();
+    master.write_all(b"id\x1bs").expect("type id + Alt+S");
+    expect_out(&mut master, &mut transcript, "sudo");
+    master
+        .write_all(b"\x1bs\x15")
+        .expect("toggle sudo off + Ctrl-U");
+
+    transcript.clear();
+    master
+        .write_all(b"echo hello_world_alias\r")
+        .expect("run aliased cmd");
+    expect_out(
+        &mut master,
+        &mut transcript,
+        "alias: ehw='echo hello_world_alias'",
+    );
+
+    for forbidden in ["\x1b[>c", "\x1b[c", "\x1b[6n", "\x1bPtmux;"] {
+        assert!(
+            !transcript.contains(forbidden),
+            "forbidden terminal query {forbidden:?} emitted!"
+        );
+    }
+
+    let _ = master.write_all(b"exit\r");
+    let _ = child.wait();
+}
