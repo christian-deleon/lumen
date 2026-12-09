@@ -86,6 +86,17 @@ ignore = []
 # picker_scope_dot = "32"
 ```
 
+## Opt-In Settings Disabled by Default
+
+Two features default to `false` to follow a conservative security posture out of the box and can be enabled at any time in `~/.config/lumos/config.toml` or via environment variables:
+
+- **`features.auto_probe` (default: `false`, env: `LUMOS_AUTO_PROBE`):** Disabled by default so Lumos never executes unfamiliar `$PATH` binaries with `--help` automatically while you type. Explicit `Shift+Tab` still discovers and caches a command's subcommand tree on demand. Enabling `auto_probe = true` pre-populates `~/.local/state/lumos/trees/*.tsv` in the background as soon as you type `<cmd> `, lighting up cold-start subcommand syntax highlighting, ghost suggestions, unseen-command fuzzy suggestions, and `Ctrl+R` catalog search before you press `Shift+Tab`. When enabled, background probing still restricts itself to root- or user-owned, non-world-writable compiled binaries (ELF/Mach-O) in absolute, non-world-writable `$PATH` directories, runs in an isolated `setsid` session with `/` as working directory and a 256 KiB output cap, and never runs as `root`.
+  ```toml
+  [features]
+  auto_probe = true
+  ```
+- **`history.dedup_bash_histfile` (default: `false`, env: `LUMOS_HISTORY_DEDUP_BASH_HISTFILE`):** Disabled by default so Lumos does not rewrite Bash's `~/.bash_history` file automatically on shell startup. Lumos's own structured `history.tsv` store remains deduplicated, and `lumos dedup-history` remains available whenever you want to deduplicate `$HISTFILE` on demand.
+
 ## Environment Variables
 
 Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.

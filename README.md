@@ -43,7 +43,7 @@ Then source the loader at the end of `~/.bashrc`:
 [[ -f "$HOME/.local/share/lumos/lumos.bash" ]] && source "$HOME/.local/share/lumos/lumos.bash"
 ```
 
-> **Omarchy:** Place that line at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumos preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, automatically discovers `omarchy` and other CLI subcommand trees from `--help`, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
+> **Omarchy:** Place that line at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumos preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, discovers `omarchy` and other CLI subcommand trees from `--help` on `Shift+Tab` (or automatically in the background when `features.auto_probe = true`), and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
 >
 > **macOS:** Apple's `/bin/bash` is Bash 3.2. Install Bash 5+ via `brew install bash` and use `/opt/homebrew/bin/bash`.
 
@@ -104,6 +104,8 @@ lumos dedup-history [PATH]    # Deduplicate HISTFILE (defaults to $HISTFILE or ~
 ```
 
 Lumos reads `~/.config/lumos/config.toml` (auto-reloaded on save) and honors `LUMOS_*` environment overrides and `NO_COLOR`. See [docs/configuration.md](docs/configuration.md) for the full schema, Omarchy theme & color palette options, and environment variable reference.
+
+> **Background `--help` probing is opt-in (`features.auto_probe = false`):** By default, Lumos never executes external `$PATH` binaries while you type—pressing `Shift+Tab` discovers and caches a CLI's subcommand tree on demand. If you want automatic background discovery as you type (for cold-start subcommand highlighting, ghost suggestions, and `Ctrl+R` catalog search before pressing `Shift+Tab`), opt in via `~/.config/lumos/config.toml` (`[features]` → `auto_probe = true`) or `export LUMOS_AUTO_PROBE=1`. See [docs/configuration.md](docs/configuration.md#opt-in-settings-disabled-by-default) for details.
 
 ## Contributing & Security
 
