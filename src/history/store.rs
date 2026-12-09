@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::config::LumnConfig;
+use crate::config::LumosConfig;
 use crate::expand::expand_line;
 
 use super::bash_histfile::is_timestamp_line;
@@ -18,7 +18,7 @@ use super::hygiene::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
 
-const HISTORY_HEADER_PREFIX: &str = "# lumn history v1 gen=";
+const HISTORY_HEADER_PREFIX: &str = "# lumos history v1 gen=";
 const COMPACT_EVENT_THRESHOLD: usize = 250;
 const MAX_SCOPES_PER_ENTRY: usize = 8;
 const SCOPE_SEP: char = '\x1f';
@@ -34,28 +34,28 @@ fn next_generation() -> u64 {
     (nanos ^ (pid.rotate_left(17)) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
 }
 
-/// Resolve Lumn's structured history path (`LUMN_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`).
+/// Resolve Lumos's structured history path (`LUMOS_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`).
 pub fn default_history_path(
-    lumn_state_dir: Option<&str>,
+    lumos_state_dir: Option<&str>,
     xdg_state_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = lumn_state_dir.filter(|s| !s.is_empty()) {
+    if let Some(dir) = lumos_state_dir.filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(dir).join("history.tsv"));
     }
     if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("lumn").join("history.tsv"));
+        return Some(PathBuf::from(xdg).join("lumos").join("history.tsv"));
     }
     home.filter(|s| !s.is_empty()).map(|h| {
         PathBuf::from(h)
             .join(".local")
             .join("state")
-            .join("lumn")
+            .join("lumos")
             .join("history.tsv")
     })
 }
 
-/// A single deduplicated command record in Lumn's structured history store.
+/// A single deduplicated command record in Lumos's structured history store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub cmd: String,
@@ -294,7 +294,7 @@ impl HistoryStore {
         &mut self,
         bash_hist_content: &str,
         aliases: &HashMap<String, String, S>,
-        cfg: &LumnConfig,
+        cfg: &LumosConfig,
         histignore: &str,
     ) -> usize {
         let mut pending_ts: u64 = 0;
@@ -347,7 +347,7 @@ impl HistoryStore {
         &mut self,
         path: Option<&Path>,
         aliases: &HashMap<String, String, S>,
-        cfg: &LumnConfig,
+        cfg: &LumosConfig,
     ) -> io::Result<usize> {
         if !cfg.history.expand_historical || self.entries.is_empty() {
             return Ok(0);
@@ -425,7 +425,7 @@ impl HistoryStore {
         }
 
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".history.tsv.lumn.{}", std::process::id()));
+        let tmp = parent.join(format!(".history.tsv.lumos.{}", std::process::id()));
         fs::write(&tmp, out.as_bytes())?;
         set_private_permissions(&tmp);
         if let Err(err) = fs::rename(&tmp, path) {
@@ -877,7 +877,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("history.tsv");
 
-        let mut cfg = LumnConfig::default();
+        let mut cfg = LumosConfig::default();
         cfg.abbreviations.insert("J".into(), "| jq".into());
         let aliases = HashMap::from([
             ("kp".to_string(), "kubectl get pods".to_string()),

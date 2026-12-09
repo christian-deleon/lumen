@@ -17,7 +17,7 @@ use std::ffi::{CStr, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
-use commands::{dispatch_subcommand, unload_lumn};
+use commands::{dispatch_subcommand, unload_lumos};
 use symbols::EXECUTION_FAILURE;
 
 const BUILTIN_ENABLED: c_int = 0x01;
@@ -66,25 +66,25 @@ static LONG_DOC: NullTermDocs = NullTermDocs([
 
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub static mut lumn_struct: BashBuiltin = BashBuiltin {
-    name: c"lumn".as_ptr(),
-    function: lumn_builtin,
+pub static mut lumos_struct: BashBuiltin = BashBuiltin {
+    name: c"lumos".as_ptr(),
+    function: lumos_builtin,
     flags: BUILTIN_ENABLED,
     long_doc: LONG_DOC.0.as_ptr(),
     short_doc:
-        c"lumn [init | reload | status | doctor | import-history [PATH] | dedup-history [PATH]]"
+        c"lumos [init | reload | status | doctor | import-history [PATH] | dedup-history [PATH]]"
             .as_ptr(),
     handle: ptr::null(),
 };
 
-/// Entry point invoked by Bash when `lumn` runs after `enable -f`.
+/// Entry point invoked by Bash when `lumos` runs after `enable -f`.
 ///
 /// # Safety
 ///
 /// `list` must be either null or a valid Bash `WORD_LIST` linked list for the duration of the call.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lumn_builtin(list: *mut WordList) -> c_int {
+pub unsafe extern "C" fn lumos_builtin(list: *mut WordList) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let args = unsafe { collect_word_list(list) };
         dispatch_subcommand(&args)
@@ -92,7 +92,7 @@ pub unsafe extern "C" fn lumn_builtin(list: *mut WordList) -> c_int {
     .unwrap_or(EXECUTION_FAILURE)
 }
 
-/// Lifecycle hook invoked by Bash when `enable -d lumn` unloads the builtin.
+/// Lifecycle hook invoked by Bash when `enable -d lumos` unloads the builtin.
 /// Restores stock Readline hooks and keybindings before `dlclose`.
 ///
 /// # Safety
@@ -100,8 +100,8 @@ pub unsafe extern "C" fn lumn_builtin(list: *mut WordList) -> c_int {
 /// Invoked by Bash's builtin unload machinery with a null or valid C string pointer.
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn lumn_builtin_unload(_name: *const c_char) {
-    let _ = catch_unwind(AssertUnwindSafe(unload_lumn));
+pub unsafe extern "C" fn lumos_builtin_unload(_name: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(unload_lumos));
 }
 
 #[allow(unsafe_code)]

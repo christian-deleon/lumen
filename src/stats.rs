@@ -1,7 +1,7 @@
 //! Frecency (frequency + recency) usage statistics for commands, subcommands, and full lines.
 //!
-//! Persisted as a compact, human-readable TSV file under `~/.local/state/lumn/stats.tsv`
-//! (or `$XDG_STATE_HOME/lumn/stats.tsv`). Concurrent shells merge pending increments on save
+//! Persisted as a compact, human-readable TSV file under `~/.local/state/lumos/stats.tsv`
+//! (or `$XDG_STATE_HOME/lumos/stats.tsv`). Concurrent shells merge pending increments on save
 //! so multiple open tmux panes never clobber each other's counts.
 
 use std::collections::{HashMap, HashSet};
@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const HEADER: &str = "# lumn stats v1";
+const HEADER: &str = "# lumos stats v1";
 const MAX_LINES: usize = 4000;
 const MAX_DIR_LINES: usize = 6000;
 const MAX_COMMANDS: usize = 1000;
@@ -370,23 +370,23 @@ impl StatsStore {
     }
 }
 
-/// Resolve the default stats file path from `LUMN_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`.
+/// Resolve the default stats file path from `LUMOS_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`.
 pub fn default_stats_path(
-    lumn_state_dir: Option<&str>,
+    lumos_state_dir: Option<&str>,
     xdg_state_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = lumn_state_dir.filter(|s| !s.is_empty()) {
+    if let Some(dir) = lumos_state_dir.filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(dir).join("stats.tsv"));
     }
     if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("lumn").join("stats.tsv"));
+        return Some(PathBuf::from(xdg).join("lumos").join("stats.tsv"));
     }
     home.filter(|s| !s.is_empty()).map(|h| {
         PathBuf::from(h)
             .join(".local")
             .join("state")
-            .join("lumn")
+            .join("lumos")
             .join("stats.tsv")
     })
 }
@@ -635,16 +635,16 @@ mod tests {
     #[test]
     fn default_stats_path_respects_override_and_xdg() {
         assert_eq!(
-            default_stats_path(Some("/tmp/lumn"), Some("/xdg"), Some("/home/u")),
-            Some(PathBuf::from("/tmp/lumn/stats.tsv"))
+            default_stats_path(Some("/tmp/lumos"), Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/tmp/lumos/stats.tsv"))
         );
         assert_eq!(
             default_stats_path(None, Some("/xdg"), Some("/home/u")),
-            Some(PathBuf::from("/xdg/lumn/stats.tsv"))
+            Some(PathBuf::from("/xdg/lumos/stats.tsv"))
         );
         assert_eq!(
             default_stats_path(None, None, Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/state/lumn/stats.tsv"))
+            Some(PathBuf::from("/home/u/.local/state/lumos/stats.tsv"))
         );
     }
 
@@ -655,14 +655,14 @@ mod tests {
         let now = 1_700_000_000;
 
         let mut store = StatsStore::new();
-        store.record_with_scope("cargo nextest run", Some("/repos/lumn"), now);
+        store.record_with_scope("cargo nextest run", Some("/repos/lumos"), now);
         store.record_with_scope("kubectl get pods", Some("/repos/infra"), now + 1);
         store.flush_to_file(&path, now + 2).expect("flush");
 
         let reloaded = StatsStore::load_file(&path);
         assert!(
             reloaded
-                .dir_line_score("/repos/lumn", "cargo nextest run", now + 2)
+                .dir_line_score("/repos/lumos", "cargo nextest run", now + 2)
                 .is_some()
         );
         assert!(
@@ -679,7 +679,7 @@ mod tests {
         assert!(after.line_score("cargo nextest run", now + 3).is_none());
         assert!(
             after
-                .dir_line_score("/repos/lumn", "cargo nextest run", now + 3)
+                .dir_line_score("/repos/lumos", "cargo nextest run", now + 3)
                 .is_none()
         );
         assert!(after.line_score("kubectl get pods", now + 3).is_some());

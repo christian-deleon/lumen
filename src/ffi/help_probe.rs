@@ -124,7 +124,7 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, state_dir: &Path) {
 
     let cmd_owned = cmd.to_string();
     let _ = std::thread::Builder::new()
-        .name("lumn-probe".to_string())
+        .name("lumos-probe".to_string())
         .spawn(move || {
             let deadline = Instant::now() + Duration::from_millis(1200);
             let discovered = walk_command_tree_batched(

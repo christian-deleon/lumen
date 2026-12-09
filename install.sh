@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install a prebuilt Lumn release (lumn.so + lumn.bash) with SHA-256 verification.
+# Install a prebuilt Lumos release (lumos.so + lumos.bash) with SHA-256 verification.
 #
 # Usage: install.sh [VERSION]
 #   VERSION defaults to the latest GitHub Release (e.g. v0.7.0).
@@ -7,9 +7,9 @@ set -Eeuo pipefail
 shopt -s inherit_errexit nullglob
 IFS=$'\n\t'
 
-readonly REPO="christian-deleon/lumn"
-readonly LIB_DIR="${LUMN_LIB_DIR:-$HOME/.local/lib/lumn}"
-readonly SHARE_DIR="${LUMN_SHARE_DIR:-$HOME/.local/share/lumn}"
+readonly REPO="christian-deleon/lumos"
+readonly LIB_DIR="${LUMOS_LIB_DIR:-$HOME/.local/lib/lumos}"
+readonly SHARE_DIR="${LUMOS_SHARE_DIR:-$HOME/.local/share/lumos}"
 
 die() {
     printf '%s: %s\n' "${0##*/}" "$*" >&2
@@ -82,7 +82,7 @@ main() {
     platform=$(detect_platform)
     tag=$(resolve_version "${1-}")
     version="${tag#v}"
-    archive="lumn-${version}-${platform}.tar.gz"
+    archive="lumos-${version}-${platform}.tar.gz"
     base_url="https://github.com/${REPO}/releases/download/${tag}"
 
     tmp=$(mktemp -d) || die "mktemp failed"
@@ -97,21 +97,21 @@ main() {
     verify_checksum "$tmp/$archive" "$tmp/checksums.txt" "$archive"
 
     tar -xzf "$tmp/$archive" -C "$tmp"
-    [[ -f "$tmp/lumn.so" ]] || die "archive missing lumn.so"
+    [[ -f "$tmp/lumos.so" ]] || die "archive missing lumos.so"
 
     mkdir -p -- "$LIB_DIR" "$SHARE_DIR"
-    cp -- "$tmp/lumn.so" "$LIB_DIR/.lumn.so.new"
-    chmod 755 -- "$LIB_DIR/.lumn.so.new"
-    mv -f -- "$LIB_DIR/.lumn.so.new" "$LIB_DIR/lumn.so"
+    cp -- "$tmp/lumos.so" "$LIB_DIR/.lumos.so.new"
+    chmod 755 -- "$LIB_DIR/.lumos.so.new"
+    mv -f -- "$LIB_DIR/.lumos.so.new" "$LIB_DIR/lumos.so"
 
-    if [[ -f "$tmp/lumn.bash" ]]; then
-        cp -- "$tmp/lumn.bash" "$SHARE_DIR/lumn.bash"
-        chmod 644 -- "$SHARE_DIR/lumn.bash"
+    if [[ -f "$tmp/lumos.bash" ]]; then
+        cp -- "$tmp/lumos.bash" "$SHARE_DIR/lumos.bash"
+        chmod 644 -- "$SHARE_DIR/lumos.bash"
     fi
 
-    printf 'Installed %s/lumn.so\n' "$LIB_DIR"
+    printf 'Installed %s/lumos.so\n' "$LIB_DIR"
     printf '\nAdd this line to the end of your ~/.bashrc:\n\n'
-    printf '  [[ -f "%s/lumn.bash" ]] && source "%s/lumn.bash"\n' "$SHARE_DIR" "$SHARE_DIR"
+    printf '  [[ -f "%s/lumos.bash" ]] && source "%s/lumos.bash"\n' "$SHARE_DIR" "$SHARE_DIR"
 }
 
 main "$@"

@@ -225,7 +225,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
     })
 }
 
-/// Pin this shared object in process memory so `enable -d lumn` cannot unmap code pages
+/// Pin this shared object in process memory so `enable -d lumos` cannot unmap code pages
 /// while Readline still holds any keymap or callback references.
 pub(super) fn pin_self_dso() {
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };

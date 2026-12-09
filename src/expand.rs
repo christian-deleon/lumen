@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
-use crate::config::{AliasExpandConfig, LumnConfig};
+use crate::config::{AliasExpandConfig, LumosConfig};
 
 /// Result of running Enter-time expansions on a command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +163,7 @@ fn expand_dot_path(word: &str) -> Option<String> {
 pub fn expand_line<S: BuildHasher>(
     line: &str,
     aliases: &HashMap<String, String, S>,
-    config: &LumnConfig,
+    config: &LumosConfig,
 ) -> ExpandResult {
     let tokens = tokenize(line);
     if tokens.is_empty() {
@@ -322,8 +322,8 @@ mod tests {
         ])
     }
 
-    fn sample_config() -> LumnConfig {
-        let mut cfg = LumnConfig::default();
+    fn sample_config() -> LumosConfig {
+        let mut cfg = LumosConfig::default();
         cfg.alias_expand.ignore = vec!["la".into(), "assume".into()];
         cfg.abbreviations = HashMap::from([
             ("L".into(), "| less".into()),

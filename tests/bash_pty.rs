@@ -24,7 +24,7 @@ fn shared_lib_path() -> PathBuf {
     );
     let debug_dir = target_dir.join("debug");
 
-    for candidate in ["liblumn.so", "liblumn.dylib"] {
+    for candidate in ["liblumos.so", "liblumos.dylib"] {
         let p = debug_dir.join(candidate);
         if p.exists() {
             return p;
@@ -111,8 +111,8 @@ fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::proces
         .env("INPUTRC", "/dev/null")
         .env_remove("XDG_STATE_HOME")
         .env_remove("XDG_CONFIG_HOME")
-        .env_remove("LUMN_STATE_DIR")
-        .env_remove("LUMN_CONFIG");
+        .env_remove("LUMOS_STATE_DIR")
+        .env_remove("LUMOS_CONFIG");
 
     unsafe {
         cmd.pre_exec(move || {
@@ -144,7 +144,7 @@ fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::proces
 }
 
 #[test]
-fn interactive_bash_loads_lumn_and_exercises_ghost_prefix_and_alias_tip() {
+fn interactive_bash_loads_lumos_and_exercises_ghost_prefix_and_alias_tip() {
     let Some(bash) = find_modern_bash() else {
         eprintln!("skipping PTY test: Bash 5+ not found");
         return;
@@ -158,13 +158,13 @@ fn interactive_bash_loads_lumn_and_exercises_ghost_prefix_and_alias_tip() {
     fs::write(
         &rc,
         format!(
-            "PS1='LUMN_PROMPT> '\n\
+            "PS1='LUMOS_PROMPT> '\n\
              HISTFILE='{}'\n\
              history -r\n\
              alias ehw='echo hello_world_alias'\n\
-             enable -f '{}' lumn\n\
-             lumn init\n\
-             lumn status\n",
+             enable -f '{}' lumos\n\
+             lumos init\n\
+             lumos status\n",
             hist.display(),
             lib.display()
         ),
@@ -175,7 +175,7 @@ fn interactive_bash_loads_lumn_and_exercises_ghost_prefix_and_alias_tip() {
     let mut transcript = String::new();
 
     expect_out(&mut master, &mut transcript, "attached=true");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     transcript.clear();
     master.write_all(b"echo alpha_").expect("type prefix");
@@ -184,15 +184,15 @@ fn interactive_bash_loads_lumn_and_exercises_ghost_prefix_and_alias_tip() {
     transcript.clear();
     master.write_all(b"\x1b[C\r").expect("accept ghost + enter");
     expect_out(&mut master, &mut transcript, "alpha_bravo_charlie\r\n");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     transcript.clear();
     master.write_all(b"pwd\r").expect("run pwd");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
     transcript.clear();
     master.write_all(b"echo \x1b[A\r").expect("prefix up");
     expect_out(&mut master, &mut transcript, "alpha_bravo_charlie\r\n");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     transcript.clear();
     master.write_all(b"id\x1bs").expect("type id + Alt+S");
@@ -210,7 +210,7 @@ fn interactive_bash_loads_lumn_and_exercises_ghost_prefix_and_alias_tip() {
         &mut transcript,
         "alias: ehw='echo hello_world_alias'",
     );
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     for forbidden in ["\x1b[>c", "\x1b[c", "\x1b[6n", "\x1bPtmux;"] {
         assert!(
@@ -250,13 +250,13 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     fs::write(
         &rc,
         format!(
-            "PS1='LUMN_PROMPT> '\n\
+            "PS1='LUMOS_PROMPT> '\n\
              HISTFILE='{}'\n\
-             export LUMN_STATE_DIR='{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
              bind '\"\\C-i\": menu-complete'\n\
-             enable -f '{}' lumn\n\
-             lumn init\n\
-             lumn status\n\
+             enable -f '{}' lumos\n\
+             lumos init\n\
+             lumos status\n\
              bind -q complete\n",
             tmp.path().join("empty_history").display(),
             state_dir.display(),
@@ -271,7 +271,7 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     expect_out(&mut master, &mut transcript, "frecency=true");
     expect_out(&mut master, &mut transcript, "complete can be invoked via");
     expect_out(&mut master, &mut transcript, "\\C-i");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // Cold-start command fallback: `print` -> `f` (`printf` builtin).
     transcript.clear();
@@ -303,7 +303,7 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
         .write_all(b"echo frecency_probe\r")
         .expect("run echo");
     expect_out(&mut master, &mut transcript, "frecency_probe\r\n");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     let stats_content =
         fs::read_to_string(state_dir.join("stats.tsv")).expect("stats.tsv persisted");
@@ -332,13 +332,13 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     fs::write(
         &rc,
         format!(
-            "PS1='LUMN_PROMPT> '\n\
+            "PS1='LUMOS_PROMPT> '\n\
              HISTFILE='{}'\n\
-             export LUMN_STATE_DIR='{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
              alias myecho='echo expanded_prefix'\n\
-             enable -f '{}' lumn\n\
-             lumn init\n\
-             lumn status\n",
+             enable -f '{}' lumos\n\
+             lumos init\n\
+             lumos status\n",
             hist.display(),
             state_dir.display(),
             lib.display()
@@ -350,7 +350,7 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     let mut transcript = String::new();
 
     expect_out(&mut master, &mut transcript, "history=1");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // 1. Imported & expanded entry is persisted in history.tsv.
     let initial_hist =
@@ -366,9 +366,9 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     // 3. Running a nonexistent command (exit 127) auto-prunes it from history.tsv.
     transcript.clear();
     master
-        .write_all(b"nonexistent_lumn_typo_999\r")
+        .write_all(b"nonexistent_lumos_typo_999\r")
         .expect("run typo");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // 4. Running a command with a literal secret executes cleanly but never lands in history.tsv or stats.tsv.
     transcript.clear();
@@ -376,7 +376,7 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
         .write_all(b"GITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwx echo secret_ok\r")
         .expect("run secret cmd");
     expect_out(&mut master, &mut transcript, "secret_ok\r\n");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     // 5. Running a normal command persists to history.tsv with trailing whitespace trimmed.
     transcript.clear();
@@ -384,12 +384,12 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
         .write_all(b"echo kept_clean_cmd   \r")
         .expect("run clean cmd");
     expect_out(&mut master, &mut transcript, "kept_clean_cmd\r\n");
-    expect_out(&mut master, &mut transcript, "LUMN_PROMPT> ");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
     let final_hist =
         fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv readable");
     assert!(final_hist.contains("echo kept_clean_cmd\n"));
-    assert!(final_hist.contains("D\tnonexistent_lumn_typo_999\n"));
+    assert!(final_hist.contains("D\tnonexistent_lumos_typo_999\n"));
     assert!(!final_hist.contains("ghp_1234567890"));
     if let Ok(stats_raw) = fs::read_to_string(state_dir.join("stats.tsv")) {
         assert!(!stats_raw.contains("ghp_1234567890"));
@@ -410,14 +410,14 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
     let lib = shared_lib_path();
     let tmp = tempfile::tempdir().expect("tempdir");
 
-    // 1. `enable -d lumn` after `lumn init` must cleanly restore Readline without SIGSEGV.
+    // 1. `enable -d lumos` after `lumos init` must cleanly restore Readline without SIGSEGV.
     let rc_unload = tmp.path().join("bashrc_unload");
     fs::write(
         &rc_unload,
         format!(
             "PS1='UNLOAD_PROMPT> '\n\
-             enable -f '{}' lumn\n\
-             lumn init\n",
+             enable -f '{}' lumos\n\
+             lumos init\n",
             lib.display()
         ),
     )
@@ -427,7 +427,7 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
     expect_out(&mut master, &mut transcript, "UNLOAD_PROMPT> ");
     transcript.clear();
     master
-        .write_all(b"enable -d lumn\recho ALIVE_AFTER_UNLOAD\r")
+        .write_all(b"enable -d lumos\recho ALIVE_AFTER_UNLOAD\r")
         .expect("unload + echo");
     expect_out(&mut master, &mut transcript, "ALIVE_AFTER_UNLOAD\r\n");
     let _ = master.write_all(b"exit\r");
@@ -435,7 +435,7 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
     let _ = child.kill();
     let _ = child.wait();
 
-    // 2. Vi mode (even enabled after `lumn init`) must still bind Lumn in vi-insert & vi-command.
+    // 2. Vi mode (even enabled after `lumos init`) must still bind Lumos in vi-insert & vi-command.
     let state_dir = tmp.path().join("vi_state");
     let rc_vi = tmp.path().join("bashrc_vi");
     fs::write(
@@ -443,10 +443,10 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
         format!(
             "PS1='VI_PROMPT> '\n\
              HISTFILE='{}'\n\
-             export LUMN_STATE_DIR='{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
              alias viexp='echo VI_EXPANDED_OK'\n\
-             enable -f '{}' lumn\n\
-             lumn init\n\
+             enable -f '{}' lumos\n\
+             lumos init\n\
              set -o vi\n",
             tmp.path().join("vi_hist").display(),
             state_dir.display(),

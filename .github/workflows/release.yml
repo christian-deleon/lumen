@@ -52,7 +52,7 @@ jobs:
       - name: Verify glibc symbol ceiling (<= 2.28) and zero libreadline link
         run: |
           set -euo pipefail
-          so="target/${{ matrix.target }}/release/liblumn.so"
+          so="target/${{ matrix.target }}/release/liblumos.so"
           if readelf -d "$so" | grep -q 'libreadline'; then
             echo "ERROR: $so must not link libreadline" >&2
             exit 1
@@ -68,16 +68,16 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           staging="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/liblumn.so" "$staging/lumn.so"
-          cp share/lumn.bash "$staging/lumn.bash"
+          cp "target/${{ matrix.target }}/release/liblumos.so" "$staging/lumos.so"
+          cp share/lumos.bash "$staging/lumos.bash"
           cp LICENSE "$staging/LICENSE"
-          chmod 755 "$staging/lumn.so"
-          chmod 644 "$staging/lumn.bash" "$staging/LICENSE"
-          tar -C "$staging" -czf "lumn-${version}-linux_${{ matrix.arch }}.tar.gz" lumn.so lumn.bash LICENSE
+          chmod 755 "$staging/lumos.so"
+          chmod 644 "$staging/lumos.bash" "$staging/LICENSE"
+          tar -C "$staging" -czf "lumos-${version}-linux_${{ matrix.arch }}.tar.gz" lumos.so lumos.bash LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: asset-linux-${{ matrix.arch }}
-          path: lumn-*-linux_${{ matrix.arch }}.tar.gz
+          path: lumos-*-linux_${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   build-macos:
@@ -105,16 +105,16 @@ jobs:
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
           staging="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/liblumn.dylib" "$staging/lumn.so"
-          cp share/lumn.bash "$staging/lumn.bash"
+          cp "target/${{ matrix.target }}/release/liblumos.dylib" "$staging/lumos.so"
+          cp share/lumos.bash "$staging/lumos.bash"
           cp LICENSE "$staging/LICENSE"
-          chmod 755 "$staging/lumn.so"
-          chmod 644 "$staging/lumn.bash" "$staging/LICENSE"
-          tar -C "$staging" -czf "lumn-${version}-darwin_${{ matrix.arch }}.tar.gz" lumn.so lumn.bash LICENSE
+          chmod 755 "$staging/lumos.so"
+          chmod 644 "$staging/lumos.bash" "$staging/LICENSE"
+          tar -C "$staging" -czf "lumos-${version}-darwin_${{ matrix.arch }}.tar.gz" lumos.so lumos.bash LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: asset-darwin-${{ matrix.arch }}
-          path: lumn-*-darwin_${{ matrix.arch }}.tar.gz
+          path: lumos-*-darwin_${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -129,12 +129,12 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum lumn-*.tar.gz | sort -k2 > checksums.txt
+          sha256sum lumos-*.tar.gz | sort -k2 > checksums.txt
           cat checksums.txt
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/lumn-*.tar.gz
+            dist/lumos-*.tar.gz
             dist/checksums.txt

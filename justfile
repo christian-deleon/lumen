@@ -23,29 +23,29 @@ check:
 test *args='':
     cargo nextest run --all-features {{ args }}
 
-# Build optimized shared library and stage ~/.local/lib/lumn/lumn.so + loader
+# Build optimized shared library and stage ~/.local/lib/lumos/lumos.so + loader
 [group('build')]
 install-local:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release
-    lib_dir="${LUMN_LIB_DIR:-$HOME/.local/lib/lumn}"
-    share_dir="${LUMN_SHARE_DIR:-$HOME/.local/share/lumn}"
+    lib_dir="${LUMOS_LIB_DIR:-$HOME/.local/lib/lumos}"
+    share_dir="${LUMOS_SHARE_DIR:-$HOME/.local/share/lumos}"
     mkdir -p -- "$lib_dir" "$share_dir"
-    if [[ -f target/release/liblumn.so ]]; then
-        src=target/release/liblumn.so
-    elif [[ -f target/release/liblumn.dylib ]]; then
-        src=target/release/liblumn.dylib
+    if [[ -f target/release/liblumos.so ]]; then
+        src=target/release/liblumos.so
+    elif [[ -f target/release/liblumos.dylib ]]; then
+        src=target/release/liblumos.dylib
     else
         echo "No shared library produced under target/release/" >&2
         exit 1
     fi
-    cp -- "$src" "$lib_dir/.lumn.so.new"
-    chmod 755 -- "$lib_dir/.lumn.so.new"
-    mv -f -- "$lib_dir/.lumn.so.new" "$lib_dir/lumn.so"
-    cp -- share/lumn.bash "$share_dir/lumn.bash"
-    chmod 644 -- "$share_dir/lumn.bash"
-    echo "Installed $lib_dir/lumn.so and $share_dir/lumn.bash"
+    cp -- "$src" "$lib_dir/.lumos.so.new"
+    chmod 755 -- "$lib_dir/.lumos.so.new"
+    mv -f -- "$lib_dir/.lumos.so.new" "$lib_dir/lumos.so"
+    cp -- share/lumos.bash "$share_dir/lumos.bash"
+    chmod 644 -- "$share_dir/lumos.bash"
+    echo "Installed $lib_dir/lumos.so and $share_dir/lumos.bash"
 
 # Bump version (patch | minor | major | X.Y.Z), run checks, commit, and tag
 [group('release')]
@@ -88,16 +88,16 @@ release bump:
     echo "Bumping ${current} -> ${next}"
     sed -i.bak -E "s/^version = \"${current}\"/version = \"${next}\"/" Cargo.toml
     rm -f Cargo.toml.bak
-    sed -i.bak -E "s/v${current}\/lumn-${current}-/v${next}\/lumn-${next}-/g" README.md
+    sed -i.bak -E "s/v${current}\/lumos-${current}-/v${next}\/lumos-${next}-/g" README.md
     rm -f README.md.bak
-    sed -i.bak -E "s/^pkgver=${current}$/pkgver=${next}/" packaging/aur/lumn-bin/PKGBUILD
-    rm -f packaging/aur/lumn-bin/PKGBUILD.bak
-    sed -i.bak -E "s/^  version \"${current}\"$/  version \"${next}\"/" packaging/homebrew/lumn.rb
-    rm -f packaging/homebrew/lumn.rb.bak
+    sed -i.bak -E "s/^pkgver=${current}$/pkgver=${next}/" packaging/aur/lumos-bin/PKGBUILD
+    rm -f packaging/aur/lumos-bin/PKGBUILD.bak
+    sed -i.bak -E "s/^  version \"${current}\"$/  version \"${next}\"/" packaging/homebrew/lumos.rb
+    rm -f packaging/homebrew/lumos.rb.bak
 
     just check
 
-    git add Cargo.toml Cargo.lock README.md packaging/aur/lumn-bin/PKGBUILD packaging/homebrew/lumn.rb
+    git add Cargo.toml Cargo.lock README.md packaging/aur/lumos-bin/PKGBUILD packaging/homebrew/lumos.rb
     git commit -m "chore(release): bump version to ${next}"
     git tag -a "${tag}" -m "${tag}"
     echo "Created commit and annotated tag ${tag}. Push with: git push --follow-tags (or git push origin main ${tag})"

@@ -23,7 +23,7 @@
         in
         {
           default = pkgs.rustPlatform.buildRustPackage {
-            pname = "lumn";
+            pname = "lumos";
             version = cargoToml.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
@@ -31,20 +31,20 @@
 
             installPhase = ''
               runHook preInstall
-              install -Dm755 "target/"*"/release/liblumn.${ext}" "$out/lib/lumn/lumn.so"
-              install -Dm644 share/lumn.bash "$out/share/lumn/lumn.bash"
-              install -Dm644 LICENSE "$out/share/licenses/lumn/LICENSE"
+              install -Dm755 "target/"*"/release/liblumos.${ext}" "$out/lib/lumos/lumos.so"
+              install -Dm644 share/lumos.bash "$out/share/lumos/lumos.bash"
+              install -Dm644 LICENSE "$out/share/licenses/lumos/LICENSE"
               runHook postInstall
             '';
 
             meta = with pkgs.lib; {
               description = cargoToml.package.description;
-              homepage = "https://github.com/christian-deleon/lumn";
+              homepage = "https://github.com/christian-deleon/lumos";
               license = licenses.mit;
               platforms = platforms.unix;
             };
           };
-          lumn = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          lumos = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
         });
     };
 }

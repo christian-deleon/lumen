@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::config::LumnConfig;
+use crate::config::LumosConfig;
 use crate::history::{HistoryStore, dedup_history_file, default_history_path};
 use crate::stats::{StatsStore, default_stats_path};
 
@@ -35,7 +35,7 @@ pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
         Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
         Some(other) => {
             eprintln!(
-                "lumn: unknown subcommand '{other}' (expected: init, reload, status, doctor, import-history, dedup-history)"
+                "lumos: unknown subcommand '{other}' (expected: init, reload, status, doctor, import-history, dedup-history)"
             );
             EXECUTION_FAILURE
         }
@@ -67,7 +67,7 @@ fn cmd_init() -> c_int {
     EXECUTION_SUCCESS
 }
 
-pub(super) fn unload_lumn() {
+pub(super) fn unload_lumos() {
     let Some(sym) = symbols() else {
         return;
     };
@@ -78,9 +78,9 @@ pub(super) fn unload_lumn() {
     st.attached = false;
 }
 
-fn bind_readline_keys(sym: &Symbols, cfg: &LumnConfig) {
+fn bind_readline_keys(sym: &Symbols, cfg: &LumosConfig) {
     // Bind full interactive keyset across Emacs and Vi insert keymaps so `set -o vi`
-    // before or after `lumn init` works seamlessly.
+    // before or after `lumos init` works seamlessly.
     for map in [c"emacs", c"vi-insert"] {
         for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
             sym.bind_keyseq_in_map(map, seq, on_forward_or_accept);
@@ -174,13 +174,13 @@ fn restore_readline_keys(sym: &Symbols) {
     }
 }
 
-fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumnConfig) {
-    let lumn_state_dir = shell_var(c"LUMN_STATE_DIR");
+fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfig) {
+    let lumos_state_dir = shell_var(c"LUMOS_STATE_DIR");
     let xdg_state_home = shell_var(c"XDG_STATE_HOME");
     let home = shell_var(c"HOME");
 
     st.stats_path = default_stats_path(
-        lumn_state_dir.as_deref(),
+        lumos_state_dir.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     );
@@ -190,7 +190,7 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumnConfig
     st.stats_seeded = st.stats.total_entries() > 0;
 
     st.history_path = default_history_path(
-        lumn_state_dir.as_deref(),
+        lumos_state_dir.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     );
@@ -283,7 +283,7 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumn {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumos {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -341,7 +341,7 @@ fn cmd_doctor() -> c_int {
         )
     };
 
-    println!("lumn doctor ({})", env!("CARGO_PKG_VERSION"));
+    println!("lumos doctor ({})", env!("CARGO_PKG_VERSION"));
     println!("  bash:            {bash_ver}");
     println!("  readline:        {rl_ver}");
     println!("  term:            {term} (tty={tty}, no_color={no_color})");
@@ -353,7 +353,7 @@ fn cmd_doctor() -> c_int {
     println!("  stats_store:     {stats_path}");
     if attached && !hook_ok {
         println!(
-            "  warning:         rl_redisplay_function was overwritten after `lumn init` (load Lumn at the end of ~/.bashrc)"
+            "  warning:         rl_redisplay_function was overwritten after `lumos init` (load Lumos at the end of ~/.bashrc)"
         );
     }
     EXECUTION_SUCCESS
@@ -372,11 +372,11 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
                 .map(|h| PathBuf::from(h).join(".bash_history"))
         });
     let Some(src) = source_path else {
-        eprintln!("lumn: could not resolve source history path");
+        eprintln!("lumos: could not resolve source history path");
         return EXECUTION_FAILURE;
     };
     let Ok(bytes) = fs::read(&src) else {
-        eprintln!("lumn: could not read {}", src.display());
+        eprintln!("lumos: could not read {}", src.display());
         return EXECUTION_FAILURE;
     };
     let raw = String::from_utf8_lossy(&bytes);
@@ -388,16 +388,16 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
         if st.history_path.is_none() {
-            let lumn_state_dir = shell_var(c"LUMN_STATE_DIR");
+            let lumos_state_dir = shell_var(c"LUMOS_STATE_DIR");
             let xdg_state_home = shell_var(c"XDG_STATE_HOME");
             st.history_path = default_history_path(
-                lumn_state_dir.as_deref(),
+                lumos_state_dir.as_deref(),
                 xdg_state_home.as_deref(),
                 home.as_deref(),
             );
         }
         let Some(hpath) = st.history_path.clone() else {
-            eprintln!("lumn: could not resolve Lumn history store path");
+            eprintln!("lumos: could not resolve Lumos history store path");
             return EXECUTION_FAILURE;
         };
         let _ = st.history.sync_from_disk(&hpath);
@@ -408,14 +408,14 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
             let _ = st.history.expand_all(None, &live_aliases, &cfg);
         }
         if let Err(err) = st.history.compact_to_file(&hpath, cfg.history.max_entries) {
-            eprintln!("lumn: failed to write {}: {err}", hpath.display());
+            eprintln!("lumos: failed to write {}: {err}", hpath.display());
             return EXECUTION_FAILURE;
         }
         st.invalidate_history_cache();
         (added, st.history.len())
     };
     println!(
-        "lumn: imported {added} new entries from {} ({total} total in history store)",
+        "lumos: imported {added} new entries from {} ({total} total in history store)",
         src.display()
     );
     EXECUTION_SUCCESS

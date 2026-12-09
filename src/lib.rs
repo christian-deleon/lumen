@@ -1,4 +1,4 @@
-//! Lumn: native Bash 5+ line-editor enhancer.
+//! Lumos: native Bash 5+ line-editor enhancer.
 
 pub mod config;
 pub mod edit;

@@ -1,0 +1,13 @@
+post_install() {
+    cat <<'EOF'
+==> Add this line to the end of your ~/.bashrc to enable lumos:
+    [[ -f /usr/share/lumos/lumos.bash ]] && source /usr/share/lumos/lumos.bash
+
+==> On Omarchy, place it after `source "$OMARCHY_PATH/default/bash/rc"`.
+==> Open a new terminal or run `exec bash` to load the new build.
+EOF
+}
+
+post_upgrade() {
+    echo '==> Open a new terminal or run `exec bash` to load the updated lumos.so.'
+}

@@ -87,7 +87,7 @@ pub fn dedup_history_file(path: &Path, histignore: &str, force: bool) -> io::Res
         return Ok(false);
     }
 
-    atomic_rewrite_file(&target, &meta_before, deduped.as_bytes(), "lumn")?;
+    atomic_rewrite_file(&target, &meta_before, deduped.as_bytes(), "lumos")?;
 
     if let Ok(new_meta) = fs::metadata(&target) {
         let _ = fs::write(&stamp, format!("{}\n", format_mtime(&new_meta)));
@@ -143,7 +143,7 @@ pub fn delete_history_entry_file(path: &Path, target_cmd: &str) -> io::Result<bo
         return Ok(false);
     }
 
-    atomic_rewrite_file(&target, &meta, updated.as_bytes(), "lumn.del")?;
+    atomic_rewrite_file(&target, &meta, updated.as_bytes(), "lumos.del")?;
     if let Ok(new_meta) = fs::metadata(&target) {
         let stamp = stamp_path(&target);
         let _ = fs::write(&stamp, format!("{}\n", format_mtime(&new_meta)));
