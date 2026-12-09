@@ -561,7 +561,7 @@ mod tests {
                 source: ItemSource::History,
             },
         ];
-        let mut st = PickerState::new(history, Vec::new(), "kube", "lumen".to_string(), 1_000_010);
+        let mut st = PickerState::new(history, Vec::new(), "kube", "lumn".to_string(), 1_000_010);
         let frame = render_picker_frame(&mut st, 80, 10, None, None);
         assert!(frame.starts_with("\x1b[?2026h"));
         assert!(frame.ends_with("\x1b[?2026l"));
@@ -602,7 +602,7 @@ mod tests {
             vec![history_item(long_cmd)],
             Vec::new(),
             "",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         let height = 12;
@@ -637,7 +637,7 @@ mod tests {
             vec![history_item(multi)],
             Vec::new(),
             "",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         let frame = render_picker_frame(&mut st, 80, 12, None, None);
@@ -656,7 +656,7 @@ mod tests {
             vec![history_item(&huge_cmd)],
             Vec::new(),
             "",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         let height = 16;
@@ -678,7 +678,7 @@ mod tests {
             vec![history_item(&long_cmd)],
             Vec::new(),
             "",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         let height = 7;

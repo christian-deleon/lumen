@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::config::LumenConfig;
+use crate::config::LumnConfig;
 use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::expand::expand_line;
 use crate::history::{
@@ -282,7 +282,7 @@ fn expand_before_accept(
     sym: &Symbols,
     mut line_opt: Option<String>,
     live_aliases: &HashMap<String, String>,
-    cfg: &LumenConfig,
+    cfg: &LumnConfig,
 ) -> (Option<String>, bool) {
     let mut expanded_alias = false;
     if let Some(ref line) = line_opt {
@@ -306,7 +306,7 @@ fn expand_before_accept(
 }
 
 fn compute_alias_tip(
-    cfg: &LumenConfig,
+    cfg: &LumnConfig,
     expanded_alias: bool,
     line_opt: Option<&str>,
     live_aliases: &HashMap<String, String>,
@@ -322,7 +322,7 @@ fn compute_alias_tip(
     find_alias_tip(line, &pairs).map(|(n, v)| (n.to_string(), v.to_string()))
 }
 
-fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumenConfig) {
+fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumnConfig) {
     let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
     let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
     let ignored = should_ignore_history_line(

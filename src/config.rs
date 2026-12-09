@@ -20,7 +20,7 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
-pub struct LumenConfig {
+pub struct LumnConfig {
     pub theme: ThemeMode,
     pub features: FeaturesConfig,
     pub alias_expand: AliasExpandConfig,
@@ -30,7 +30,7 @@ pub struct LumenConfig {
     pub history: HistoryConfig,
 }
 
-impl LumenConfig {
+impl LumnConfig {
     /// Layer a base theme palette (e.g. from Omarchy's `colors.toml`) underneath any explicit
     /// `[colors]` overrides the user configured in `config.toml`.
     pub fn apply_base_palette(&mut self, base: &ColorsConfig) {
@@ -38,7 +38,7 @@ impl LumenConfig {
     }
 }
 
-/// Configuration for Lumen's structured history store and automatic hygiene rules.
+/// Configuration for Lumn's structured history store and automatic hygiene rules.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -416,38 +416,38 @@ impl Default for DotExpandConfig {
     }
 }
 
-/// Resolve the default config file path (`LUMEN_CONFIG`, `XDG_CONFIG_HOME`, or `HOME`).
+/// Resolve the default config file path (`LUMN_CONFIG`, `XDG_CONFIG_HOME`, or `HOME`).
 pub fn default_config_path(
-    lumen_config: Option<&str>,
+    lumn_config: Option<&str>,
     xdg_config_home: Option<&str>,
     home: Option<&str>,
 ) -> Option<PathBuf> {
-    if let Some(p) = lumen_config.filter(|s| !s.is_empty()) {
+    if let Some(p) = lumn_config.filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(p));
     }
     if let Some(xdg) = xdg_config_home.filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("lumen").join("config.toml"));
+        return Some(PathBuf::from(xdg).join("lumn").join("config.toml"));
     }
     home.filter(|s| !s.is_empty()).map(|h| {
         PathBuf::from(h)
             .join(".config")
-            .join("lumen")
+            .join("lumn")
             .join("config.toml")
     })
 }
 
 /// Parse a TOML config string, falling back to defaults on invalid syntax.
-pub fn parse_config(raw: &str) -> LumenConfig {
+pub fn parse_config(raw: &str) -> LumnConfig {
     toml::from_str(raw).unwrap_or_default()
 }
 
 /// Load config from `path` if present and valid; otherwise return defaults.
-pub fn load_config_file(path: Option<&Path>) -> LumenConfig {
+pub fn load_config_file(path: Option<&Path>) -> LumnConfig {
     let Some(path) = path else {
-        return LumenConfig::default();
+        return LumnConfig::default();
     };
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return LumenConfig::default();
+        return LumnConfig::default();
     };
     parse_config(&raw)
 }
@@ -549,7 +549,7 @@ fn bg_rgb(raw: Option<&str>) -> Option<String> {
     Some(format!("48;2;{r};{g};{b}"))
 }
 
-/// Parse an Omarchy `colors.toml` theme file into a Lumen [`ColorsConfig`] palette.
+/// Parse an Omarchy `colors.toml` theme file into a Lumn [`ColorsConfig`] palette.
 pub fn parse_omarchy_colors_toml(raw: &str) -> Option<ColorsConfig> {
     parse_omarchy_colors_with_mode(raw).map(|(c, _)| c)
 }
@@ -632,12 +632,12 @@ pub fn parse_omarchy_colors_with_mode(raw: &str) -> Option<(ColorsConfig, Option
     applied_any.then_some((colors, parsed.mode))
 }
 
-/// Apply `LUMEN_*` environment variable overrides onto `cfg` using the given lookup closure.
-pub fn apply_env_overrides<F>(cfg: &mut LumenConfig, get: F)
+/// Apply `LUMN_*` environment variable overrides onto `cfg` using the given lookup closure.
+pub fn apply_env_overrides<F>(cfg: &mut LumnConfig, get: F)
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(raw_theme) = get("LUMEN_THEME") {
+    if let Some(raw_theme) = get("LUMN_THEME") {
         match raw_theme.trim().to_ascii_lowercase().as_str() {
             "auto" => cfg.theme = ThemeMode::Auto,
             "omarchy" => cfg.theme = ThemeMode::Omarchy,
@@ -653,31 +653,28 @@ where
         }
     };
 
-    apply("LUMEN_HIGHLIGHT", &mut cfg.features.highlight);
-    apply("LUMEN_GHOST", &mut cfg.features.suggest);
-    apply("LUMEN_FUZZY_SUGGEST", &mut cfg.features.fuzzy_suggest);
-    apply("LUMEN_FRECENCY", &mut cfg.features.frecency);
-    apply("LUMEN_FZF_TAB", &mut cfg.features.tab_picker);
-    apply("LUMEN_TAB_PICKER", &mut cfg.features.tab_picker);
-    apply("LUMEN_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
-    apply("LUMEN_HISTORY_SEARCH", &mut cfg.features.history_search);
-    apply("LUMEN_HISTORY_PICKER", &mut cfg.features.history_picker);
-    apply("LUMEN_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
-    apply("LUMEN_ALIAS_TIP", &mut cfg.features.alias_remind);
-    apply("LUMEN_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
-    apply("LUMEN_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
-    apply("LUMEN_DOT_EXPAND", &mut cfg.dot_expand.enabled);
-    apply("LUMEN_HISTORY_STORE", &mut cfg.history.enabled);
+    apply("LUMN_HIGHLIGHT", &mut cfg.features.highlight);
+    apply("LUMN_GHOST", &mut cfg.features.suggest);
+    apply("LUMN_FUZZY_SUGGEST", &mut cfg.features.fuzzy_suggest);
+    apply("LUMN_FRECENCY", &mut cfg.features.frecency);
+    apply("LUMN_FZF_TAB", &mut cfg.features.tab_picker);
+    apply("LUMN_TAB_PICKER", &mut cfg.features.tab_picker);
+    apply("LUMN_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
+    apply("LUMN_HISTORY_SEARCH", &mut cfg.features.history_search);
+    apply("LUMN_HISTORY_PICKER", &mut cfg.features.history_picker);
+    apply("LUMN_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
+    apply("LUMN_ALIAS_TIP", &mut cfg.features.alias_remind);
+    apply("LUMN_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
+    apply("LUMN_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
+    apply("LUMN_DOT_EXPAND", &mut cfg.dot_expand.enabled);
+    apply("LUMN_HISTORY_STORE", &mut cfg.history.enabled);
+    apply("LUMN_HISTORY_SCRUB_SECRETS", &mut cfg.history.scrub_secrets);
     apply(
-        "LUMEN_HISTORY_SCRUB_SECRETS",
-        &mut cfg.history.scrub_secrets,
-    );
-    apply(
-        "LUMEN_HISTORY_DROP_NOT_FOUND",
+        "LUMN_HISTORY_DROP_NOT_FOUND",
         &mut cfg.history.drop_not_found,
     );
     apply(
-        "LUMEN_HISTORY_EXPAND_HISTORICAL",
+        "LUMN_HISTORY_EXPAND_HISTORICAL",
         &mut cfg.history.expand_historical,
     );
 }
@@ -696,11 +693,11 @@ mod tests {
         );
         assert_eq!(
             default_config_path(Some(""), Some("/xdg"), Some("/home/u")),
-            Some(PathBuf::from("/xdg/lumen/config.toml"))
+            Some(PathBuf::from("/xdg/lumn/config.toml"))
         );
         assert_eq!(
             default_config_path(None, None, Some("/home/u")),
-            Some(PathBuf::from("/home/u/.config/lumen/config.toml"))
+            Some(PathBuf::from("/home/u/.config/lumn/config.toml"))
         );
         assert_eq!(default_config_path(None, None, None), None);
     }
@@ -742,7 +739,7 @@ J = "| jq"
     #[test]
     fn parse_config_falls_back_to_defaults_on_malformed_toml() {
         let cfg = parse_config("[features\nnot valid toml ====");
-        assert_eq!(cfg, LumenConfig::default());
+        assert_eq!(cfg, LumnConfig::default());
     }
 
     #[test]
@@ -762,11 +759,11 @@ enabled = true
 ",
         );
         let env: HashMap<&str, &str> = HashMap::from([
-            ("LUMEN_HIGHLIGHT", "0"),
-            ("LUMEN_GHOST", "off"),
-            ("LUMEN_ALIAS_EXPAND", "true"),
-            ("LUMEN_ALIAS_PREVIEW", "false"),
-            ("LUMEN_DOT_EXPAND", "0"),
+            ("LUMN_HIGHLIGHT", "0"),
+            ("LUMN_GHOST", "off"),
+            ("LUMN_ALIAS_EXPAND", "true"),
+            ("LUMN_ALIAS_PREVIEW", "false"),
+            ("LUMN_DOT_EXPAND", "0"),
         ]);
         apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
         assert!(!cfg.features.highlight);
@@ -780,7 +777,7 @@ enabled = true
     fn load_config_file_reads_from_disk_and_handles_missing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("nope.toml");
-        assert_eq!(load_config_file(Some(&missing)), LumenConfig::default());
+        assert_eq!(load_config_file(Some(&missing)), LumnConfig::default());
 
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[dot_expand]\nenabled = false\n").expect("write");
@@ -832,8 +829,8 @@ ignore = ["secret-*", "tmp *"]
         assert_eq!(cfg.history.ignore, vec!["secret-*", "tmp *"]);
 
         let env: HashMap<&str, &str> = HashMap::from([
-            ("LUMEN_HISTORY_SCRUB_SECRETS", "1"),
-            ("LUMEN_HISTORY_DROP_NOT_FOUND", "0"),
+            ("LUMN_HISTORY_SCRUB_SECRETS", "1"),
+            ("LUMN_HISTORY_DROP_NOT_FOUND", "0"),
         ]);
         apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
         assert!(cfg.history.scrub_secrets);

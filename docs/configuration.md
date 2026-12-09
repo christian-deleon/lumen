@@ -1,6 +1,6 @@
 # Configuration Reference
 
-Lumen reads `~/.config/lumen/config.toml` (or `$XDG_CONFIG_HOME/lumen/config.toml`, overridden by `LUMEN_CONFIG`). Changes reload automatically on save, or immediately with `lumen reload`.
+Lumn reads `~/.config/lumn/config.toml` (or `$XDG_CONFIG_HOME/lumn/config.toml`, overridden by `LUMN_CONFIG`). Changes reload automatically on save, or immediately with `lumn reload`.
 
 Environment variables always take precedence over `config.toml`.
 
@@ -91,24 +91,24 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 
 | Variable | Overrides |
 |---|---|
-| `LUMEN_CONFIG` | Config file path |
-| `LUMEN_STATE_DIR` | State directory (default: `~/.local/state/lumen`) |
-| `LUMEN_THEME` | `theme` (`auto`, `omarchy`, or `ansi`) |
+| `LUMN_CONFIG` | Config file path |
+| `LUMN_STATE_DIR` | State directory (default: `~/.local/state/lumn`) |
+| `LUMN_THEME` | `theme` (`auto`, `omarchy`, or `ansi`) |
 | `NO_COLOR` | Standard no-color flag (disables syntax/tip colors when non-empty) |
-| `LUMEN_HIGHLIGHT` | `features.highlight` |
-| `LUMEN_GHOST` | `features.suggest` |
-| `LUMEN_FUZZY_SUGGEST` | `features.fuzzy_suggest` |
-| `LUMEN_FRECENCY` | `features.frecency` |
-| `LUMEN_TAB_PICKER` | `features.tab_picker` (`LUMEN_FZF_TAB` also supported) |
-| `LUMEN_SUBCOMMAND_TREE` | `features.subcommand_tree` |
-| `LUMEN_HISTORY_SEARCH` | `features.history_search` |
-| `LUMEN_HISTORY_PICKER` | `features.history_picker` |
-| `LUMEN_SUDO_TOGGLE` | `features.sudo_toggle` |
-| `LUMEN_ALIAS_TIP` | `features.alias_remind` |
-| `LUMEN_ALIAS_EXPAND` | `alias_expand.enabled` |
-| `LUMEN_ALIAS_PREVIEW` | `alias_expand.preview` |
-| `LUMEN_DOT_EXPAND` | `dot_expand.enabled` |
-| `LUMEN_HISTORY_STORE` | `history.enabled` |
-| `LUMEN_HISTORY_SCRUB_SECRETS` | `history.scrub_secrets` |
-| `LUMEN_HISTORY_DROP_NOT_FOUND` | `history.drop_not_found` |
-| `LUMEN_HISTORY_EXPAND_HISTORICAL` | `history.expand_historical` |
+| `LUMN_HIGHLIGHT` | `features.highlight` |
+| `LUMN_GHOST` | `features.suggest` |
+| `LUMN_FUZZY_SUGGEST` | `features.fuzzy_suggest` |
+| `LUMN_FRECENCY` | `features.frecency` |
+| `LUMN_TAB_PICKER` | `features.tab_picker` (`LUMN_FZF_TAB` also supported) |
+| `LUMN_SUBCOMMAND_TREE` | `features.subcommand_tree` |
+| `LUMN_HISTORY_SEARCH` | `features.history_search` |
+| `LUMN_HISTORY_PICKER` | `features.history_picker` |
+| `LUMN_SUDO_TOGGLE` | `features.sudo_toggle` |
+| `LUMN_ALIAS_TIP` | `features.alias_remind` |
+| `LUMN_ALIAS_EXPAND` | `alias_expand.enabled` |
+| `LUMN_ALIAS_PREVIEW` | `alias_expand.preview` |
+| `LUMN_DOT_EXPAND` | `dot_expand.enabled` |
+| `LUMN_HISTORY_STORE` | `history.enabled` |
+| `LUMN_HISTORY_SCRUB_SECRETS` | `history.scrub_secrets` |
+| `LUMN_HISTORY_DROP_NOT_FOUND` | `history.drop_not_found` |
+| `LUMN_HISTORY_EXPAND_HISTORICAL` | `history.expand_historical` |

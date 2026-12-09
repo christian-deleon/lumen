@@ -1,18 +1,18 @@
 [package]
-name = "lumen"
+name = "lumn"
 version = "0.8.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Christian De Leon <christian@deleon.me>"]
 license = "MIT"
 description = "Fast native Bash line-editor plugin: ghost + fuzzy autosuggestions, syntax highlighting, and native inline fuzzy pickers (Ctrl+R, Tab, Shift+Tab)"
-repository = "https://github.com/christian-deleon/lumen"
+repository = "https://github.com/christian-deleon/lumn"
 readme = "README.md"
 keywords = ["bash", "readline", "autosuggestions", "syntax-highlighting", "shell"]
 categories = ["command-line-utilities"]
 
 [lib]
-name = "lumen"
+name = "lumn"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

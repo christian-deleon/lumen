@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{
-    ColorsConfig, LumenConfig, ThemeMode, apply_env_overrides, default_config_path,
+    ColorsConfig, LumnConfig, ThemeMode, apply_env_overrides, default_config_path,
     default_omarchy_theme_path, load_config_file, parse_omarchy_colors_with_mode,
 };
 use crate::highlight::{CommandKind, HighlightEnv, LsColors};
@@ -57,7 +57,7 @@ pub(super) struct RuntimeState {
     pub(super) history_lines_cache: Vec<String>,
     pub(super) history_cache_dirty: bool,
     pub(super) last_submitted_cmd: Option<String>,
-    pub(super) config: LumenConfig,
+    pub(super) config: LumnConfig,
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_mtime: Option<SystemTime>,
     pub(super) config_checked_at: Option<Instant>,
@@ -100,12 +100,12 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
         return;
     }
     st.config_checked_at = Some(Instant::now());
-    let lumen_config = shell_var(c"LUMEN_CONFIG");
+    let lumn_config = shell_var(c"LUMN_CONFIG");
     let xdg_config_home = shell_var(c"XDG_CONFIG_HOME");
     let xdg_state_home = shell_var(c"XDG_STATE_HOME");
     let home = shell_var(c"HOME");
     let path = default_config_path(
-        lumen_config.as_deref(),
+        lumn_config.as_deref(),
         xdg_config_home.as_deref(),
         home.as_deref(),
     );
@@ -141,7 +141,7 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
     }
 }
 
-pub(super) fn effective_config(st: &RuntimeState) -> LumenConfig {
+pub(super) fn effective_config(st: &RuntimeState) -> LumnConfig {
     let mut cfg = st.config.clone();
     apply_env_overrides(&mut cfg, |name| {
         CString::new(name).ok().and_then(|cs| shell_var(&cs))
@@ -154,7 +154,7 @@ pub(super) fn effective_config(st: &RuntimeState) -> LumenConfig {
     cfg
 }
 
-pub(super) fn current_effective_config() -> LumenConfig {
+pub(super) fn current_effective_config() -> LumnConfig {
     let st = lock_state();
     effective_config(&st)
 }
@@ -279,7 +279,7 @@ pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) 
 
 /// Ensure `st.history_lines_cache` is up to date (oldest-to-newest) without resorting or
 /// cloning all entries on every keystroke.
-pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfig) {
+pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, cfg: &LumnConfig) {
     if cfg.history.enabled
         && let Some(hpath) = st.history_path.clone()
     {

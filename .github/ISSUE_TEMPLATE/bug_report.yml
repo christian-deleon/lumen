@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a crash, rendering glitch, keybinding issue, or unexpected behavior in Lumen.
+description: Report a crash, rendering glitch, keybinding issue, or unexpected behavior in Lumn.
 labels: ["bug"]
 body:
   - type: textarea
@@ -25,8 +25,8 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `lumen doctor` and `lumen status`
-      description: Paste the output of `lumen doctor` and `lumen status` from the affected shell.
+      label: Output of `lumn doctor` and `lumn status`
+      description: Paste the output of `lumn doctor` and `lumn status` from the affected shell.
       render: text
     validations:
       required: true
@@ -53,6 +53,6 @@ body:
   - type: textarea
     id: config
     attributes:
-      label: Relevant `~/.config/lumen/config.toml` or `~/.inputrc` (optional)
+      label: Relevant `~/.config/lumn/config.toml` or `~/.inputrc` (optional)
       description: Redact any private aliases or paths.
       render: toml

@@ -10,7 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use crate::config::{ColorsConfig, LumenConfig};
+use crate::config::{ColorsConfig, LumnConfig};
 use crate::highlight::{HighlightEnv, LsColors};
 use crate::history::delete_history_entry_file;
 use crate::picker::{ItemSource, PickerItem, PickerState};
@@ -95,7 +95,7 @@ type HistoryPickerSnapshot = (
 
 fn collect_history_picker_snapshot(
     sym: &Symbols,
-    cfg: &LumenConfig,
+    cfg: &LumnConfig,
     scope: &str,
     now: u64,
 ) -> HistoryPickerSnapshot {
@@ -124,7 +124,7 @@ fn collect_history_picker_snapshot(
 
 fn build_history_items(
     st: &RuntimeState,
-    cfg: &LumenConfig,
+    cfg: &LumnConfig,
     raw_history: Vec<(String, Option<u64>)>,
     scope: &str,
     now: u64,

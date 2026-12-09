@@ -1,6 +1,6 @@
-# Contributing to Lumen
+# Contributing to Lumn
 
-Thanks for helping make Lumen faster, safer, and more useful across Bash environments!
+Thanks for helping make Lumn faster, safer, and more useful across Bash environments!
 
 ## Prerequisites
 
@@ -12,14 +12,14 @@ Thanks for helping make Lumen faster, safer, and more useful across Bash environ
 
 ```bash
 just check          # fmt, clippy (-D warnings), unit + Bash PTY tests, doctests
-just install-local  # build release .so and install to ~/.local/lib/lumen/ + ~/.local/share/lumen/
+just install-local  # build release .so and install to ~/.local/lib/lumn/ + ~/.local/share/lumn/
 ```
 
-Because `lumen-bash.so` is loaded in-process via `enable -f`, already-open shells keep the previous build until you run `exec bash` or open a new terminal.
+Because `lumn.so` is loaded in-process via `enable -f`, already-open shells keep the previous build until you run `exec bash` or open a new terminal.
 
 ## Core Design Constraints
 
-Lumen runs inside the user's live interactive `bash` process. Please keep these invariants intact in every PR:
+Lumn runs inside the user's live interactive `bash` process. Please keep these invariants intact in every PR:
 
 1. **Never unwind across FFI.** Every `extern "C"` entry point under `src/ffi/` must wrap its body in `std::panic::catch_unwind`.
 2. **Never link `libreadline`.** Resolve all Bash and Readline symbols at runtime via `dlsym(RTLD_DEFAULT, ...)` so one `.so` works on both dynamically linked (Arch/Omarchy, Homebrew) and statically bundled (Debian/Ubuntu, AL2023) Bash builds.
@@ -32,5 +32,5 @@ Lumen runs inside the user's live interactive `bash` process. Please keep these 
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) (`feat:`, `fix:`, `perf:`, `docs:`, `refactor:`, `chore:`).
 - Keep PRs focused on a single logical change.
-- Run `just check` before opening a PR (and `shellcheck install.sh share/lumen.bash` if editing shell scripts).
+- Run `just check` before opening a PR (and `shellcheck install.sh share/lumn.bash` if editing shell scripts).
 - For large features or behavioral changes, open a feature request issue first to align on design.

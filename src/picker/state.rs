@@ -602,7 +602,7 @@ mod tests {
             sample_history(),
             sample_catalog(),
             "kugesec",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         assert_eq!(
@@ -638,7 +638,7 @@ mod tests {
             sample_history(),
             sample_catalog(),
             "",
-            "lumen".to_string(),
+            "lumn".to_string(),
             1_000_010,
         );
         let action = st.handle_key(PickerKey::DeleteEntry, 10);

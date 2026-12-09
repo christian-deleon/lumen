@@ -5,7 +5,7 @@
 use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use crate::config::LumenConfig;
+use crate::config::LumnConfig;
 use crate::expand::preview_alias_expand;
 use crate::highlight::highlight_line;
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
@@ -141,7 +141,7 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     }
 }
 
-fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfig) {
+fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumnConfig) {
     if st.suppress_ghost {
         return;
     }
@@ -174,7 +174,7 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenCo
 fn compute_display_ghost(
     sym: &Symbols,
     st: &mut RuntimeState,
-    cfg: &LumenConfig,
+    cfg: &LumnConfig,
     line: &str,
     cursor_byte: usize,
     home: Option<&str>,
