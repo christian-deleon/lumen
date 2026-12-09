@@ -79,6 +79,7 @@ pub struct PickerItem {
 pub enum PickerKey {
     Char(char),
     Backspace,
+    DeleteForward,
     DeleteWord,
     ClearQuery,
     Left,
@@ -97,6 +98,7 @@ pub enum PickerKey {
     ToggleScope,
     ToggleSource,
     DeleteEntry,
+    Noop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
@@ -34,14 +34,14 @@ pub(super) fn tree_entry_to_picker_item(
 }
 
 pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
-    let candidate = if cmd.contains('/') {
-        PathBuf::from(cmd)
-    } else {
-        let path_var = shell_var(c"PATH")?;
-        std::env::split_paths(&path_var)
-            .map(|dir| dir.join(cmd))
-            .find(|p| p.is_file())?
-    };
+    // Never auto-probe explicit/relative paths (e.g. `./deploy.sh`) that may execute side effects.
+    if cmd.is_empty() || cmd.contains('/') {
+        return None;
+    }
+    let path_var = shell_var(c"PATH")?;
+    let candidate = std::env::split_paths(&path_var)
+        .map(|dir| dir.join(cmd))
+        .find(|p| p.is_file())?;
     let meta = fs::metadata(&candidate).ok()?;
     let mtime = meta
         .modified()
@@ -110,7 +110,7 @@ pub(super) fn stream_and_cache_tree(
         && fs::create_dir_all(parent).is_ok()
     {
         let payload = serialize_tree_cache(mtime, size, &discovered);
-        let tmp = path.with_extension("tsv.tmp");
+        let tmp = path.with_extension(format!("tsv.tmp.{}", std::process::id()));
         if fs::write(&tmp, payload).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
@@ -153,6 +153,38 @@ fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Opti
     results
 }
 
+/// CLIs known to use a positional `help` subcommand instead of (or in addition to) `--help`.
+fn allows_positional_help_fallback(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "aws"
+            | "az"
+            | "brew"
+            | "cargo"
+            | "docker"
+            | "flux"
+            | "gcloud"
+            | "gh"
+            | "git"
+            | "go"
+            | "helm"
+            | "jj"
+            | "kubectl"
+            | "nix"
+            | "npm"
+            | "omarchy"
+            | "pnpm"
+            | "rustup"
+            | "systemctl"
+            | "tailscale"
+            | "terraform"
+            | "tmux"
+            | "tofu"
+            | "uv"
+            | "yarn"
+    )
+}
+
 fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     let first = run_help_once(args, "--help", overall_deadline);
     if let Some(ref text) = first
@@ -160,10 +192,13 @@ fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     {
         return first;
     }
-    // Fall back to `<cmd> [sub...] help` for CLIs like `aws` that use a `help` subcommand.
-    if first
-        .as_deref()
-        .is_none_or(|t| t.contains(" help") || args.len() == 1)
+    // Only fall back to `<cmd> [sub...] help` for CLIs known to treat `help` as a subcommand.
+    if args
+        .first()
+        .is_some_and(|cmd| allows_positional_help_fallback(cmd))
+        && first
+            .as_deref()
+            .is_none_or(|t| t.contains(" help") || args.len() == 1)
     {
         let fallback = run_help_once(args, "help", overall_deadline);
         if fallback

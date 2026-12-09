@@ -195,10 +195,14 @@ impl PickerState {
 
     /// Process a single [`PickerKey`] and return the resulting [`PickerAction`].
     pub fn handle_key(&mut self, key: PickerKey, page_size: usize) -> PickerAction {
+        if key == PickerKey::Noop {
+            return PickerAction::Continue;
+        }
         self.status_notice = None;
         match key {
             PickerKey::Char(ch) => self.insert_char(ch),
             PickerKey::Backspace => self.backspace(),
+            PickerKey::DeleteForward => self.delete_forward(),
             PickerKey::DeleteWord => self.delete_word(),
             PickerKey::ClearQuery => self.clear_query(),
             PickerKey::Left => {
@@ -240,6 +244,7 @@ impl PickerState {
                 None => PickerAction::Cancel,
             },
             PickerKey::Cancel => PickerAction::Cancel,
+            PickerKey::Noop => PickerAction::Continue,
         }
     }
 
@@ -261,6 +266,15 @@ impl PickerState {
             let prev = prev_char_boundary(&self.query, self.cursor_byte);
             self.query.drain(prev..self.cursor_byte);
             self.cursor_byte = prev;
+            self.reset_and_refilter();
+        }
+        PickerAction::Continue
+    }
+
+    fn delete_forward(&mut self) -> PickerAction {
+        if self.cursor_byte < self.query.len() {
+            let next = next_char_boundary(&self.query, self.cursor_byte);
+            self.query.drain(self.cursor_byte..next);
             self.reset_and_refilter();
         }
         PickerAction::Continue

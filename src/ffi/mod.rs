@@ -17,7 +17,7 @@ use std::ffi::{CStr, c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
-use commands::dispatch_subcommand;
+use commands::{dispatch_subcommand, unload_lumen};
 use symbols::EXECUTION_FAILURE;
 
 const BUILTIN_ENABLED: c_int = 0x01;
@@ -88,6 +88,18 @@ pub unsafe extern "C" fn lumen_builtin(list: *mut WordList) -> c_int {
         dispatch_subcommand(&args)
     }))
     .unwrap_or(EXECUTION_FAILURE)
+}
+
+/// Lifecycle hook invoked by Bash when `enable -d lumen` unloads the builtin.
+/// Restores stock Readline hooks and keybindings before `dlclose`.
+///
+/// # Safety
+///
+/// Invoked by Bash's builtin unload machinery with a null or valid C string pointer.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn lumen_builtin_unload(_name: *const c_char) {
+    let _ = catch_unwind(AssertUnwindSafe(unload_lumen));
 }
 
 #[allow(unsafe_code)]

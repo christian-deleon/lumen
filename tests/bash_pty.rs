@@ -388,3 +388,77 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. `enable -d lumen` after `lumen init` must cleanly restore Readline without SIGSEGV.
+    let rc_unload = tmp.path().join("bashrc_unload");
+    fs::write(
+        &rc_unload,
+        format!(
+            "PS1='UNLOAD_PROMPT> '\n\
+             enable -f '{}' lumen\n\
+             lumen init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc_unload");
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc_unload, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "UNLOAD_PROMPT> ");
+    transcript.clear();
+    master
+        .write_all(b"enable -d lumen\recho ALIVE_AFTER_UNLOAD\r")
+        .expect("unload + echo");
+    expect_out(&mut master, &mut transcript, "ALIVE_AFTER_UNLOAD\r\n");
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // 2. Vi mode (even enabled after `lumen init`) must still bind Lumen in vi-insert & vi-command.
+    let state_dir = tmp.path().join("vi_state");
+    let rc_vi = tmp.path().join("bashrc_vi");
+    fs::write(
+        &rc_vi,
+        format!(
+            "PS1='VI_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             export LUMEN_STATE_DIR='{}'\n\
+             alias viexp='echo VI_EXPANDED_OK'\n\
+             enable -f '{}' lumen\n\
+             lumen init\n\
+             set -o vi\n",
+            tmp.path().join("vi_hist").display(),
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc_vi");
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc_vi, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "VI_PROMPT> ");
+    transcript.clear();
+    // Type alias, press Esc to enter vi-command mode, then press Enter.
+    master.write_all(b"viexp\x1b\r").expect("vi normal enter");
+    expect_out(&mut master, &mut transcript, "VI_EXPANDED_OK\r\n");
+    expect_out(&mut master, &mut transcript, "VI_PROMPT> ");
+    let hist_saved =
+        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv recorded in vi mode");
+    assert!(
+        hist_saved.contains("echo VI_EXPANDED_OK"),
+        "expected vi-command Enter to expand and record command, got:\n{hist_saved}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

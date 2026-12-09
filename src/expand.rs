@@ -213,10 +213,6 @@ pub fn expand_line<S: BuildHasher>(
                         if let Some(exp) = expandable_alias(word, aliases, &config.alias_expand) {
                             replacement = Some(exp.to_string());
                             expanded_alias = true;
-                        } else if config.dot_expand.enabled
-                            && let Some(exp) = expand_dot_path(word)
-                        {
-                            replacement = Some(exp);
                         }
                     }
                 } else if let Some(exp) = config.abbreviations.get(word) {
@@ -424,6 +420,11 @@ mod tests {
         // Quoted dots unchanged.
         assert!(!expand_line("echo '...'", &aliases, &cfg).changed);
         assert!(!expand_line("echo \"....\"", &aliases, &cfg).changed);
+        // Command-position dots must not expand when alias_expand is disabled (preserves `alias ...='cd ../..'`).
+        let mut no_alias = cfg.clone();
+        no_alias.alias_expand.enabled = false;
+        assert!(!expand_line("...", &aliases, &no_alias).changed);
+        assert!(!expand_line("....", &aliases, &no_alias).changed);
     }
 
     #[test]

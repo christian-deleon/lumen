@@ -485,7 +485,8 @@ unsafe fn apply_completion_choice(sym: &Symbols, common: &str, choice: &str) {
         suffix = escape_filename_chars(&suffix);
     }
 
-    if is_filename && Path::new(choice).is_dir() {
+    let home = shell_var(c"HOME");
+    if is_filename && resolve_completion_path(choice, home.as_deref()).is_dir() {
         if !choice.ends_with('/') {
             suffix.push('/');
         }
@@ -528,16 +529,67 @@ fn is_inside_open_quote(prefix: &str) -> bool {
     quote.is_some()
 }
 
+fn resolve_completion_path(choice: &str, home: Option<&str>) -> PathBuf {
+    if let Some(rest) = choice.strip_prefix("~/")
+        && let Some(h) = home
+    {
+        return PathBuf::from(h).join(rest);
+    }
+    if choice == "~"
+        && let Some(h) = home
+    {
+        return PathBuf::from(h);
+    }
+    PathBuf::from(choice)
+}
+
 fn escape_filename_chars(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 4);
     for ch in s.chars() {
         if matches!(
             ch,
-            ' ' | '\t' | '(' | ')' | '[' | ']' | '&' | ';' | '\'' | '"'
+            ' ' | '\t'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '&'
+                | ';'
+                | '\''
+                | '"'
+                | '$'
+                | '`'
+                | '\\'
+                | '|'
+                | '*'
+                | '?'
+                | '<'
+                | '>'
+                | '!'
+                | '#'
         ) {
             out.push('\\');
         }
         out.push(ch);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_shell_metacharacters_and_expands_tilde_paths() {
+        assert_eq!(
+            escape_filename_chars("cost $100|a*b?`id`\\x.txt"),
+            r"cost\ \$100\|a\*b\?\`id\`\\x.txt"
+        );
+        assert_eq!(
+            resolve_completion_path("~/Documents", Some("/home/alice")),
+            PathBuf::from("/home/alice/Documents")
+        );
+    }
 }

@@ -17,7 +17,9 @@ use super::keys::{
 use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
 use super::state::{RuntimeState, effective_config, lock_state, refresh_caches, reload_config};
-use super::symbols::{EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, shell_var, symbols};
+use super::symbols::{
+    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, pin_self_dso, shell_var, symbols,
+};
 
 pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
     match args.first().map(String::as_str) {
@@ -45,6 +47,7 @@ fn cmd_init() -> c_int {
     let cfg = effective_config(&st);
 
     sym.ensure_readline_initialized();
+    pin_self_dso();
     sym.install_hooks(on_redisplay, on_display_matches);
     bind_readline_keys(sym, &cfg);
 
@@ -55,41 +58,110 @@ fn cmd_init() -> c_int {
     EXECUTION_SUCCESS
 }
 
+pub(super) fn unload_lumen() {
+    let Some(sym) = symbols() else {
+        return;
+    };
+    sym.uninstall_hooks();
+    restore_readline_keys(sym);
+    let mut st = lock_state();
+    st.clear_suggestions();
+    st.attached = false;
+}
+
 fn bind_readline_keys(sym: &Symbols, cfg: &LumenConfig) {
-    // Right arrow / Ctrl+F / End accept full ghost suggestion at EOL.
-    for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
-        sym.bind_keyseq(seq, on_forward_or_accept);
+    // Bind full interactive keyset across Emacs and Vi insert keymaps so `set -o vi`
+    // before or after `lumen init` works seamlessly.
+    for map in [c"emacs", c"vi-insert"] {
+        for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
+            sym.bind_keyseq_in_map(map, seq, on_forward_or_accept);
+        }
+        for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
+            sym.bind_keyseq_in_map(map, seq, on_end_or_accept);
+        }
+        for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
+            sym.bind_keyseq_in_map(map, seq, on_forward_word_or_accept);
+        }
+        for seq in [c"\x1b[A", c"\x1bOA"] {
+            sym.bind_keyseq_in_map(map, seq, on_history_up);
+        }
+        for seq in [c"\x1b[B", c"\x1bOB"] {
+            sym.bind_keyseq_in_map(map, seq, on_history_down);
+        }
+        sym.bind_keyseq_in_map(map, c"\x1bs", on_toggle_sudo);
+        sym.bind_keyseq_in_map(map, c"\x1be", on_expand_line);
+        sym.bind_keyseq_in_map(map, c"\x1bn", on_fuzzy_next);
+        sym.bind_keyseq_in_map(map, c"\x1bp", on_fuzzy_prev);
+
+        if cfg.features.history_picker {
+            sym.bind_keyseq_in_map(map, c"\x12", on_history_picker);
+        }
+        sym.bind_keyseq_in_map(map, c"\x1b[Z", on_subcommand_tree);
+        if cfg.features.tab_picker {
+            // Use standard `complete` (not `menu-complete`, which caches cycle state across Tabs).
+            sym.bind_keyseq_in_map(map, c"\t", sym.rl_complete);
+        }
+        for seq in [c"\r", c"\n"] {
+            sym.bind_keyseq_in_map(map, seq, on_accept_line);
+        }
     }
-    for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
-        sym.bind_keyseq(seq, on_end_or_accept);
+
+    // Bind non-conflicting hooks in Vi command (normal) mode so Enter clears ghost text,
+    // runs expansions, and records history/stats, and Ctrl+R / arrows / Shift+Tab work there too.
+    let vi_cmd = c"vi-command";
+    for seq in [c"\r", c"\n"] {
+        sym.bind_keyseq_in_map(vi_cmd, seq, on_accept_line);
     }
-    // Alt+F / Alt+Right / Ctrl+Right accept one ghost word at EOL.
-    for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
-        sym.bind_keyseq(seq, on_forward_word_or_accept);
-    }
-    // Up / Down prefix-aware history search.
     for seq in [c"\x1b[A", c"\x1bOA"] {
-        sym.bind_keyseq(seq, on_history_up);
+        sym.bind_keyseq_in_map(vi_cmd, seq, on_history_up);
     }
     for seq in [c"\x1b[B", c"\x1bOB"] {
-        sym.bind_keyseq(seq, on_history_down);
+        sym.bind_keyseq_in_map(vi_cmd, seq, on_history_down);
     }
-    // Alt+S quick sudo toggle; Alt+E in-place expansion; Alt+N/P fuzzy cycle.
-    sym.bind_keyseq(c"\x1bs", on_toggle_sudo);
-    sym.bind_keyseq(c"\x1be", on_expand_line);
-    sym.bind_keyseq(c"\x1bn", on_fuzzy_next);
-    sym.bind_keyseq(c"\x1bp", on_fuzzy_prev);
-
     if cfg.features.history_picker {
-        sym.bind_keyseq(c"\x12", on_history_picker);
+        sym.bind_keyseq_in_map(vi_cmd, c"\x12", on_history_picker);
     }
-    sym.bind_keyseq(c"\x1b[Z", on_subcommand_tree);
-    if cfg.features.tab_picker {
-        // Use standard `complete` (not `menu-complete`, which caches cycle state across Tabs).
-        sym.bind_keyseq(c"\t", sym.rl_complete);
+    sym.bind_keyseq_in_map(vi_cmd, c"\x1b[Z", on_subcommand_tree);
+    sym.bind_keyseq_in_map(vi_cmd, c"\x1bs", on_toggle_sudo);
+    sym.bind_keyseq_in_map(vi_cmd, c"\x1be", on_expand_line);
+}
+
+fn restore_readline_keys(sym: &Symbols) {
+    for map in [c"emacs", c"vi-insert"] {
+        for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_forward_char);
+        }
+        for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_end_of_line);
+        }
+        for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_forward_word);
+        }
+        for seq in [c"\x1b[A", c"\x1bOA"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_get_previous_history);
+        }
+        for seq in [c"\x1b[B", c"\x1bOB"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_get_next_history);
+        }
+        if let Some(rev) = sym.rl_reverse_search_history {
+            sym.bind_keyseq_in_map(map, c"\x12", rev);
+        }
+        for seq in [c"\r", c"\n"] {
+            sym.bind_keyseq_in_map(map, seq, sym.rl_newline);
+        }
     }
+    let vi_cmd = c"vi-command";
     for seq in [c"\r", c"\n"] {
-        sym.bind_keyseq(seq, on_accept_line);
+        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_newline);
+    }
+    for seq in [c"\x1b[A", c"\x1bOA"] {
+        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_get_previous_history);
+    }
+    for seq in [c"\x1b[B", c"\x1bOB"] {
+        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_get_next_history);
+    }
+    if let Some(rev) = sym.rl_reverse_search_history {
+        sym.bind_keyseq_in_map(vi_cmd, c"\x12", rev);
     }
 }
 

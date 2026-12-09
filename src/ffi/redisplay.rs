@@ -16,8 +16,8 @@ use super::state::{
     LiveEnv, RuntimeState, effective_config, lock_state, merged_history_lines, refresh_caches,
 };
 use super::symbols::{
-    RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_SEARCH,
-    Symbols, shell_var, symbols,
+    RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
+    RL_STATE_SEARCH, RL_STATE_VIMOTION, Symbols, shell_var, symbols,
 };
 
 pub(super) fn suppress_ghost_and_redisplay() {
@@ -62,7 +62,9 @@ unsafe fn should_overpaint(sym: &Symbols) -> bool {
         | RL_STATE_NSEARCH
         | RL_STATE_SEARCH
         | RL_STATE_NUMERICARG
-        | RL_STATE_MOREINPUT;
+        | RL_STATE_MOREINPUT
+        | RL_STATE_VIMOTION
+        | RL_STATE_READSTR;
     let rl_state = unsafe { *sym.rl_readline_state };
     if (rl_state & special_mask) != 0 {
         return false;

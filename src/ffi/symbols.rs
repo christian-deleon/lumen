@@ -10,11 +10,13 @@ pub(super) const EXECUTION_SUCCESS: c_int = 0;
 pub(super) const EXECUTION_FAILURE: c_int = 1;
 
 // Readline state flags that own the prompt/message area; skip overpainting while active.
+pub(super) const RL_STATE_MOREINPUT: libc::c_ulong = 0x0000_0040;
 pub(super) const RL_STATE_ISEARCH: libc::c_ulong = 0x0000_0080;
 pub(super) const RL_STATE_NSEARCH: libc::c_ulong = 0x0000_0100;
 pub(super) const RL_STATE_SEARCH: libc::c_ulong = 0x0000_0200;
 pub(super) const RL_STATE_NUMERICARG: libc::c_ulong = 0x0000_0400;
-pub(super) const RL_STATE_MOREINPUT: libc::c_ulong = 0x0002_0000;
+pub(super) const RL_STATE_VIMOTION: libc::c_ulong = 0x0010_0000;
+pub(super) const RL_STATE_READSTR: libc::c_ulong = 0x1000_0000;
 
 #[repr(C)]
 pub(super) struct HistEntry {
@@ -51,6 +53,9 @@ pub(super) struct Symbols {
     pub(super) rl_delete_text: unsafe extern "C" fn(c_int, c_int) -> c_int,
     pub(super) rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
     pub(super) rl_bind_keyseq: unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int,
+    pub(super) rl_get_keymap_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    pub(super) rl_bind_keyseq_in_map:
+        Option<unsafe extern "C" fn(*const c_char, RlCommandFn, *mut c_void) -> c_int>,
     pub(super) rl_forward_char: RlCommandFn,
     pub(super) rl_forward_word: RlCommandFn,
     pub(super) rl_end_of_line: RlCommandFn,
@@ -146,6 +151,14 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"rl_bind_keyseq",
             unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int
         ),
+        rl_get_keymap_by_name: opt_sym_fn!(
+            c"rl_get_keymap_by_name",
+            unsafe extern "C" fn(*const c_char) -> *mut c_void
+        ),
+        rl_bind_keyseq_in_map: opt_sym_fn!(
+            c"rl_bind_keyseq_in_map",
+            unsafe extern "C" fn(*const c_char, RlCommandFn, *mut c_void) -> c_int
+        ),
         rl_forward_char: sym_fn!(c"rl_forward_char", RlCommandFn),
         rl_forward_word: sym_fn!(c"rl_forward_word", RlCommandFn),
         rl_end_of_line: sym_fn!(c"rl_end_of_line", RlCommandFn),
@@ -207,6 +220,18 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
     })
 }
 
+/// Pin this shared object in process memory so `enable -d lumen` cannot unmap code pages
+/// while Readline still holds any keymap or callback references.
+pub(super) fn pin_self_dso() {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    let addr = (pin_self_dso as *const ()).cast::<c_void>();
+    if unsafe { libc::dladdr(addr, &raw mut info) } != 0 && !info.dli_fname.is_null() {
+        unsafe {
+            let _ = libc::dlopen(info.dli_fname, libc::RTLD_NOLOAD | libc::RTLD_NODELETE);
+        }
+    }
+}
+
 pub(super) fn shell_var(name: &CStr) -> Option<String> {
     if let Some(sym) = symbols() {
         let ptr = unsafe { (sym.get_string_value)(name.as_ptr()) };
@@ -258,10 +283,32 @@ impl Symbols {
         }
     }
 
+    pub(super) fn uninstall_hooks(&self) {
+        unsafe {
+            *self.rl_redisplay_function = Some(self.rl_redisplay);
+            *self.rl_completion_display_matches_hook = None;
+        }
+    }
+
     pub(super) fn bind_keyseq(&self, seq: &CStr, handler: RlCommandFn) {
         unsafe {
             (self.rl_bind_keyseq)(seq.as_ptr(), handler);
         }
+    }
+
+    pub(super) fn bind_keyseq_in_map(&self, map_name: &CStr, seq: &CStr, handler: RlCommandFn) {
+        if let (Some(get_map), Some(bind_in_map)) =
+            (self.rl_get_keymap_by_name, self.rl_bind_keyseq_in_map)
+        {
+            let map = unsafe { get_map(map_name.as_ptr()) };
+            if !map.is_null() {
+                unsafe {
+                    bind_in_map(seq.as_ptr(), handler, map);
+                }
+                return;
+            }
+        }
+        self.bind_keyseq(seq, handler);
     }
 
     pub(super) fn current_buffer(&self) -> Option<(String, usize)> {
