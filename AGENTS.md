@@ -16,6 +16,7 @@ Lumos runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 10. **Confine `unsafe` to `src/ffi/`.** Crate-level `unsafe_code = "deny"` stays on; only the FFI boundary submodules under `src/ffi/` carry `#[allow(unsafe_code)]`, while safe orchestration submodules (`commands`, `help_probe`, `state`) and all pure logic modules (`config`, `edit`, `expand`, `fuzzy`, `highlight`, `history`, `picker`, `render`, `stats`, `subcommands`, `suggest`, `tree`) remain 100% safe Rust and unit-testable without a Bash host process.
 11. **Release binary compatibility.** Linux release artifacts must build against a glibc `2.28` baseline (`cargo-zigbuild` targeting `*-unknown-linux-gnu.2.28`) so one prebuilt `lumos.so` loads on Ubuntu 22.04+, AL2023, Debian 12+, and Arch. Both Linux and macOS archives package the shared object as `lumos.so`.
 12. **Native-first — never wrap external interactive tools.** Do not shell out to or wrap external tools (such as `fzf`) for fuzzy finding, pickers, or interactive UI when Lumos can implement them natively in Rust. In-process native implementations eliminate subprocess overhead and external dependencies, share Lumos's fuzzy scorer and syntax highlighter, and give full control over look, feel, and live state.
+13. **Public repo hygiene.** Never reference personal machines, private dotfiles, employers, or environment-specific paths in code, comments, tests, docs, or commit messages. Keep all examples and fixtures strictly generic.
 
 ## Verification, local install & releases
 
