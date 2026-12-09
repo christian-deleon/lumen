@@ -1,19 +1,52 @@
 set quiet
 set shell := ["bash", "-cu"]
 
+prettier_version := "3.10.2"
+
 [private]
 default:
     @just --list --unsorted
 
-# Format all Rust source files
+# Format Rust, Markdown, and YAML files
 [group('dev')]
 fmt:
     cargo fmt --all
+    just fmt-docs
 
-# Run formatting, clippy, and all tests
+# Format Markdown and YAML files with Prettier
+[group('dev')]
+fmt-docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v prettier >/dev/null 2>&1; then
+        prettier --write --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    elif command -v npx >/dev/null 2>&1; then
+        npx --yes "prettier@{{ prettier_version }}" --write --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    else
+        echo "Install prettier or Node.js (npx) to format Markdown and YAML files." >&2
+        exit 1
+    fi
+
+# Check Markdown and YAML formatting with Prettier
+[group('dev')]
+check-docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v prettier >/dev/null 2>&1; then
+        prettier --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    elif command -v npx >/dev/null 2>&1; then
+        npx --yes "prettier@{{ prettier_version }}" --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    else
+        echo "Install prettier or Node.js (npx) to check Markdown and YAML files." >&2
+        exit 1
+    fi
+
+# Run formatting, linting, shellcheck, and all tests
 [group('dev')]
 check:
     cargo fmt --all --check
+    just check-docs
+    shellcheck install.sh share/lumos.bash
     cargo clippy --all-targets --all-features -- -D warnings
     cargo nextest run --all-features
     cargo test --doc

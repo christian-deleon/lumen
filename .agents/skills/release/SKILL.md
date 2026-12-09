@@ -12,11 +12,11 @@ Run the complete Lumos release workflow from commit review through a merged rele
 
 ## Arguments
 
-| Argument | Effect |
-|----------|--------|
-| `patch`, `minor`, `major` | SemVer bump relative to `Cargo.toml` |
-| `X.Y.Z` or `vX.Y.Z` | Explicit target version |
-| *(omitted)* | Inspect commits since the last tag and recommend a bump |
+| Argument                  | Effect                                                  |
+| ------------------------- | ------------------------------------------------------- |
+| `patch`, `minor`, `major` | SemVer bump relative to `Cargo.toml`                    |
+| `X.Y.Z` or `vX.Y.Z`       | Explicit target version                                 |
+| _(omitted)_               | Inspect commits since the last tag and recommend a bump |
 
 ## Steps
 
@@ -32,6 +32,7 @@ git log --oneline ${last_tag:+${last_tag}..}origin/main
 ```
 
 Stop if:
+
 - There are uncommitted changes outside `CHANGELOG.md`.
 - There are no commits since `$last_tag` on `origin/main`.
 
@@ -40,11 +41,13 @@ This workflow does not require checking out `main` locally, so it works cleanly 
 ### 2. Confirm version and publish authorization
 
 If `$ARGUMENTS` does not specify a version, inspect the commit diffs and recommend one:
+
 - Breaking change or user-visible default change (pre-1.0: `minor`; post-1.0: `major`)
 - New user-facing feature (`minor`)
 - Bug fixes, performance, or security hardening with no default changes (`patch`)
 
 Because `main` enforces required CI checks and `v*` tags have tag protection and immutable releases, confirm with the user before pushing or tagging:
+
 - Target version `vX.Y.Z`.
 - Authorization to push the release branch, open and merge the release PR into `main`, push the signed `vX.Y.Z` tag, and open the post-release packaging PR.
 
@@ -104,6 +107,7 @@ gh release view vX.Y.Z --json tagName,url,body,assets
 ```
 
 Confirm:
+
 - `body` matches the `## [X.Y.Z]` section from `CHANGELOG.md`.
 - All four platform tarballs (`linux_x86_64`, `linux_aarch64`, `darwin_aarch64`, `darwin_x86_64`) and `checksums.txt` are attached.
 

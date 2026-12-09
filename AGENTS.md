@@ -10,7 +10,7 @@ Lumos runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 4. **Zero terminal queries.** Never emit `DA1`, `DA2`, `CPR` (`\e[6n`), OSC color queries, or tmux DCS passthrough sequences. Synchronized output (`\e[?2026h` / `\e[?2026l`) is allowed because it elicits no reply.
 5. **Ghost text must never wrap or scroll.** Cap rendered ghost text at `screen_width - 1 - end_col` columns on `rl_end`'s row and erase with `\e[K`. Never let unaccepted ghost text advance the physical row count beyond Readline's `_rl_vis_botlin`, and clear ghost text in the `Enter` wrapper before `rl_newline` calls `rl_crlf()`.
 6. **Display-only previews must never populate `last_ghost`.** Alias-expansion previews (`→ <expansion>`) run before `suggest_ghost` when the cursor is at EOL on an exact expandable alias (so `$PATH` prefix matches do not hide them), and must leave `last_ghost` empty so Right Arrow / End / `Ctrl+E` never insert preview text into `rl_line_buffer`.
-7. **Enter-time expansion ordering.** In `on_accept_line`, run `expand_line` and replace `rl_line_buffer` *before* the final ghost-cleared redisplay and `rl_newline` so the expanded command is what repaints, runs, and gets recorded in Bash history and frecency stats. Suppress the alias reminder whenever an alias was expanded.
+7. **Enter-time expansion ordering.** In `on_accept_line`, run `expand_line` and replace `rl_line_buffer` _before_ the final ghost-cleared redisplay and `rl_newline` so the expanded command is what repaints, runs, and gets recorded in Bash history and frecency stats. Suppress the alias reminder whenever an alias was expanded.
 8. **Bash owns `SIGCHLD` and Readline's completion state.** Spawning interactive child processes (such as `fzf` in the Tab completion hook) must handle `ECHILD` from `wait` because Bash's `SIGCHLD` handler can reap children first. Reset `rl_last_func` before invoking `rl_complete` so Readline treats each Tab press as a fresh completion.
 9. **Config reload precedence.** `config.toml` (`~/.config/lumos/config.toml`, overridden by `LUMOS_CONFIG`) auto-reloads on mtime change and via `lumos reload`; `LUMOS_*` environment variables always take precedence over file values.
 10. **Confine `unsafe` to `src/ffi/`.** Crate-level `unsafe_code = "deny"` stays on; only the FFI boundary submodules under `src/ffi/` carry `#[allow(unsafe_code)]`, while safe orchestration submodules (`commands`, `help_probe`, `state`) and all pure logic modules (`config`, `edit`, `expand`, `fuzzy`, `highlight`, `history`, `picker`, `render`, `stats`, `subcommands`, `suggest`, `tree`) remain 100% safe Rust and unit-testable without a Bash host process.
@@ -21,7 +21,7 @@ Lumos runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 ## Verification, local install & releases
 
 ```bash
-just check                    # Mandatory before commit: fmt, clippy (-D warnings), nextest, doctests
+just check                    # Mandatory before commit: fmt, Prettier, shellcheck, clippy (-D warnings), nextest, doctests
 just install-local            # Builds release .so and installs ~/.local/lib/lumos/lumos.so + ~/.local/share/lumos/lumos.bash
 just release-prep <patch|minor|major|X.Y.Z>  # Bumps Cargo.toml, Cargo.lock & README.md, runs check & commits for a release PR
 just release-tag [ref]                       # Creates signed vX.Y.Z tag on ref (default: origin/main) after PR merge
