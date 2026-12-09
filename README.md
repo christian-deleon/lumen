@@ -40,7 +40,7 @@ Or download the archive for your platform (`linux_x86_64`, `linux_aarch64`, `dar
 
 ```bash
 mkdir -p ~/.local/lib/lumen ~/.local/share/lumen
-curl -fsSL https://github.com/christian-deleon/lumen/releases/download/v0.7.0/lumen-0.7.0-linux_x86_64.tar.gz \
+curl -fsSL https://github.com/christian-deleon/lumen/releases/download/v0.8.0/lumen-0.8.0-linux_x86_64.tar.gz \
   | tar -xz -C ~/.local/lib/lumen lumen-bash.so
 ```
 
