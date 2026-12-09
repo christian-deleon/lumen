@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::fuzzy::{FuzzyMatch, fuzzy_match_inline};
+use crate::fuzzy::{FuzzyMatch, FuzzyScratch, PreparedQuery};
 use crate::stats::StatsStore;
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::TreeIndex;
@@ -42,35 +42,41 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
 
     let expanded_query = expand_leading_alias_prefix(trimmed, ctx.aliases);
     let required_heads = required_leading_commands(trimmed, expanded_query.as_deref(), ctx);
+    let prepared_direct = PreparedQuery::new(trimmed);
+    let prepared_expanded = expanded_query.as_deref().map(PreparedQuery::new);
+    let mut scratch = FuzzyScratch::new();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut scored: Vec<ScoredCandidate<'_>> = Vec::new();
 
     collect_history_candidates(
         ctx,
-        trimmed,
-        expanded_query.as_deref(),
+        &prepared_direct,
+        prepared_expanded.as_ref(),
         required_heads,
+        &mut scratch,
         &mut seen,
         &mut scored,
     );
     collect_stats_candidates(
         ctx,
-        trimmed,
-        expanded_query.as_deref(),
+        &prepared_direct,
+        prepared_expanded.as_ref(),
         required_heads,
+        &mut scratch,
         &mut seen,
         &mut scored,
     );
     collect_catalog_candidates(
         ctx,
-        trimmed,
-        expanded_query.as_deref(),
+        &prepared_direct,
+        prepared_expanded.as_ref(),
         required_heads,
+        &mut scratch,
         &mut seen,
         &mut scored,
     );
     if !trimmed.contains(char::is_whitespace) {
-        collect_command_candidates(ctx, trimmed, &mut seen, &mut scored);
+        collect_command_candidates(ctx, &prepared_direct, &mut scratch, &mut seen, &mut scored);
     }
 
     scored.sort_by(|a, b| {
@@ -172,9 +178,14 @@ fn matches_required_head(entry: &str, required: Option<(&str, Option<&str>)>) ->
     cand_first == first || expanded_first.is_some_and(|ef| cand_first == ef)
 }
 
-fn best_inline_match(query: &str, expanded: Option<&str>, entry: &str) -> Option<FuzzyMatch> {
-    let direct = fuzzy_match_inline(query, entry);
-    let via_alias = expanded.and_then(|eq| fuzzy_match_inline(eq, entry));
+fn best_inline_match(
+    query: &PreparedQuery,
+    expanded: Option<&PreparedQuery>,
+    entry: &str,
+    scratch: &mut FuzzyScratch,
+) -> Option<FuzzyMatch> {
+    let direct = query.match_inline(entry, scratch);
+    let via_alias = expanded.and_then(|eq| eq.match_inline(entry, scratch));
     match (direct, via_alias) {
         (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
         (a, b) => a.or(b),
@@ -190,9 +201,10 @@ fn frecency_bonus(frec: f64, scale: f64, cap: f64) -> i32 {
 
 fn collect_history_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
-    trimmed: &str,
-    expanded: Option<&str>,
+    query: &PreparedQuery,
+    expanded: Option<&PreparedQuery>,
     required_heads: Option<(&str, Option<&str>)>,
+    scratch: &mut FuzzyScratch,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -202,7 +214,7 @@ fn collect_history_candidates<'a>(
         {
             continue;
         }
-        if let Some(m) = best_inline_match(trimmed, expanded, entry) {
+        if let Some(m) = best_inline_match(query, expanded, entry, scratch) {
             let frec = ctx
                 .stats
                 .and_then(|s| s.line_score(entry, ctx.now))
@@ -227,9 +239,10 @@ fn collect_history_candidates<'a>(
 
 fn collect_stats_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
-    trimmed: &str,
-    expanded: Option<&str>,
+    query: &PreparedQuery,
+    expanded: Option<&PreparedQuery>,
     required_heads: Option<(&str, Option<&str>)>,
+    scratch: &mut FuzzyScratch,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -241,7 +254,7 @@ fn collect_stats_candidates<'a>(
         {
             continue;
         }
-        if let Some(m) = best_inline_match(trimmed, expanded, entry) {
+        if let Some(m) = best_inline_match(query, expanded, entry, scratch) {
             let frec = stat.frecency(ctx.now);
             let frec_bonus = frecency_bonus(frec, 14.0, 45.0);
             scored.push((entry, m.score + 18 + frec_bonus, true, frec.to_bits()));
@@ -251,9 +264,10 @@ fn collect_stats_candidates<'a>(
 
 fn collect_catalog_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
-    trimmed: &str,
-    expanded: Option<&str>,
+    query: &PreparedQuery,
+    expanded: Option<&PreparedQuery>,
     required_heads: Option<(&str, Option<&str>)>,
+    scratch: &mut FuzzyScratch,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -266,7 +280,7 @@ fn collect_catalog_candidates<'a>(
         if !matches_required_head(entry, required_heads) || !seen.insert(entry) {
             continue;
         }
-        if let Some(m) = best_inline_match(trimmed, expanded, entry) {
+        if let Some(m) = best_inline_match(query, expanded, entry, scratch) {
             let cmd_frec = ctx
                 .stats
                 .and_then(|s| s.command_score(root_cmd, ctx.now))
@@ -279,7 +293,8 @@ fn collect_catalog_candidates<'a>(
 
 fn collect_command_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
-    trimmed: &str,
+    query: &PreparedQuery,
+    scratch: &mut FuzzyScratch,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -288,7 +303,7 @@ fn collect_command_candidates<'a>(
         if !seen.insert(entry) {
             continue;
         }
-        if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+        if let Some(m) = query.match_inline(entry, scratch) {
             let cmd_frec = ctx
                 .stats
                 .and_then(|s| s.command_score(entry, ctx.now))

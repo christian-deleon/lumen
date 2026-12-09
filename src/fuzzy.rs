@@ -20,47 +20,199 @@ pub struct FuzzyMatch {
     pub positions: Vec<usize>,
 }
 
+/// Reusable scratch buffers for zero-allocation fuzzy scoring across large candidate lists.
+#[derive(Debug, Default)]
+pub struct FuzzyScratch {
+    cand_chars: Vec<char>,
+    cand_lower: Vec<char>,
+    bonuses: Vec<i32>,
+    dp_match: Vec<i32>,
+    prev_pos: Vec<usize>,
+}
+
+impl FuzzyScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn load_candidate(&mut self, candidate: &str) {
+        self.cand_chars.clear();
+        self.cand_lower.clear();
+        for ch in candidate.chars().take(MAX_DP_CANDIDATE_CHARS) {
+            self.cand_chars.push(ch);
+            self.cand_lower.push(ch.to_ascii_lowercase());
+        }
+        compute_bonuses_into(&self.cand_chars, &mut self.bonuses);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueryToken {
+    chars: Vec<char>,
+    lower: Vec<char>,
+}
+
+/// Pre-parsed fuzzy query that can be matched against thousands of candidates without
+/// re-splitting or re-allocating query tokens per candidate.
+#[derive(Debug, Clone)]
+pub struct PreparedQuery {
+    trimmed: String,
+    tokens: Vec<QueryToken>,
+    non_space_len: usize,
+    first_lower: Option<char>,
+}
+
+impl PreparedQuery {
+    pub fn new(query: &str) -> Self {
+        let trimmed = query.trim().to_string();
+        let mut tokens = Vec::new();
+        let mut non_space_len = 0usize;
+        for tok in trimmed.split_whitespace() {
+            let chars: Vec<char> = tok.chars().collect();
+            let lower: Vec<char> = chars.iter().map(char::to_ascii_lowercase).collect();
+            non_space_len += chars.len();
+            tokens.push(QueryToken { chars, lower });
+        }
+        let first_lower = tokens.first().and_then(|t| t.lower.first().copied());
+        Self {
+            trimmed,
+            tokens,
+            non_space_len,
+            first_lower,
+        }
+    }
+
+    /// Match this pre-parsed query against `candidate` using reusable `scratch` buffers.
+    pub fn match_candidate(
+        &self,
+        candidate: &str,
+        scratch: &mut FuzzyScratch,
+    ) -> Option<FuzzyMatch> {
+        if self.tokens.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                positions: Vec::new(),
+            });
+        }
+        if candidate.is_empty() {
+            return None;
+        }
+        // Zero-allocation fast reject: every token must exist as a subsequence within the
+        // capped candidate prefix before we materialize char/bonus/DP buffers.
+        if !self
+            .tokens
+            .iter()
+            .all(|tok| is_subsequence_str(&tok.lower, candidate))
+        {
+            return None;
+        }
+
+        scratch.load_candidate(candidate);
+
+        if self.tokens.len() == 1 {
+            let mut m = score_single_token(&self.tokens[0], scratch, 0)?;
+            m.score -= length_penalty(scratch.cand_chars.len());
+            return Some(m);
+        }
+
+        let mut total_score = 0i32;
+        let mut all_positions: Vec<usize> = Vec::with_capacity(self.non_space_len);
+        for tok in &self.tokens {
+            let m = score_single_token(tok, scratch, 0)?;
+            total_score += m.score;
+            all_positions.extend(m.positions);
+        }
+        all_positions.sort_unstable();
+        all_positions.dedup();
+        total_score -= length_penalty(scratch.cand_chars.len());
+        Some(FuzzyMatch {
+            score: total_score,
+            positions: all_positions,
+        })
+    }
+
+    /// Match this pre-parsed query against `candidate` using inline fuzzy rules and reusable
+    /// `scratch` buffers.
+    pub fn match_inline(&self, candidate: &str, scratch: &mut FuzzyScratch) -> Option<FuzzyMatch> {
+        if self.non_space_len < 3 || self.tokens.is_empty() || candidate.is_empty() {
+            return None;
+        }
+        // Inline suggestions anchor the first query character at index 0 of the candidate.
+        let first_cand = candidate.chars().next()?.to_ascii_lowercase();
+        if Some(first_cand) != self.first_lower {
+            return None;
+        }
+        if candidate.eq_ignore_ascii_case(&self.trimmed) || candidate.starts_with(&self.trimmed) {
+            return None;
+        }
+        if !is_ordered_tokens_subsequence_str(&self.tokens, candidate) {
+            return None;
+        }
+
+        scratch.load_candidate(candidate);
+
+        let mut total_score = 0i32;
+        let mut positions = Vec::with_capacity(self.non_space_len);
+        let mut start_idx = 0usize;
+
+        for tok in &self.tokens {
+            let m = score_single_token(tok, scratch, start_idx)?;
+            let first_pos = *m.positions.first()?;
+            let last_pos = *m.positions.last()?;
+
+            // Require the first token to anchor at the start of the command (index 0) and
+            // subsequent tokens to start on a word boundary so inline suggestions stay crisp.
+            if start_idx == 0 {
+                if first_pos != 0 {
+                    return None;
+                }
+            } else if scratch.bonuses[first_pos] < BONUS_WORD_START {
+                return None;
+            }
+
+            // Reject wild jumps across separators into the middle of another word or skipping
+            // an entire whitespace-separated word inside a single query token.
+            for pair in m.positions.windows(2) {
+                if !gap_is_clean(&scratch.cand_chars, &scratch.bonuses, pair[0], pair[1]) {
+                    return None;
+                }
+            }
+
+            total_score += m.score;
+            positions.extend(m.positions);
+            start_idx = last_pos + 1;
+        }
+
+        // Quality gate: require a strong per-character score (word boundaries / consecutive runs)
+        // rather than scattered single letters across a long line.
+        let q_len_i32 = i32::try_from(self.non_space_len).unwrap_or(i32::MAX);
+        let min_required = q_len_i32 * 22;
+        if total_score < min_required {
+            return None;
+        }
+
+        let boundary_or_run_hits = count_strong_hits(&positions, &scratch.bonuses);
+        if boundary_or_run_hits * 2 < self.non_space_len {
+            return None;
+        }
+
+        total_score -= length_penalty(scratch.cand_chars.len());
+        Some(FuzzyMatch {
+            score: total_score,
+            positions,
+        })
+    }
+}
+
 /// Match a single-token or space-separated query against `candidate` (case-insensitive,
 /// with exact-case, word-boundary, and consecutive-run bonuses).
 ///
 /// When `query` contains whitespace, each token must match somewhere in `candidate` (any order).
 /// Returns `None` if any token fails to match as a subsequence.
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    if tokens.is_empty() {
-        return Some(FuzzyMatch {
-            score: 0,
-            positions: Vec::new(),
-        });
-    }
-    if candidate.is_empty() {
-        return None;
-    }
-
-    let cand_chars: Vec<char> = candidate.chars().take(MAX_DP_CANDIDATE_CHARS).collect();
-    let cand_lower: Vec<char> = cand_chars.iter().map(char::to_ascii_lowercase).collect();
-    let bonuses = compute_bonuses(&cand_chars);
-
-    if tokens.len() == 1 {
-        let mut m = score_single_token(tokens[0], &cand_chars, &cand_lower, &bonuses, 0)?;
-        m.score -= length_penalty(cand_chars.len());
-        return Some(m);
-    }
-
-    let mut total_score = 0i32;
-    let mut all_positions: Vec<usize> = Vec::new();
-    for tok in &tokens {
-        let m = score_single_token(tok, &cand_chars, &cand_lower, &bonuses, 0)?;
-        total_score += m.score;
-        all_positions.extend(m.positions);
-    }
-    all_positions.sort_unstable();
-    all_positions.dedup();
-    total_score -= length_penalty(cand_chars.len());
-    Some(FuzzyMatch {
-        score: total_score,
-        positions: all_positions,
-    })
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = FuzzyScratch::new();
+    prepared.match_candidate(candidate, &mut scratch)
 }
 
 /// Match `query` against `candidate` preserving token order for inline fuzzy suggestions
@@ -68,74 +220,9 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
 ///
 /// Returns `None` when the match is too weak or scattered to be a trustworthy inline guess.
 pub fn fuzzy_match_inline(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let trimmed = query.trim();
-    let non_space_len = trimmed.chars().filter(|c| !c.is_whitespace()).count();
-    if non_space_len < 3 || candidate.is_empty() {
-        return None;
-    }
-    if candidate.eq_ignore_ascii_case(trimmed) || candidate.starts_with(trimmed) {
-        return None;
-    }
-
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-    if tokens.is_empty() {
-        return None;
-    }
-
-    let cand_chars: Vec<char> = candidate.chars().take(MAX_DP_CANDIDATE_CHARS).collect();
-    let cand_lower: Vec<char> = cand_chars.iter().map(char::to_ascii_lowercase).collect();
-    let bonuses = compute_bonuses(&cand_chars);
-
-    let mut total_score = 0i32;
-    let mut positions = Vec::with_capacity(non_space_len);
-    let mut start_idx = 0usize;
-
-    for tok in &tokens {
-        let m = score_single_token(tok, &cand_chars, &cand_lower, &bonuses, start_idx)?;
-        let first_pos = *m.positions.first()?;
-        let last_pos = *m.positions.last()?;
-
-        // Require the first token to anchor at the start of the command (index 0) and
-        // subsequent tokens to start on a word boundary so inline suggestions stay crisp.
-        if start_idx == 0 {
-            if first_pos != 0 {
-                return None;
-            }
-        } else if bonuses[first_pos] < BONUS_WORD_START {
-            return None;
-        }
-
-        // Reject wild jumps across separators into the middle of another word or skipping
-        // an entire whitespace-separated word inside a single query token.
-        for pair in m.positions.windows(2) {
-            if !gap_is_clean(&cand_chars, &bonuses, pair[0], pair[1]) {
-                return None;
-            }
-        }
-
-        total_score += m.score;
-        positions.extend(m.positions);
-        start_idx = last_pos + 1;
-    }
-
-    // Quality gate: require a strong per-character score (word boundaries / consecutive runs)
-    // rather than scattered single letters across a long line.
-    let q_len_i32 = i32::try_from(non_space_len).unwrap_or(i32::MAX);
-    let min_required = q_len_i32 * 22;
-    if total_score < min_required {
-        return None;
-    }
-
-    let boundary_or_run_hits = count_strong_hits(&positions, &bonuses);
-    if boundary_or_run_hits * 2 < non_space_len {
-        return None;
-    }
-
-    total_score -= length_penalty(cand_chars.len());
-    Some(FuzzyMatch {
-        score: total_score,
-        positions,
-    })
+    let prepared = PreparedQuery::new(query);
+    let mut scratch = FuzzyScratch::new();
+    prepared.match_inline(candidate, &mut scratch)
 }
 
 fn gap_is_clean(cand_chars: &[char], bonuses: &[i32], prev: usize, curr: usize) -> bool {
@@ -181,8 +268,9 @@ fn is_separator(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '/' | '-' | '_' | '.' | ':' | '=' | '|')
 }
 
-fn compute_bonuses(chars: &[char]) -> Vec<i32> {
-    let mut bonuses = vec![0i32; chars.len()];
+fn compute_bonuses_into(chars: &[char], bonuses: &mut Vec<i32>) {
+    bonuses.clear();
+    bonuses.resize(chars.len(), 0);
     for (i, &ch) in chars.iter().enumerate() {
         if i == 0 {
             bonuses[i] = BONUS_WORD_START + BONUS_FIRST_CHAR;
@@ -195,7 +283,41 @@ fn compute_bonuses(chars: &[char]) -> Vec<i32> {
             }
         }
     }
-    bonuses
+}
+
+fn is_subsequence_str(q_lower: &[char], candidate: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    let mut qi = 0usize;
+    for c in candidate.chars().take(MAX_DP_CANDIDATE_CHARS) {
+        if c.to_ascii_lowercase() == q_lower[qi] {
+            qi += 1;
+            if qi == q_lower.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_ordered_tokens_subsequence_str(tokens: &[QueryToken], candidate: &str) -> bool {
+    let mut ti = 0usize;
+    let mut qi = 0usize;
+    for c in candidate.chars().take(MAX_DP_CANDIDATE_CHARS) {
+        let lower = c.to_ascii_lowercase();
+        if lower == tokens[ti].lower[qi] {
+            qi += 1;
+            if qi == tokens[ti].lower.len() {
+                ti += 1;
+                qi = 0;
+                if ti == tokens.len() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_subsequence(q_lower: &[char], cand_lower: &[char], start_idx: usize) -> bool {
@@ -211,118 +333,108 @@ fn is_subsequence(q_lower: &[char], cand_lower: &[char], start_idx: usize) -> bo
     false
 }
 
-/// Optimal subsequence alignment using O(Q * C) dynamic programming.
+/// Optimal subsequence alignment using O(Q * C) dynamic programming with O(1) affine gap tracking.
 #[allow(clippy::too_many_lines)]
 fn score_single_token(
-    token: &str,
-    cand_chars: &[char],
-    cand_lower: &[char],
-    bonuses: &[i32],
+    token: &QueryToken,
+    scratch: &mut FuzzyScratch,
     start_idx: usize,
 ) -> Option<FuzzyMatch> {
     const NEG_INF: i32 = i32::MIN / 4;
 
-    let q_chars: Vec<char> = token.chars().collect();
+    let q_chars = &token.chars;
+    let q_lower = &token.lower;
     let q_len = q_chars.len();
-    if q_len == 0 || start_idx >= cand_chars.len() {
+    if q_len == 0 || start_idx >= scratch.cand_chars.len() {
         return None;
     }
-    let q_lower: Vec<char> = q_chars.iter().map(char::to_ascii_lowercase).collect();
-    if !is_subsequence(&q_lower, cand_lower, start_idx) {
+    if !is_subsequence(q_lower, &scratch.cand_lower, start_idx) {
         return None;
     }
 
-    let c_slice = &cand_chars[start_idx..];
-    let c_lower = &cand_lower[start_idx..];
-    let b_slice = &bonuses[start_idx..];
+    let c_slice = &scratch.cand_chars[start_idx..];
+    let c_lower = &scratch.cand_lower[start_idx..];
+    let b_slice = &scratch.bonuses[start_idx..];
     let c_len = c_slice.len();
+    let total_cells = q_len * c_len;
 
-    // dp_match[qi][ci]: best score matching q[0..=qi] ending at c[ci]
-    // dp_best[qi][ci]: best score matching q[0..=qi] ending at or before c[ci]
-    let mut dp_match = vec![NEG_INF; q_len * c_len];
-    let mut dp_best = vec![NEG_INF; q_len * c_len];
-    let mut prev_pos = vec![usize::MAX; q_len * c_len];
+    scratch.dp_match.clear();
+    scratch.dp_match.resize(total_cells, NEG_INF);
+    scratch.prev_pos.clear();
+    scratch.prev_pos.resize(total_cells, usize::MAX);
 
     for qi in 0..q_len {
-        let mut best_so_far = NEG_INF;
-        let mut best_idx = usize::MAX;
+        // Track max_{0 <= k <= ci - 2} (dp_match[prev_row + k] + PENALTY_GAP_EXTEND * (ci - 1 - k))
+        // in O(1) per column so the DP stays strictly O(Q * C).
+        let mut best_gap_val = NEG_INF;
+        let mut best_gap_idx = usize::MAX;
+        let prev_row = qi.saturating_sub(1) * c_len;
 
         for ci in 0..c_len {
-            let cell = qi * c_len + ci;
-            if c_lower[ci] == q_lower[qi] {
-                let exact_bonus = if c_slice[ci] == q_chars[qi] {
-                    BONUS_EXACT_CASE
-                } else {
-                    0
-                };
-                let base = SCORE_MATCH + b_slice[ci] + exact_bonus;
-
-                let (score, came_from) = if qi == 0 {
-                    // Penalize starting deep inside the candidate slightly.
-                    let leading_pen = if ci == 0 {
-                        0
-                    } else {
-                        (PENALTY_GAP_START + PENALTY_GAP_EXTEND * i32::try_from(ci).unwrap_or(64))
-                            .max(-18)
-                    };
-                    (base + leading_pen, usize::MAX)
-                } else if ci > 0 {
-                    // Option A: consecutive match directly after (qi-1, ci-1).
-                    let prev_consec = dp_match[(qi - 1) * c_len + (ci - 1)];
-                    let consec_score = if prev_consec > NEG_INF / 2 {
-                        prev_consec + base + BONUS_CONSECUTIVE
-                    } else {
-                        NEG_INF
-                    };
-
-                    // Option B: match after a gap from the best position for qi-1 before ci-1.
-                    let gap_best = if ci >= 2 {
-                        dp_best[(qi - 1) * c_len + (ci - 2)]
-                    } else {
-                        NEG_INF
-                    };
-                    let gap_score = if gap_best > NEG_INF / 2 {
-                        gap_best + base + PENALTY_GAP_START
-                    } else {
-                        NEG_INF
-                    };
-
-                    if consec_score >= gap_score {
-                        (consec_score, ci - 1)
-                    } else {
-                        // Find the actual argmax index for (qi-1) <= ci-2.
-                        let mut argmax = ci - 2;
-                        let mut max_val = NEG_INF;
-                        let row_start = (qi - 1) * c_len;
-                        for k in (0..=(ci - 2)).rev() {
-                            let gap_ext =
-                                PENALTY_GAP_EXTEND * i32::try_from(ci - 1 - k).unwrap_or(64);
-                            let v = dp_match[row_start + k] + gap_ext;
-                            if v > max_val {
-                                max_val = v;
-                                argmax = k;
-                            }
-                        }
-                        if max_val > NEG_INF / 2 {
-                            (max_val + base + PENALTY_GAP_START, argmax)
-                        } else {
-                            (NEG_INF, usize::MAX)
-                        }
+            if qi > 0 && ci >= 2 {
+                if best_gap_val > NEG_INF / 2 {
+                    best_gap_val += PENALTY_GAP_EXTEND;
+                }
+                let k_val = scratch.dp_match[prev_row + (ci - 2)];
+                if k_val > NEG_INF / 2 {
+                    let cand_gap = k_val + PENALTY_GAP_EXTEND;
+                    if cand_gap >= best_gap_val {
+                        best_gap_val = cand_gap;
+                        best_gap_idx = ci - 2;
                     }
-                } else {
-                    (NEG_INF, usize::MAX)
-                };
-
-                dp_match[cell] = score;
-                prev_pos[cell] = came_from;
-                if score > best_so_far {
-                    best_so_far = score;
-                    best_idx = ci;
                 }
             }
-            dp_best[cell] = best_so_far;
+
+            if c_lower[ci] != q_lower[qi] {
+                continue;
+            }
+
+            let cell = qi * c_len + ci;
+            let exact_bonus = if c_slice[ci] == q_chars[qi] {
+                BONUS_EXACT_CASE
+            } else {
+                0
+            };
+            let base = SCORE_MATCH + b_slice[ci] + exact_bonus;
+
+            let (score, came_from) = if qi == 0 {
+                // Penalize starting deep inside the candidate slightly.
+                let leading_pen = if ci == 0 {
+                    0
+                } else {
+                    (PENALTY_GAP_START + PENALTY_GAP_EXTEND * i32::try_from(ci).unwrap_or(64))
+                        .max(-18)
+                };
+                (base + leading_pen, usize::MAX)
+            } else if ci > 0 {
+                let prev_consec = scratch.dp_match[prev_row + (ci - 1)];
+                let consec_score = if prev_consec > NEG_INF / 2 {
+                    prev_consec + base + BONUS_CONSECUTIVE
+                } else {
+                    NEG_INF
+                };
+                let gap_score = if best_gap_val > NEG_INF / 2 {
+                    best_gap_val + base + PENALTY_GAP_START
+                } else {
+                    NEG_INF
+                };
+
+                if consec_score >= gap_score {
+                    if consec_score > NEG_INF / 2 {
+                        (consec_score, ci - 1)
+                    } else {
+                        (NEG_INF, usize::MAX)
+                    }
+                } else {
+                    (gap_score, best_gap_idx)
+                }
+            } else {
+                (NEG_INF, usize::MAX)
+            };
+
+            scratch.dp_match[cell] = score;
+            scratch.prev_pos[cell] = came_from;
         }
-        let _ = best_idx;
     }
 
     // Find best ending position in the last row.
@@ -330,7 +442,7 @@ fn score_single_token(
     let mut best_score = NEG_INF;
     let mut best_end = usize::MAX;
     for ci in 0..c_len {
-        let s = dp_match[last_row + ci];
+        let s = scratch.dp_match[last_row + ci];
         if s > best_score {
             best_score = s;
             best_end = ci;
@@ -344,7 +456,7 @@ fn score_single_token(
     let mut cur_ci = best_end;
     for qi in (0..q_len).rev() {
         positions.push(start_idx + cur_ci);
-        cur_ci = prev_pos[qi * c_len + cur_ci];
+        cur_ci = scratch.prev_pos[qi * c_len + cur_ci];
     }
     positions.reverse();
 
@@ -444,5 +556,33 @@ mod tests {
             fuzzy_match_inline("clocg", "cld mcp open claude gmail").is_none(),
             "single-token query must not skip an entire word ('mcp') in the middle"
         );
+    }
+
+    #[test]
+    fn prepared_query_with_reused_scratch_matches_free_functions() {
+        let mut scratch = FuzzyScratch::new();
+        let q = PreparedQuery::new("kugesec");
+        let m1 = q
+            .match_candidate("kubectl get secrets", &mut scratch)
+            .expect("prepared match");
+        assert_eq!(
+            m1,
+            fuzzy_match("kugesec", "kubectl get secrets").expect("free")
+        );
+
+        let m2 = q
+            .match_inline("kubectl get secrets", &mut scratch)
+            .expect("prepared inline");
+        assert_eq!(
+            m2,
+            fuzzy_match_inline("kugesec", "kubectl get secrets").expect("free inline")
+        );
+
+        let multi = PreparedQuery::new("ku g sec");
+        assert_eq!(
+            multi.match_inline("kubectl get secrets", &mut scratch),
+            fuzzy_match_inline("ku g sec", "kubectl get secrets")
+        );
+        assert!(multi.match_inline("git status", &mut scratch).is_none());
     }
 }

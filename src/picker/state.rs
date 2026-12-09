@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::fuzzy::fuzzy_match;
+use crate::fuzzy::{FuzzyScratch, PreparedQuery};
 
 use super::{ItemSource, PickerAction, PickerItem, PickerKey, ScopeMode, SortMode};
 
@@ -168,12 +168,22 @@ impl PickerState {
             None
         };
 
+        let prepared_query = has_query.then(|| PreparedQuery::new(&self.query));
+        let prepared_expanded = expanded_query.as_deref().map(PreparedQuery::new);
+        let mut scratch = FuzzyScratch::new();
+
         let mut matched: Vec<FilteredEntry> = items
             .iter()
             .enumerate()
             .filter(|(_, item)| !scope_only || item.in_current_scope)
             .filter_map(|(idx, item)| {
-                score_item(idx, item, &self.query, expanded_query.as_deref(), has_query)
+                score_item(
+                    idx,
+                    item,
+                    prepared_query.as_ref(),
+                    prepared_expanded.as_ref(),
+                    &mut scratch,
+                )
             })
             .collect();
 
@@ -388,20 +398,20 @@ impl PickerState {
 fn score_item(
     idx: usize,
     item: &PickerItem,
-    query: &str,
-    expanded_query: Option<&str>,
-    has_query: bool,
+    query: Option<&PreparedQuery>,
+    expanded_query: Option<&PreparedQuery>,
+    scratch: &mut FuzzyScratch,
 ) -> Option<FilteredEntry> {
-    if !has_query {
+    let Some(q) = query else {
         return Some(FilteredEntry {
             item_idx: idx,
             fuzzy_score: 0,
             positions: Vec::new(),
         });
-    }
+    };
 
-    let direct = fuzzy_match(query, &item.text);
-    let via_alias = expanded_query.and_then(|eq| fuzzy_match(eq, &item.text));
+    let direct = q.match_candidate(&item.text, scratch);
+    let via_alias = expanded_query.and_then(|eq| eq.match_candidate(&item.text, scratch));
     let best_text_match = match (direct, via_alias) {
         (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
         (a, b) => a.or(b),
@@ -417,7 +427,7 @@ fn score_item(
 
     if !item.description.is_empty() {
         let combined = format!("{} {}", item.text, item.description);
-        if let Some(m) = fuzzy_match(query, &combined) {
+        if let Some(m) = q.match_candidate(&combined, scratch) {
             let text_chars = item.text.chars().count();
             let pos = m
                 .positions
