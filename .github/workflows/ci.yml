@@ -1,4 +1,4 @@
-name: ci
+name: CI
 
 on:
   push:
@@ -15,8 +15,9 @@ permissions:
 
 jobs:
   preflight:
-    name: preflight
+    name: Preflight (PR Title & Docs)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.changes.outputs.rust }}
       audit: ${{ steps.changes.outputs.audit }}
@@ -88,19 +89,26 @@ jobs:
         run: npx --yes prettier@3.10.2 --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
 
   check:
-    name: check (${{ matrix.os }})
+    name: ${{ matrix.label }}
     needs: preflight
     if: needs.preflight.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            label: Rust Checks (Linux)
+            components: clippy, rustfmt
+          - os: macos-latest
+            label: Rust Tests (macOS)
+            components: clippy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: clippy, rustfmt
+          components: ${{ matrix.components }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
@@ -108,16 +116,22 @@ jobs:
       - name: Install Bash 5 on macOS for PTY tests
         if: runner.os == 'macOS'
         run: brew install bash
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo nextest run --all-features --locked
-      - run: cargo test --doc --locked
+      - name: Check Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Run unit and PTY tests
+        run: cargo nextest run --all-features --locked
+      - name: Run doctests
+        run: cargo test --doc --locked
 
   security:
-    name: security
+    name: Security & Shell Lint
     needs: preflight
     if: needs.preflight.outputs.audit == 'true' || needs.preflight.outputs.shell == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
@@ -132,8 +146,9 @@ jobs:
         run: shellcheck install.sh share/lumos.bash
 
   ci:
-    name: ci
+    name: CI
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [preflight, check, security]
     if: always()
     steps:
