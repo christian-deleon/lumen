@@ -278,26 +278,17 @@ impl HighlightEnv for LiveEnv<'_> {
         {
             return true;
         }
-        if let Some(stats) = self.stats
-            && stats.learned_subcommands(resolved_cmd).contains(&word)
-        {
-            return true;
-        }
-        false
+        self.stats
+            .is_some_and(|stats| stats.learned_subcommands(resolved_cmd).contains(&word))
     }
 
     fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
-        if builtin_nested_subcommands(resolved_cmd, sub).contains(&word) {
-            return true;
-        }
-        if let Some(stats) = self.stats
-            && stats
-                .learned_nested_subcommands(resolved_cmd, sub)
-                .contains(&word)
-        {
-            return true;
-        }
-        false
+        builtin_nested_subcommands(resolved_cmd, sub).contains(&word)
+            || self.stats.is_some_and(|stats| {
+                stats
+                    .learned_nested_subcommands(resolved_cmd, sub)
+                    .contains(&word)
+            })
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {

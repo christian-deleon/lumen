@@ -131,16 +131,11 @@ fn has_known_token_prefix(token: &str) -> bool {
         return true;
     }
 
-    if (candidate.starts_with("AKIA") || candidate.starts_with("ASIA"))
+    (candidate.starts_with("AKIA") || candidate.starts_with("ASIA"))
         && candidate.len() == 20
         && candidate[4..]
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_jwt_token(token: &str) -> bool {
