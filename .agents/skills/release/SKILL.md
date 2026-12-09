@@ -83,7 +83,7 @@ git push -u origin chore/release-X.Y.Z
 gh pr create --base main --title "chore(release): bump version to X.Y.Z" --body "Prepare Lumos vX.Y.Z release."
 ```
 
-Monitor the PR's required checks (`check (ubuntu-latest)`, `check (macos-latest)`, `security`) until all pass. Once green, merge the PR into `main` (`gh pr merge --squash --delete-branch`).
+Monitor the PR's required `ci` check (`preflight`, `check (ubuntu-latest)`, `check (macos-latest)`, `security`) until all pass. Once green, merge the PR into `main` (`gh pr merge --squash --delete-branch`).
 
 ### 5. Tag `origin/main`, push tag, and monitor release workflow
 
