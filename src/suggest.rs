@@ -36,8 +36,10 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         return None;
     }
 
-    // Tier 1: History + persisted stats lines.
-    if let Some(suffix) = match_history_frecency(ctx.line, ctx.history, ctx.stats, ctx.now) {
+    // Tier 1: History + persisted stats lines (including leading-alias prefix expansion).
+    if let Some(suffix) =
+        match_history_frecency(ctx.line, ctx.history, ctx.stats, ctx.aliases, ctx.now)
+    {
         return Some(suffix);
     }
 
@@ -114,14 +116,83 @@ pub fn ghost_suffix<'a>(line: &str, cursor_byte: usize, history: &'a [&'a str]) 
         .map(|entry| &entry[line.len()..])
 }
 
+/// Expand a leading alias token followed by whitespace (e.g. `"kp -"` -> `"kubectl get pods -"`),
+/// preserving any leading `sudo ` wrapper and exact trailing characters.
+fn expand_leading_alias_prefix(line: &str, aliases: &HashMap<String, String>) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    // Skip optional leading `sudo ` prefix.
+    if let Some(after_sudo) = line[pos..].strip_prefix("sudo")
+        && after_sudo.starts_with([' ', '\t'])
+    {
+        pos += 4;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+
+    let word_start = pos;
+    while pos < bytes.len() && !matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    // Require whitespace after the alias token so partial command prefixes aren't mis-expanded.
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    let word = &line[word_start..pos];
+    let expansion = aliases.get(word)?.trim();
+    if expansion.is_empty() || expansion == word {
+        return None;
+    }
+    let mut out = String::with_capacity(line.len() + expansion.len());
+    out.push_str(&line[..word_start]);
+    out.push_str(expansion);
+    out.push_str(&line[pos..]);
+    Some(out)
+}
+
+fn history_suffix<'a>(
+    entry: &'a str,
+    line: &str,
+    expanded_prefix: Option<&str>,
+) -> Option<&'a str> {
+    if entry.len() > line.len() && entry.starts_with(line) {
+        return Some(&entry[line.len()..]);
+    }
+    if let Some(exp) = expanded_prefix
+        && entry.len() > exp.len()
+        && entry.starts_with(exp)
+    {
+        return Some(&entry[exp.len()..]);
+    }
+    None
+}
+
 fn match_history_frecency(
     line: &str,
     history: &[&str],
     stats: Option<&StatsStore>,
+    aliases: &HashMap<String, String>,
     now: u64,
 ) -> Option<String> {
+    let expanded_prefix = expand_leading_alias_prefix(line, aliases);
     let Some(stats_store) = stats else {
-        return ghost_suffix(line, line.len(), history).map(str::to_string);
+        return history
+            .iter()
+            .rev()
+            .find_map(|&entry| history_suffix(entry, line, expanded_prefix.as_deref()))
+            .map(str::to_string);
     };
 
     let mut best: Option<(&str, f64, u64, usize)> = None;
@@ -129,7 +200,10 @@ fn match_history_frecency(
 
     // Scan live Bash history newest-first so brand-new commands from this session are included.
     for (rev_idx, &entry) in history.iter().rev().enumerate() {
-        if entry.len() <= line.len() || !entry.starts_with(line) || !seen.insert(entry) {
+        let Some(suffix) = history_suffix(entry, line, expanded_prefix.as_deref()) else {
+            continue;
+        };
+        if !seen.insert(entry) {
             continue;
         }
         // Recency position fallback gives unseen history entries a small decaying score.
@@ -138,7 +212,7 @@ fn match_history_frecency(
         let (score, last_seen) = stats_store
             .line_score(entry, now)
             .unwrap_or((fallback_score, 0));
-        let rank = (entry, score, last_seen, usize::MAX - rev_idx);
+        let rank = (suffix, score, last_seen, usize::MAX - rev_idx);
         if best.is_none_or(|b| is_better_history(rank, b)) {
             best = Some(rank);
         }
@@ -146,16 +220,19 @@ fn match_history_frecency(
 
     // Also scan persisted stats lines (covers commands deduplicated or from other panes).
     for (entry, stat) in stats_store.iter_lines() {
-        if entry.len() <= line.len() || !entry.starts_with(line) || !seen.insert(entry) {
+        let Some(suffix) = history_suffix(entry, line, expanded_prefix.as_deref()) else {
+            continue;
+        };
+        if !seen.insert(entry) {
             continue;
         }
-        let rank = (entry, stat.frecency(now), stat.last_seen, 0);
+        let rank = (suffix, stat.frecency(now), stat.last_seen, 0);
         if best.is_none_or(|b| is_better_history(rank, b)) {
             best = Some(rank);
         }
     }
 
-    best.map(|(entry, _, _, _)| entry[line.len()..].to_string())
+    best.map(|(suffix, _, _, _)| suffix.to_string())
 }
 
 fn is_better_history(a: (&str, f64, u64, usize), b: (&str, f64, u64, usize)) -> bool {
@@ -617,8 +694,14 @@ impl PrefixSearch {
         self.active = None;
     }
 
-    /// Step backward (older) through history entries starting with the user's initial line.
-    pub fn step_up(&mut self, current_line: &str, history: &[&str]) -> Option<String> {
+    /// Step backward (older) through history entries starting with the user's initial line
+    /// or its leading alias expansion.
+    pub fn step_up_with_aliases(
+        &mut self,
+        current_line: &str,
+        history: &[&str],
+        aliases: &HashMap<String, String>,
+    ) -> Option<String> {
         let needs_init = match &self.active {
             None => true,
             Some(state) => {
@@ -631,10 +714,15 @@ impl PrefixSearch {
         };
 
         if needs_init {
+            let expanded_prefix = expand_leading_alias_prefix(current_line, aliases);
             let mut seen = HashSet::new();
             let mut matches = Vec::new();
             for &entry in history.iter().rev() {
-                if entry.starts_with(current_line) && entry != current_line && seen.insert(entry) {
+                let direct_match = entry.starts_with(current_line) && entry != current_line;
+                let alias_match = expanded_prefix
+                    .as_deref()
+                    .is_some_and(|exp| entry.starts_with(exp) && entry != exp);
+                if (direct_match || alias_match) && seen.insert(entry) {
                     matches.push(entry.to_string());
                 }
             }
@@ -653,6 +741,12 @@ impl PrefixSearch {
         let entry = state.matches.get(next_idx)?.clone();
         state.index = Some(next_idx);
         Some(entry)
+    }
+
+    /// Step backward (older) through history entries starting with the user's initial line.
+    pub fn step_up(&mut self, current_line: &str, history: &[&str]) -> Option<String> {
+        let empty = HashMap::new();
+        self.step_up_with_aliases(current_line, history, &empty)
     }
 
     /// Step forward (newer) through matching entries, returning to the original typed prefix
@@ -682,6 +776,7 @@ pub struct FuzzySuggestContext<'a> {
     pub stats: Option<&'a StatsStore>,
     pub now: u64,
     pub commands: &'a HashSet<String>,
+    pub aliases: &'a HashMap<String, String>,
     pub catalog: &'a [String],
     pub limit: usize,
 }
@@ -709,6 +804,18 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         return Vec::new();
     }
 
+    let expanded_query = expand_leading_alias_prefix(trimmed, ctx.aliases);
+    let best_inline = |entry: &str| {
+        let direct = fuzzy_match_inline(trimmed, entry);
+        let via_alias = expanded_query
+            .as_deref()
+            .and_then(|eq| fuzzy_match_inline(eq, entry));
+        match (direct, via_alias) {
+            (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
+            (a, b) => a.or(b),
+        }
+    };
+
     let mut seen: HashSet<&str> = HashSet::new();
     // (candidate, combined_score, is_history, frecency_bits)
     let mut scored: Vec<(&str, i32, bool, u64)> = Vec::new();
@@ -719,7 +826,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         if entry.is_empty() || !seen.insert(entry) {
             continue;
         }
-        if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+        if let Some(m) = best_inline(entry) {
             let frec = ctx
                 .stats
                 .and_then(|s| s.line_score(entry, ctx.now))
@@ -748,7 +855,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
             if entry.is_empty() || !seen.insert(entry) {
                 continue;
             }
-            if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+            if let Some(m) = best_inline(entry) {
                 let frec = stat.frecency(ctx.now);
                 #[allow(clippy::cast_possible_truncation)]
                 let frec_bonus = (frec.ln_1p() * 14.0).min(45.0) as i32;
@@ -767,7 +874,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         if !seen.insert(entry) {
             continue;
         }
-        if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+        if let Some(m) = best_inline(entry) {
             let cmd_frec = ctx
                 .stats
                 .and_then(|s| s.command_score(root_cmd, ctx.now))
@@ -962,7 +1069,8 @@ mod tests {
         };
         assert_eq!(suggest_ghost(&ctx_alias).as_deref(), Some("escribe"));
 
-        // Frecency override: if user runs `kubectl delete` often, `k d` suggests `elete`.
+        // Alias-aware history frecency: if user runs `kubectl delete pod foo` often, `k d`
+        // matches the expanded history entry and suggests the full suffix `elete pod foo`.
         let mut stats = StatsStore::new();
         for _ in 0..5 {
             stats.record("kubectl delete pod foo", now - 60);
@@ -978,7 +1086,7 @@ mod tests {
             cwd: None,
             home: None,
         };
-        assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete"));
+        assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete pod foo"));
 
         // Nested subcommands: `flux resume kus` -> `tomization`, `k get po` -> `ds`.
         let ctx_flux = SuggestContext {
@@ -1129,6 +1237,7 @@ mod tests {
     fn suggest_fuzzy_matches_unseen_catalog_command_for_kugesec() {
         let commands = HashSet::from(["kubectl".to_string(), "git".to_string()]);
         let catalog = crate::subcommands::builtin_command_paths();
+        let empty_aliases = HashMap::new();
         let results = suggest_fuzzy(&FuzzySuggestContext {
             line: "kugesec",
             cursor_byte: 7,
@@ -1136,6 +1245,7 @@ mod tests {
             stats: None,
             now: 1_000_000,
             commands: &commands,
+            aliases: &empty_aliases,
             catalog: &catalog,
             limit: 5,
         });
@@ -1152,6 +1262,7 @@ mod tests {
         stats.record("kubectl get secrets -n prod", 1_000_010);
         let commands = HashSet::from(["kubectl".to_string()]);
         let catalog = crate::subcommands::builtin_command_paths();
+        let empty_aliases = HashMap::new();
         let results = suggest_fuzzy(&FuzzySuggestContext {
             line: "ku g sec",
             cursor_byte: 8,
@@ -1159,6 +1270,7 @@ mod tests {
             stats: Some(&stats),
             now: 1_000_020,
             commands: &commands,
+            aliases: &empty_aliases,
             catalog: &catalog,
             limit: 5,
         });
@@ -1172,6 +1284,7 @@ mod tests {
     fn suggest_fuzzy_skips_paths_pipes_and_exact_single_commands() {
         let commands = HashSet::from(["kubectl".to_string(), "echo".to_string()]);
         let catalog = crate::subcommands::builtin_command_paths();
+        let empty_aliases = HashMap::new();
         for line in ["./script", "/usr/bin/env", "echo hi | grep h", "kubectl"] {
             let results = suggest_fuzzy(&FuzzySuggestContext {
                 line,
@@ -1180,6 +1293,7 @@ mod tests {
                 stats: None,
                 now: 1_000_000,
                 commands: &commands,
+                aliases: &empty_aliases,
                 catalog: &catalog,
                 limit: 5,
             });
@@ -1188,5 +1302,54 @@ mod tests {
                 "expected empty for '{line}', got {results:?}"
             );
         }
+    }
+
+    #[test]
+    fn alias_aware_ghost_fuzzy_and_prefix_search_match_expanded_history() {
+        let aliases = HashMap::from([
+            ("kp".to_string(), "kubectl get pods".to_string()),
+            ("k".to_string(), "kubectl".to_string()),
+        ]);
+        let commands = HashSet::from(["kubectl".to_string(), "kp".to_string(), "k".to_string()]);
+        let history = &["kubectl get pods -n kube-system", "git status"];
+
+        // Ghost suggestion: typing `kp -` suggests `n kube-system` from expanded history.
+        let ghost = suggest_ghost(&SuggestContext {
+            line: "kp -",
+            cursor_byte: 4,
+            history,
+            stats: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        });
+        assert_eq!(ghost.as_deref(), Some("n kube-system"));
+
+        // Prefix Up search: pressing Up on `kp -n` recalls `kubectl get pods -n kube-system`.
+        let mut nav = PrefixSearch::new();
+        assert_eq!(
+            nav.step_up_with_aliases("kp -n", history, &aliases)
+                .as_deref(),
+            Some("kubectl get pods -n kube-system")
+        );
+
+        // Fuzzy suggestion: typing `kp kube` matches `kubectl get pods -n kube-system`.
+        let fuzzy = suggest_fuzzy(&FuzzySuggestContext {
+            line: "kp kube",
+            cursor_byte: 7,
+            history,
+            stats: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            catalog: &[],
+            limit: 5,
+        });
+        assert_eq!(
+            fuzzy.first().map(String::as_str),
+            Some("kubectl get pods -n kube-system")
+        );
     }
 }

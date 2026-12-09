@@ -4,7 +4,7 @@
 //! via relative newlines and cursor-up, then feeds raw bytes to [`parse_key`] and writes frames
 //! from [`render_picker_frame`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
@@ -117,6 +117,7 @@ struct FilteredEntry {
 pub struct PickerState {
     pub history_items: Vec<PickerItem>,
     pub catalog_items: Vec<PickerItem>,
+    pub aliases: HashMap<String, String>,
     pub query: String,
     pub cursor_byte: usize,
     pub sort_mode: SortMode,
@@ -144,6 +145,7 @@ impl PickerState {
         let mut st = Self {
             history_items,
             catalog_items,
+            aliases: HashMap::new(),
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -180,6 +182,7 @@ impl PickerState {
         let mut st = Self {
             history_items: Vec::new(),
             catalog_items: items,
+            aliases: HashMap::new(),
             query: String::new(),
             cursor_byte: 0,
             sort_mode: SortMode::Recency,
@@ -204,6 +207,7 @@ impl PickerState {
         let mut st = Self {
             history_items: Vec::new(),
             catalog_items: items,
+            aliases: HashMap::new(),
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -219,6 +223,15 @@ impl PickerState {
         };
         st.refilter();
         st
+    }
+
+    /// Attach shell aliases so History mode matches queries typed using an alias against
+    /// expanded history entries.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.aliases = aliases;
+        self.refilter();
+        self
     }
 
     /// Append newly streamed subcommand-tree items and refilter while preserving the current query.
@@ -259,6 +272,11 @@ impl PickerState {
         let has_query = !self.query.trim().is_empty();
         let scope_only =
             self.source_mode == ItemSource::History && self.scope_mode == ScopeMode::CurrentDir;
+        let expanded_query = if self.source_mode == ItemSource::History && has_query {
+            expand_picker_alias_query(&self.query, &self.aliases)
+        } else {
+            None
+        };
 
         let mut matched: Vec<FilteredEntry> = Vec::new();
         for (idx, item) in items.iter().enumerate() {
@@ -274,8 +292,17 @@ impl PickerState {
                 continue;
             }
 
-            // In Catalog mode, match against both command text and description.
-            if let Some(m) = fuzzy_match(&self.query, &item.text) {
+            // Match directly against item text, or via leading-alias expansion in History mode.
+            let direct = fuzzy_match(&self.query, &item.text);
+            let via_alias = expanded_query
+                .as_deref()
+                .and_then(|eq| fuzzy_match(eq, &item.text));
+            let best_text_match = match (direct, via_alias) {
+                (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
+                (a, b) => a.or(b),
+            };
+
+            if let Some(m) = best_text_match {
                 matched.push(FilteredEntry {
                     item_idx: idx,
                     fuzzy_score: m.score + 12,
@@ -900,6 +927,25 @@ fn render_styled_command(
     (out, used)
 }
 
+fn expand_picker_alias_query(query: &str, aliases: &HashMap<String, String>) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let trimmed = query.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let expansion = aliases.get(first)?.trim();
+    if expansion.is_empty() || expansion == first {
+        return None;
+    }
+    Some(format!("{expansion}{rest}"))
+}
+
 fn display_width(s: &str) -> usize {
     s.chars()
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(0))
@@ -1170,6 +1216,42 @@ mod tests {
         assert_eq!(
             st.selected_item().map(|i| i.text.as_str()),
             Some("flux reconcile kustomization")
+        );
+    }
+
+    #[test]
+    fn history_picker_matches_alias_queries_against_expanded_commands() {
+        let items = vec![
+            PickerItem {
+                text: "flux reconcile kustomization app-prod".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(1_000),
+                frecency: 4.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "git status".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(900),
+                frecency: 2.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::History,
+            },
+        ];
+        let aliases = HashMap::from([(
+            "xdeploy".to_string(),
+            "flux reconcile kustomization".to_string(),
+        )]);
+        let st = PickerState::new(items, Vec::new(), "xdeploy prod", "repo".to_string(), 1_010)
+            .with_aliases(aliases);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("flux reconcile kustomization app-prod")
         );
     }
 }

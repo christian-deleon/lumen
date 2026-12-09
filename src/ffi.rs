@@ -918,6 +918,7 @@ unsafe extern "C" fn on_redisplay() {
                         stats: want_frecency.then_some(&st.stats),
                         now,
                         commands: &st.all_commands,
+                        aliases: &st.aliases_map,
                         catalog: &st.catalog_paths,
                         limit: 8,
                     });
