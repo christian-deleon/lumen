@@ -52,6 +52,7 @@ pub(super) struct Symbols {
     pub(super) rl_prompt: *mut *const c_char,
     pub(super) rl_display_prompt: *mut *const c_char,
     pub(super) rl_readline_state: *mut libc::c_ulong,
+    pub(super) rl_pending_input: Option<*mut c_int>,
     pub(super) rl_outstream: *mut *mut libc::FILE,
     pub(super) rl_screenwidth: *mut c_int,
     pub(super) rl_insert_text: unsafe extern "C" fn(*const c_char) -> c_int,
@@ -146,6 +147,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_prompt: sym_ptr!(c"rl_prompt", *const c_char),
         rl_display_prompt: sym_ptr!(c"rl_display_prompt", *const c_char),
         rl_readline_state: sym_ptr!(c"rl_readline_state", libc::c_ulong),
+        rl_pending_input: unsafe { lookup(c"rl_pending_input").map(<*mut c_void>::cast::<c_int>) },
         rl_outstream: sym_ptr!(c"rl_outstream", *mut libc::FILE),
         rl_screenwidth: sym_ptr!(c"_rl_screenwidth", c_int),
         rl_insert_text: sym_fn!(
@@ -247,6 +249,23 @@ pub(super) fn pin_self_dso() {
 
 pub(super) fn is_interactive_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) != 0 && libc::isatty(libc::STDOUT_FILENO) != 0 }
+}
+
+/// Non-blocking check for queued input (fast typing bursts or pastes) so redisplay can skip
+/// intermediate overlay work until Readline finishes draining pending bytes.
+pub(super) fn has_pending_input(sym: &Symbols) -> bool {
+    if let Some(ptr) = sym.rl_pending_input
+        && unsafe { *ptr != 0 }
+    {
+        return true;
+    }
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & libc::POLLIN) != 0
 }
 
 pub(super) fn term_is_dumb() -> bool {

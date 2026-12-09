@@ -20,7 +20,7 @@ use super::state::{
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
     RL_STATE_REDISPLAYING, RL_STATE_SEARCH, RL_STATE_SIGHANDLER, RL_STATE_VIMOTION, Symbols,
-    no_color_enabled, shell_var, symbols, term_is_dumb, term_is_linux,
+    has_pending_input, no_color_enabled, shell_var, symbols, term_is_dumb, term_is_linux,
 };
 
 static IN_SIGWINCH_REDISPLAY: AtomicBool = AtomicBool::new(false);
@@ -142,6 +142,9 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
 
 unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
     let mut st = lock_state();
+    if !st.suppress_ghost && has_pending_input(sym) {
+        return;
+    }
     refresh_caches(sym, &mut st, false);
     let cfg = effective_config(&st);
 
