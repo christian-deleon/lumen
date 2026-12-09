@@ -7,6 +7,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::config::ColorsConfig;
 use crate::highlight::{HighlightEnv, highlight_line};
+use crate::render::sanitize_for_terminal;
 
 use super::state::FilteredEntry;
 use super::{ItemSource, PickerItem, PickerState, ScopeMode};
@@ -172,7 +173,8 @@ fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>)
     };
     let scope_pill =
         if state.source_mode == ItemSource::History && state.scope_mode == ScopeMode::CurrentDir {
-            format!(" [{}]", truncate_plain(&state.scope_label, 14))
+            let safe_scope = sanitize_for_terminal(&state.scope_label);
+            format!(" [{}]", truncate_plain(&safe_scope, 14))
         } else {
             String::new()
         };
@@ -180,15 +182,20 @@ fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>)
     let notice_pill = state
         .status_notice
         .as_deref()
-        .map_or_else(String::new, |n| format!(" ({n})"));
+        .map_or_else(String::new, |n| format!(" ({})", sanitize_for_terminal(n)));
     let right_plain = format!(
         "{matched}/{total} [{source_pill}{sort_pill}]{scope_pill}{loading_pill}{notice_pill}"
     );
     let right_w = display_width(&right_plain);
 
     let max_query_w = width.saturating_sub(PROMPT_WIDTH + right_w + 2);
+    let clamped_cursor = state.cursor_byte.min(state.query.len());
+    let safe_prefix = sanitize_for_terminal(&state.query[..clamped_cursor]);
+    let safe_suffix = sanitize_for_terminal(&state.query[clamped_cursor..]);
+    let safe_cursor_byte = safe_prefix.len();
+    let safe_query = format!("{safe_prefix}{safe_suffix}");
     let (visible_query, cursor_offset) =
-        visible_query_window(&state.query, state.cursor_byte, max_query_w);
+        visible_query_window(&safe_query, safe_cursor_byte, max_query_w);
     let query_w = display_width(&visible_query);
     let pad = width.saturating_sub(PROMPT_WIDTH + query_w + right_w);
 
@@ -322,7 +329,7 @@ fn render_list_row(
     }
 
     let avail = ctx.width.saturating_sub(used_cols + 1);
-    let single_line = item.text.replace('\n', " ↵ ");
+    let single_line = sanitize_for_terminal(&item.text);
     let pos_set: HashSet<usize> = entry.positions.iter().copied().collect();
 
     if !item.description.is_empty() && avail > 20 {
@@ -332,8 +339,9 @@ fn render_list_row(
         out.push_str(&rendered_cmd);
         let desc_budget = avail.saturating_sub(cmd_w + 2);
         if desc_budget > 3 {
+            let safe_desc = sanitize_for_terminal(&item.description);
             let _ = write!(out, "  \x1b[{}m", ctx.muted());
-            out.push_str(&truncate_plain(&item.description, desc_budget));
+            out.push_str(&truncate_plain(&safe_desc, desc_budget));
         }
     } else {
         let (rendered_cmd, _) = render_styled_command(&single_line, &pos_set, avail, is_sel, ctx);
@@ -370,7 +378,7 @@ fn wrap_preview_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Stri
     let mut truncated = false;
 
     'logical: for raw_line in text.split('\n') {
-        let logical = raw_line.trim_end_matches('\r');
+        let logical = sanitize_for_terminal(raw_line.trim_end_matches('\r'));
         if lines.len() == max_lines {
             truncated = true;
             break;
@@ -706,5 +714,34 @@ mod tests {
             cursor_col <= 20,
             "cursor column {cursor_col} must stay within query budget"
         );
+    }
+
+    #[test]
+    fn render_picker_frame_sanitizes_osc_csi_cr_c1_and_bidi_in_all_fields() {
+        let evil_item = PickerItem {
+            text: "file\x1b]52;c;ZXZpbA==\x07\x1b[6n\r\u{009b}31m\u{202e}txt".to_string(),
+            description: "desc \x1b]0;pwned\x07 \u{202e}ok".to_string(),
+            recency_rank: 0,
+            timestamp: Some(1_000_000),
+            frecency: 1.0,
+            dir_frecency: 1.0,
+            in_current_scope: true,
+            source: ItemSource::History,
+        };
+        let mut st = PickerState::new(
+            vec![evil_item],
+            Vec::new(),
+            "q\x1b[6n",
+            "repo\x1b]0;hdr\x07".to_string(),
+            1_000_010,
+        );
+        st.scope_mode = ScopeMode::CurrentDir;
+        let frame = render_picker_frame(&mut st, 80, 12, None, None);
+        assert!(!frame.contains("\x1b]52;"));
+        assert!(!frame.contains("\x1b]0;"));
+        assert!(!frame.contains("\x1b[6n"));
+        assert!(!frame.contains('\x07'));
+        assert!(!frame.contains('\u{009b}'));
+        assert!(!frame.contains('\u{202e}'));
     }
 }

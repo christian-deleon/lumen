@@ -2,9 +2,12 @@
 
 use std::collections::HashSet;
 
+use crate::render::is_terminal_control_char;
+
 use super::TreeEntry;
 
-/// Strip ANSI CSI/SGR escape sequences and groff backspace-overstrike sequences (`x\bx`).
+/// Strip ANSI/ECMA-48 escape sequences (CSI, OSC, DCS/SOS/PM/APC, 2-byte ESC), control/bidirectional
+/// characters, and groff backspace-overstrike sequences (`x\bx`).
 pub fn strip_ansi_and_overstrike(raw: &str) -> String {
     let mut no_overstrike = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -18,14 +21,58 @@ pub fn strip_ansi_and_overstrike(raw: &str) -> String {
     let mut out = String::with_capacity(no_overstrike.len());
     let mut chars = no_overstrike.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    while let Some(&c) = chars.peek() {
+                        chars.next();
+                        if !(' '..='/').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                None => {}
+            }
+        } else if ch == '\u{009b}' {
             for c in chars.by_ref() {
                 if ('@'..='~').contains(&c) {
                     break;
                 }
             }
-        } else {
+        } else if matches!(
+            ch,
+            '\u{009d}' | '\u{0090}' | '\u{0098}' | '\u{009e}' | '\u{009f}'
+        ) {
+            while let Some(c) = chars.next() {
+                if c == '\x07' || c == '\u{009c}' {
+                    break;
+                }
+                if c == '\x1b' && chars.peek() == Some(&'\\') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else if ch == '\n' || ch == '\t' || !is_terminal_control_char(ch) {
             out.push(ch);
         }
     }
@@ -431,5 +478,16 @@ commands:
             "rm",
             "Usage: rm [OPTION]... [FILE]...\nRemove (unlink) the FILE(s).\n"
         ));
+    }
+
+    #[test]
+    fn strip_ansi_removes_osc_dcs_esc_c1_and_bidi_controls() {
+        let raw = "Commands:\n  run  \x1b]52;c;ZXZpbA==\x07\x1b]8;;https://x\x1b\\Run\x1bPtmux;x\x1b\\\x1bc\u{009b}1m\u{202e} safely\n";
+        let cleaned = strip_ansi_and_overstrike(raw);
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\u{009b}'));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(cleaned.contains("Run safely"));
     }
 }

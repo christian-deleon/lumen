@@ -68,7 +68,7 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
     if width < 4
         || params.cursor_byte > params.line.len()
         || !params.line.is_char_boundary(params.cursor_byte)
-        || has_control_bytes(params.line)
+        || has_terminal_control_chars(params.line)
     {
         return None;
     }
@@ -99,7 +99,7 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
         && end_col + 1 < width
         && let Some(raw_ghost) = params.ghost
         && !raw_ghost.is_empty()
-        && !has_control_bytes(raw_ghost)
+        && !has_terminal_control_chars(raw_ghost)
     {
         truncate_ghost(raw_ghost, (width - 1) - end_col)
     } else {
@@ -132,7 +132,7 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
                 }
                 active_sgr = want;
             }
-            out.push_str(&params.line[span.range.clone()]);
+            out.push_str(params.line.get(span.range.clone())?);
         }
     }
 
@@ -169,8 +169,39 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
     Some(out)
 }
 
-fn has_control_bytes(text: &str) -> bool {
-    text.bytes().any(|b| b < 0x20 || b == 0x7f)
+/// Returns `true` for ASCII C0/DEL, 8-bit C1 controls, or Unicode bidirectional override/isolate codepoints.
+pub fn is_terminal_control_char(ch: char) -> bool {
+    let code = ch as u32;
+    code < 0x20
+        || code == 0x7f
+        || (0x80..=0x9f).contains(&code)
+        || matches!(
+            ch,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
+}
+
+pub fn has_terminal_control_chars(text: &str) -> bool {
+    text.chars().any(is_terminal_control_char)
+}
+
+/// Replace terminal control and bidirectional override characters with single-column visible glyphs (1-to-1 char map).
+pub fn sanitize_for_terminal(text: &str) -> String {
+    if !has_terminal_control_chars(text) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' => out.push('↵'),
+            '\r' => out.push('␍'),
+            '\t' => out.push('⇥'),
+            '\x1b' => out.push('␛'),
+            c if is_terminal_control_char(c) => out.push('·'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn truncate_ghost(ghost: &str, max_cols: usize) -> String {
@@ -319,5 +350,68 @@ mod tests {
         .expect("frame");
         assert!(frame.contains("\x1b[0;38;2;137;180;250mgit"));
         assert!(frame.contains("\x1b[0;38;5;245m status"));
+    }
+
+    #[test]
+    fn compose_frame_rejects_c1_and_bidi_controls_and_handles_invalid_span() {
+        let c1_line = "echo \u{009b}31mred";
+        let spans = [Span {
+            range: 0..c1_line.len(),
+            style: Style::Plain,
+        }];
+        assert_eq!(
+            compose_frame(&FrameParams {
+                prompt_cols: 2,
+                screen_width: 80,
+                line: c1_line,
+                cursor_byte: c1_line.len(),
+                spans: &spans,
+                ghost: None,
+                colors: None,
+            }),
+            None
+        );
+
+        let bidi_ghost = " \u{202e}evil";
+        let ok_line = "echo";
+        let ok_spans = [Span {
+            range: 0..ok_line.len(),
+            style: Style::Plain,
+        }];
+        let frame = compose_frame(&FrameParams {
+            prompt_cols: 2,
+            screen_width: 80,
+            line: ok_line,
+            cursor_byte: ok_line.len(),
+            spans: &ok_spans,
+            ghost: Some(bidi_ghost),
+            colors: None,
+        })
+        .expect("frame");
+        assert!(!frame.contains('\u{202e}'));
+
+        let utf8_line = "echo \\é";
+        let bad_spans = [
+            Span {
+                range: 0..5,
+                style: Style::Plain,
+            },
+            Span {
+                range: 5..7,
+                style: Style::StringEscape,
+            },
+        ];
+        assert_eq!(
+            compose_frame(&FrameParams {
+                prompt_cols: 2,
+                screen_width: 80,
+                line: utf8_line,
+                cursor_byte: utf8_line.len(),
+                spans: &bad_spans,
+                ghost: None,
+                colors: None,
+            }),
+            None
+        );
     }
 }

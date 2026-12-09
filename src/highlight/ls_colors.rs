@@ -116,6 +116,9 @@ fn expand_tilde(token: &str, home: Option<&str>) -> PathBuf {
 }
 
 fn strip_underline_sgr(sgr: &str) -> String {
+    if !sgr.bytes().all(|b| b.is_ascii_digit() || b == b';') {
+        return String::new();
+    }
     let parts: Vec<&str> = sgr.split(';').filter(|p| !p.is_empty()).collect();
     let mut kept = Vec::with_capacity(parts.len());
     let mut idx = 0;
@@ -190,5 +193,13 @@ mod tests {
             Some(Path::new("/mnt/c/Users/alice")),
             None
         ));
+    }
+
+    #[test]
+    fn ls_colors_rejects_escape_injected_sgr_values() {
+        let ls = LsColors::from_env_str("di=01;34m\x1b]52;c;evil\x07:*.rs=31;bad:ex=01;32");
+        assert_eq!(ls.dir, "01;34");
+        assert_eq!(ls.extensions.len(), 0);
+        assert_eq!(ls.exec, "01;32");
     }
 }

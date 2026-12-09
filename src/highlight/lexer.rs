@@ -389,7 +389,11 @@ impl<'a> Lexer<'a> {
             let b = bytes[pos];
             if b == b'\\' {
                 self.flush_span(&mut plain_start, pos, Style::Plain);
-                let esc_end = (pos + 2).min(end);
+                let next_len = self.line[pos + 1..end]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                let esc_end = pos + 1 + next_len;
                 self.spans.push(Span {
                     range: pos..esc_end,
                     style: Style::StringEscape,
@@ -530,7 +534,11 @@ impl<'a> Lexer<'a> {
         while i < body_end {
             if bytes[i] == b'\\' && i + 1 < body_end {
                 self.flush_span(&mut seg_start, i, Style::String);
-                let esc_end = (i + 2).min(body_end);
+                let next_len = self.line[i + 1..body_end]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                let esc_end = i + 1 + next_len;
                 self.spans.push(Span {
                     range: i..esc_end,
                     style: Style::StringEscape,

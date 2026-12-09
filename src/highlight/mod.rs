@@ -412,4 +412,26 @@ mod tests {
         let paren_idx = case_line.find(')').expect("case paren");
         assert_ne!(style_at_offset(&spans3, paren_idx), &Style::Error);
     }
+
+    #[test]
+    fn backslash_before_multibyte_utf8_preserves_char_boundaries() {
+        let env = RichMockEnv {
+            externals: HashSet::new(),
+            builtins: HashSet::from(["echo"]),
+            aliases: HashMap::new(),
+            paths: HashSet::new(),
+        };
+        for line in ["echo \\é", "echo $'\\é'", "echo \\—done"] {
+            let spans = highlight_line(line, Some(line.len()), &env);
+            assert_contiguous_partition(&spans, line);
+            for span in &spans {
+                assert!(
+                    line.is_char_boundary(span.range.start)
+                        && line.is_char_boundary(span.range.end),
+                    "span {:?} split UTF-8 char in {line:?}",
+                    span.range
+                );
+            }
+        }
+    }
 }
