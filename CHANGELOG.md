@@ -2,34 +2,15 @@
 
 All notable changes to Lumn are documented in this file.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-08
 
-### Added
-- Live Omarchy theme sync (`theme = "auto" | "omarchy" | "ansi"`, `LUMN_THEME`), reading `~/.local/state/omarchy/current/theme/colors.toml` on mtime change across syntax highlighting, ghost text, alias tips, and inline pickers (dark and light themes).
-- Expanded built-in `omarchy`, `hyprctl`, `mise`, `journalctl`, and `coredumpctl` subcommand catalogs.
-- `lumn doctor` diagnostic subcommand reporting Bash/Readline versions, `TERM`, `NO_COLOR`, active theme, and hook integrity.
-- `share/lumn.bash` loader script and SHA-256-verifying `install.sh` installer.
-- Community governance files (`CONTRIBUTING.md`, `SECURITY.md`, GitHub issue and PR templates).
+Initial public release of **Lumn** — a native Bash 5+ line-editor plugin (`enable -f`) written in Rust.
 
-### Changed
-- Moved default user install location from `~/.local/bin/lumn.so` to `~/.local/lib/lumn/lumn.so` (with `~/.local/share/lumn/lumn.bash` loader) so the shared library no longer sits on `$PATH`.
-- Bundled `lumn.bash` and `LICENSE` in Linux and macOS release archives.
-- Replaced the static built-in subcommand catalog and positional-`help` allowlist with universal dynamic `--help` discovery (`trees/*.tsv` `TreeIndex`, safe background probing, and `justfile`/`Makefile` detection).
-
-### Fixed
-- Prevented `SIGSEGV` on `enable -d lumn` by exporting `lumn_builtin_unload` (restoring Readline hooks and keybindings) and pinning the DSO with `RTLD_NODELETE`.
-- Fixed picker input handling: `Delete` (`\e[3~`) now forward-deletes query text instead of deleting history; focus events (`\e[I`/`\e[O`), bracketed paste (`\e[200~`/`\e[201~`), and unknown CSI/Ctrl chords no longer cancel the picker.
-- Bound Lumn keymaps explicitly across `emacs`, `vi-insert`, and `vi-command` so Vi mode works regardless of `set -o vi` placement and `Enter` in normal mode clears ghost text cleanly.
-- Fixed `RL_STATE_MOREINPUT` bitmask constant (`0x0000_0040`) and added `RL_STATE_VIMOTION` and `RL_STATE_READSTR`.
-- Escaped all shell metacharacters (`$`, `` ` ``, `\`, `|`, `*`, `?`, `<`, `>`, `{`, `}`, `!`, `#`) and expanded `~/` for directory detection in `Tab` completion.
-- Prevented `Shift+Tab` `--help` probing from executing relative/explicit script paths and restricted positional `help` fallback to known multi-command CLIs.
-- Stopped `dot_expand` from rewriting `...` in command position when `alias_expand` is disabled.
-- Added `TERM=dumb`, `TERM=linux`, `NO_COLOR`, and non-TTY guards; enforced `0600` permissions on `stats.tsv` and executable-bit filtering on `$PATH` scans.
-- Eliminated per-keystroke history sorting/cloning in `on_redisplay`, decoupled 1-second `config.toml` mtime checks from `$PATH` scans, and added horizontal query scrolling in the picker header.
-
-## [0.7.0] - 2026-12-08
-
-- Wrapped long and multi-line commands in the inline picker preview strip.
-- Tightened inline fuzzy matching and skipped valid or recalled commands.
-- Added `just release` recipe with annotated tags.
-- Split `src/ffi/` into focused submodules with a minimal `unsafe` boundary.
+### Highlights
+- **Ghost & inline fuzzy autosuggestions** ranked by directory-scoped frecency across history, aliases, `$PATH` commands, dynamically discovered `--help` subcommand trees, local `justfile`/`Makefile` recipes, and filesystem paths.
+- **Live syntax highlighting & Omarchy theme sync** (`theme = "auto" | "omarchy" | "ansi"`, `LUMN_THEME`) following `~/.local/state/omarchy/current/theme/colors.toml` live across dark and light themes, with per-token overrides in `~/.config/lumn/config.toml`.
+- **Native inline fuzzy pickers** (zero subprocesses) for `Ctrl+R` history search, multi-candidate `Tab` completion, and `Shift+Tab` subcommand-tree discovery.
+- **Alias, dot-path, and abbreviation expansion** with dim inline previews, `Alt+E` in-place expansion, `Alt+S` `sudo` toggle, and prefix-filtered `↑`/`↓` history navigation.
+- **Structured, cross-shell history store** (`~/.local/state/lumn/history.tsv`, mode `0600`) with secret scrubbing, exit-`127` typo dropping, and `HISTCONTROL`/`HISTIGNORE` support.
+- **Shell & environment hardening**: safe `enable -d lumn` unload (`lumn_builtin_unload` + `RTLD_NODELETE`), full Emacs + Vi (`vi-insert` / `vi-command`) keymap support, `lumn doctor` diagnostics, `TERM=dumb`/`TERM=linux`/`NO_COLOR` guards, and glibc `2.28` release compatibility.
+- **Packaging**: `install.sh` (SHA-256 verified), `share/lumn.bash` loader, AUR `PKGBUILD`s (`lumn-bin` and `lumn-git`), Homebrew formula (`christian-deleon/tap/lumn`), and Nix flake (`flake.nix`).

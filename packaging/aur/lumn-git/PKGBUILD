@@ -1,6 +1,6 @@
 # Maintainer: Christian De Leon <christian@deleon.me>
 pkgname=lumn-git
-pkgver=0.8.0.r0.g0000000
+pkgver=0.1.0.r0.g0000000
 pkgrel=1
 pkgdesc='Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers'
 arch=('x86_64' 'aarch64')

@@ -1,7 +1,7 @@
 class Lumn < Formula
   desc "Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers"
   homepage "https://github.com/christian-deleon/lumn"
-  version "0.8.0"
+  version "0.1.0"
   license "MIT"
 
   head "https://github.com/christian-deleon/lumn.git", branch: "main"

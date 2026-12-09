@@ -62,18 +62,20 @@ Or download a platform tarball (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`
 
 ```bash
 mkdir -p ~/.local/lib/lumn ~/.local/share/lumn
-curl -fsSL https://github.com/christian-deleon/lumn/releases/download/v0.8.0/lumn-0.8.0-linux_x86_64.tar.gz \
+curl -fsSL https://github.com/christian-deleon/lumn/releases/download/v0.1.0/lumn-0.1.0-linux_x86_64.tar.gz \
   | tar -xz -C ~/.local/lib/lumn lumn.so
 ```
 
 ### Homebrew (macOS & Linux)
 
-A ready-to-use formula lives in [`packaging/homebrew/lumn.rb`](packaging/homebrew/lumn.rb):
+```bash
+brew install christian-deleon/tap/lumn
+```
+
+Then add this line to the end of `~/.bashrc`:
 
 ```bash
-brew install --HEAD ./packaging/homebrew/lumn.rb
-# Then add to the end of ~/.bashrc:
-# [[ -f "$(brew --prefix)/share/lumn/lumn.bash" ]] && source "$(brew --prefix)/share/lumn/lumn.bash"
+[[ -f "$(brew --prefix)/share/lumn/lumn.bash" ]] && source "$(brew --prefix)/share/lumn/lumn.bash"
 ```
 
 ### Nix (Flakes)
