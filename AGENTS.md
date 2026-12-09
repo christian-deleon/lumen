@@ -25,4 +25,4 @@ just install-local            # Builds release .so and installs ~/.local/lib/lum
 just release <patch|minor|major|X.Y.Z>  # Bumps Cargo.toml, Cargo.lock & README.md, runs check, commits & tags
 ```
 
-Follow strict red/green TDD for all pure logic modules. Because `lumen-bash.so` is loaded in-process via `enable -f`, already-open shells keep the previous build until `exec bash` or a new terminal is opened. `~/.dotfiles` auto-upgrades `lumen` from GitHub Releases during `dot update`.
+Follow strict red/green TDD for all pure logic modules. Because `lumen-bash.so` is loaded in-process via `enable -f`, already-open shells keep the previous build until `exec bash` or a new terminal is opened.

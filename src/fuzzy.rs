@@ -437,9 +437,8 @@ mod tests {
             "must not jump across 'mcp' into mid-word 'o' of 'remove'"
         );
         assert!(
-            fuzzy_match_inline("man nice", "mv github/christian-deleon/neofin codecommit/")
-                .is_none(),
-            "must not match 'man' across 'mv github/christian'"
+            fuzzy_match_inline("man nice", "mv repos/acme/widgets archive/").is_none(),
+            "must not match 'man' across 'mv repos/acme'"
         );
         assert!(
             fuzzy_match_inline("clocg", "cld mcp open claude gmail").is_none(),

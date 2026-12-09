@@ -14,7 +14,7 @@ All notable changes to Lumen are documented in this file.
 ### Changed
 - Moved default user install location from `~/.local/bin/lumen-bash.so` to `~/.local/lib/lumen/lumen-bash.so` (with `~/.local/share/lumen/lumen.bash` loader) so the shared library no longer sits on `$PATH`.
 - Bundled `lumen.bash` and `LICENSE` in Linux and macOS release archives.
-- Removed personal dotfiles CLIs (`dot`, `wto`, `gt`, `td`) from the public static subcommand catalog.
+- Replaced the static built-in subcommand catalog and positional-`help` allowlist with universal dynamic `--help` discovery (`trees/*.tsv` `TreeIndex`, safe background probing, and `justfile`/`Makefile` detection).
 
 ### Fixed
 - Prevented `SIGSEGV` on `enable -d lumen` by exporting `lumen_builtin_unload` (restoring Readline hooks and keybindings) and pinning the DSO with `RTLD_NODELETE`.

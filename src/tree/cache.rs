@@ -1,9 +1,61 @@
 //! On-disk TSV cache for discovered CLI subcommand trees (`<state_dir>/trees/*.tsv`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::TreeEntry;
+
+/// In-memory lookup index built dynamically from cached `<state_dir>/trees/*.tsv` files.
+/// Feeds syntax highlighting and inline ghost autosuggestions for any CLI without hardcoded tables.
+#[derive(Debug, Default, Clone)]
+pub struct TreeIndex {
+    subcommands: HashMap<String, Vec<String>>,
+    nested: HashMap<(String, String), Vec<String>>,
+}
+
+impl TreeIndex {
+    pub fn from_command_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut index = Self::default();
+        for full in paths {
+            let mut parts = full.split_whitespace();
+            let Some(cmd) = parts.next() else {
+                continue;
+            };
+            let Some(sub) = parts.next() else {
+                continue;
+            };
+            let subs = index.subcommands.entry(cmd.to_string()).or_default();
+            if !subs.iter().any(|s| s == sub) {
+                subs.push(sub.to_string());
+            }
+            if let Some(sub2) = parts.next() {
+                let nested = index
+                    .nested
+                    .entry((cmd.to_string(), sub.to_string()))
+                    .or_default();
+                if !nested.iter().any(|s| s == sub2) {
+                    nested.push(sub2.to_string());
+                }
+            }
+        }
+        index
+    }
+
+    pub fn load_from_state_dir(state_dir: &Path) -> Self {
+        let entries = load_all_cached_tree_commands(state_dir);
+        Self::from_command_paths(entries.iter().map(|(cmd, _)| cmd.as_str()))
+    }
+
+    pub fn subcommands(&self, cmd: &str) -> &[String] {
+        self.subcommands.get(cmd).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn nested_subcommands(&self, cmd: &str, sub: &str) -> &[String] {
+        self.nested
+            .get(&(cmd.to_string(), sub.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+}
 
 /// Serialize a cached command tree tagged with the executable's `(mtime_secs, size_bytes)`.
 pub fn serialize_tree_cache(mtime_secs: u64, size_bytes: u64, entries: &[TreeEntry]) -> String {
@@ -129,5 +181,39 @@ mod tests {
         );
         assert_eq!(deserialize_tree_cache(&raw, 1_700_000_001, 42_000), None);
         assert_eq!(deserialize_tree_cache(&raw, 1_700_000_000, 42_001), None);
+    }
+
+    #[test]
+    fn tree_index_indexes_first_and_second_level_subcommands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = cache_file_path(dir.path(), "omarchy", &[]);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let payload = serialize_tree_cache(
+            1,
+            10,
+            &[
+                TreeEntry {
+                    path: "theme".into(),
+                    description: "Manage themes".into(),
+                },
+                TreeEntry {
+                    path: "theme set".into(),
+                    description: "Apply a theme".into(),
+                },
+                TreeEntry {
+                    path: "theme list".into(),
+                    description: "List themes".into(),
+                },
+            ],
+        );
+        std::fs::write(&path, payload).expect("write");
+
+        let index = TreeIndex::load_from_state_dir(dir.path());
+        assert_eq!(index.subcommands("omarchy"), &["theme"]);
+        assert_eq!(
+            index.nested_subcommands("omarchy", "theme"),
+            &["set", "list"]
+        );
+        assert_eq!(index.subcommands("unknown"), &[] as &[String]);
     }
 }

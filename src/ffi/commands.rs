@@ -16,7 +16,10 @@ use super::keys::{
 };
 use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
-use super::state::{RuntimeState, effective_config, lock_state, refresh_caches, reload_config};
+use super::state::{
+    RuntimeState, effective_config, lock_state, refresh_caches, refresh_catalog_cache,
+    reload_config,
+};
 use super::symbols::{
     EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_interactive_tty, no_color_enabled,
     pin_self_dso, shell_var, symbols, term_is_dumb,
@@ -58,6 +61,7 @@ fn cmd_init() -> c_int {
 
     refresh_caches(sym, &mut st, true);
     init_stats_and_history(sym, &mut st, &cfg);
+    refresh_catalog_cache(&mut st);
 
     st.attached = true;
     EXECUTION_SUCCESS

@@ -234,6 +234,18 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     let lib = shared_lib_path();
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
+    let trees_dir = state_dir.join("trees");
+    fs::create_dir_all(&trees_dir).expect("mkdir trees");
+    fs::write(
+        trees_dir.join("kubectl.tsv"),
+        "# v2 mtime=1 size=1\nget\tDisplay resources\n",
+    )
+    .expect("seed kubectl tree");
+    fs::write(
+        trees_dir.join("flux.tsv"),
+        "# v2 mtime=1 size=1\nresume\tResume resources\nresume kustomization\tResume kustomization\n",
+    )
+    .expect("seed flux tree");
     let rc = tmp.path().join("bashrc");
     fs::write(
         &rc,

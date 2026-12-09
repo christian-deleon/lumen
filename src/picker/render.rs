@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn preview_wraps_long_command_across_multiple_lines_and_keeps_drawer_height() {
-        let long_cmd = "clear; zd /tmp/claude-1000/-home-cdeleon--dotfiles/cedab994-af57-41eb-9769-77b12fba9f2e/scratchpad/closetest/proj/main && /home/cdeleon/.dotfiles/bin/wto close --here";
+        let long_cmd = "clear; cd /tmp/workspace/example-project/builds/cedab994-af57-41eb-9769-77b12fba9f2e/artifacts/release/linux-x86_64/main && /usr/local/bin/deploy-tool release --confirm";
         let mut st = PickerState::new(
             vec![history_item(long_cmd)],
             Vec::new(),
@@ -609,9 +609,9 @@ mod tests {
         let frame = render_picker_frame(&mut st, 80, height, None, None);
 
         let lines = preview_lines_from_frame(&frame);
-        assert_eq!(lines.len(), 3, "169-char command at 78 cols needs 3 lines");
+        assert_eq!(lines.len(), 3, "161-char command at 78 cols needs 3 lines");
         assert!(
-            lines[2].contains("--here"),
+            lines[2].contains("--confirm"),
             "end of wrapped command should be visible on the final preview line"
         );
         assert_eq!(

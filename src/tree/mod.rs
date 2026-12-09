@@ -6,14 +6,15 @@ mod parse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::subcommands::{
-    builtin_nested_subcommands, builtin_subcommands, dynamic_local_subcommands,
-};
+use crate::subcommands::dynamic_local_subcommands;
 
 pub use cache::{
-    cache_file_path, deserialize_tree_cache, load_all_cached_tree_commands, serialize_tree_cache,
+    TreeIndex, cache_file_path, deserialize_tree_cache, load_all_cached_tree_commands,
+    serialize_tree_cache,
 };
-pub use parse::{parse_help_subcommands, strip_ansi_and_overstrike};
+pub use parse::{
+    help_output_advertises_help_subcommand, parse_help_subcommands, strip_ansi_and_overstrike,
+};
 
 /// A single subcommand combination relative to the root executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +153,7 @@ where
     )
 }
 
-/// Merge discovered `--help` entries with built-in catalog and local dynamic subcommands.
+/// Merge discovered `--help` entries with local dynamic subcommands (`justfile` / `Makefile`).
 pub fn merge_tree_entries(
     mut discovered: Vec<TreeEntry>,
     resolved_cmd: &str,
@@ -161,41 +162,13 @@ pub fn merge_tree_entries(
 ) -> Vec<TreeEntry> {
     let mut seen: HashSet<String> = discovered.iter().map(|e| e.path.clone()).collect();
 
-    if alias_args.is_empty() {
-        if let Some(dir) = cwd {
-            for target in dynamic_local_subcommands(resolved_cmd, dir) {
-                if seen.insert(target.clone()) {
-                    discovered.push(TreeEntry {
-                        path: target,
-                        description: String::new(),
-                    });
-                }
-            }
-        }
-
-        for &sub in builtin_subcommands(resolved_cmd) {
-            let nested = builtin_nested_subcommands(resolved_cmd, sub);
-            if seen.insert(sub.to_string()) {
+    if alias_args.is_empty()
+        && let Some(dir) = cwd
+    {
+        for target in dynamic_local_subcommands(resolved_cmd, dir) {
+            if seen.insert(target.clone()) {
                 discovered.push(TreeEntry {
-                    path: sub.to_string(),
-                    description: String::new(),
-                });
-            }
-            for &leaf in nested {
-                let combo = format!("{sub} {leaf}");
-                if seen.insert(combo.clone()) {
-                    discovered.push(TreeEntry {
-                        path: combo,
-                        description: String::new(),
-                    });
-                }
-            }
-        }
-    } else if alias_args.len() == 1 {
-        for &leaf in builtin_nested_subcommands(resolved_cmd, &alias_args[0]) {
-            if seen.insert(leaf.to_string()) {
-                discovered.push(TreeEntry {
-                    path: leaf.to_string(),
+                    path: target,
                     description: String::new(),
                 });
             }
@@ -345,22 +318,22 @@ mod tests {
     }
 
     #[test]
-    fn merges_discovered_and_builtin_without_duplicates() {
+    fn merges_discovered_and_local_justfile_without_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("justfile"),
+            "check:\n    echo ok\nrelease:\n    echo rel\n",
+        )
+        .expect("write justfile");
         let discovered = vec![TreeEntry {
-            path: "reconcile kustomization".into(),
-            description: "Reconcile a Kustomization".into(),
+            path: "check".into(),
+            description: "Run checks".into(),
         }];
-        let merged = merge_tree_entries(discovered, "flux", &[], None);
-        assert_eq!(merged[0].path, "reconcile kustomization");
-        assert_eq!(merged[0].description, "Reconcile a Kustomization");
-        assert_eq!(
-            merged
-                .iter()
-                .filter(|e| e.path == "reconcile kustomization")
-                .count(),
-            1
-        );
-        assert!(merged.iter().any(|e| e.path == "suspend helmrelease"));
+        let merged = merge_tree_entries(discovered, "just", &[], Some(dir.path()));
+        assert_eq!(merged[0].path, "check");
+        assert_eq!(merged[0].description, "Run checks");
+        assert_eq!(merged.iter().filter(|e| e.path == "check").count(), 1);
+        assert!(merged.iter().any(|e| e.path == "release"));
     }
 
     #[test]

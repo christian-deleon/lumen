@@ -54,20 +54,53 @@ fn is_valid_subcommand_token(tok: &str) -> bool {
 }
 
 /// Returns `true` when a non-indented heading starts a subcommand section
-/// (e.g. `Available Commands:`, `Available Services`, `Commands:`, `CORE COMMANDS`, `Basic Commands (Beginner):`).
+/// (e.g. `Available Commands:`, `Available Services`, `Commands:`, `Groups:`, `CORE COMMANDS`,
+/// `Basic Commands (Beginner):`, or `Some common cargo commands are...:`).
 fn is_command_section_header(trimmed: &str) -> bool {
+    let has_colon = trimmed.ends_with(':');
     let clean = trimmed.trim_end_matches(':');
-    if clean.is_empty() || clean.len() > 64 {
+    if clean.is_empty() || clean.len() > 80 {
         return false;
     }
     let lower = clean.to_ascii_lowercase();
-    lower == "commands"
+    if lower == "commands"
         || lower == "subcommands"
         || lower == "services"
+        || lower == "groups"
+        || lower == "actions"
         || lower.ends_with(" commands")
         || lower.ends_with(" subcommands")
         || lower.ends_with(" services")
+        || lower.ends_with(" groups")
+        || lower.ends_with(" actions")
         || (lower.contains("commands (") && lower.ends_with(')'))
+    {
+        return true;
+    }
+    has_colon
+        && lower.contains("commands")
+        && !lower.contains("option")
+        && !lower.contains("flag")
+        && !lower.starts_with("usage")
+}
+
+/// Inspect `--help` output to determine dynamically whether a CLI advertises a positional `help`
+/// subcommand (e.g. `aws help`, `go help <command>`), avoiding any hardcoded CLI allowlist.
+pub fn help_output_advertises_help_subcommand(cmd: &str, help_text: &str) -> bool {
+    if cmd.is_empty() || help_text.is_empty() {
+        return false;
+    }
+    let cleaned = strip_ansi_and_overstrike(help_text).to_ascii_lowercase();
+    let cmd_lower = cmd.to_ascii_lowercase();
+    let direct = format!("{cmd_lower} help");
+    cleaned.contains(&direct)
+        || cleaned.contains("help <command>")
+        || cleaned.contains("help [command]")
+        || cleaned.contains("help <subcommand>")
+        || cleaned.contains("help [subcommand]")
+        || cleaned.contains("help <topic>")
+        || cleaned.contains("<command> help")
+        || cleaned.contains("[command] help")
 }
 
 /// Parse immediate subcommands and their descriptions from a CLI's `--help` or `help` output.
@@ -143,20 +176,30 @@ fn parse_command_line(trimmed: &str) -> Option<(String, String)> {
     let (cmd_col, desc_col) = split_command_and_desc(trimmed)?;
 
     // Take primary name before any `,` alias separator and strip trailing `:` (gh style).
-    let primary = cmd_col
+    let before_comma = cmd_col
         .split(',')
         .next()
         .unwrap_or("")
         .trim()
         .trim_end_matches(':');
 
-    // If the command column had spaces (like `get [flags]`), only accept when there is a single
-    // command word or `cmd, alias` form.
-    if primary.contains(char::is_whitespace) || !is_valid_subcommand_token(primary) {
+    // Allow trailing arg placeholders like `dispatch <dispatcher> [args]` or `hyprpaper ...`.
+    let mut words = before_comma.split_whitespace();
+    let primary = words.next().unwrap_or("");
+    let rest_are_placeholders = words.all(|w| {
+        (w.starts_with('<') && w.ends_with('>'))
+            || (w.starts_with('[') && w.ends_with(']'))
+            || w == "..."
+    });
+    if !rest_are_placeholders || !is_valid_subcommand_token(primary) {
         return None;
     }
 
-    let desc = desc_col.split_whitespace().collect::<Vec<_>>().join(" ");
+    let desc = desc_col
+        .trim_start_matches('→')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     Some((primary.to_string(), desc))
 }
 
@@ -173,7 +216,12 @@ fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
         return Some((&trimmed[..colon], trimmed[colon + 1..].trim()));
     }
 
-    // Case 2: Separated by a tab or at least two consecutive spaces.
+    // Case 2: Arrow-separated descriptions (`hyprctl`: `dispatch <arg> → Description`).
+    if let Some((left, right)) = trimmed.split_once(" → ") {
+        return Some((left.trim(), right.trim()));
+    }
+
+    // Case 3: Separated by a tab or at least two consecutive spaces.
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\t' {
@@ -185,7 +233,7 @@ fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
         i += 1;
     }
 
-    // Case 3: Bare single-word subcommand with no description.
+    // Case 4: Bare single-word subcommand with no description.
     if is_valid_subcommand_token(trimmed) {
         return Some((trimmed, ""));
     }
@@ -340,5 +388,48 @@ A\x08Av\x08va\x08ai\x08il\x08la\x08ab\x08bl\x08le\x08e C\x08Co\x08om\x08mm\x08ma
         let s3_entries = parse_help_subcommands(s3_help);
         let s3_paths: Vec<&str> = s3_entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(s3_paths, vec!["cp", "ls", "sync"]);
+    }
+
+    #[test]
+    fn parses_groups_arrow_descriptions_and_positional_arg_placeholders() {
+        let omarchy_help = "\
+Omarchy command center
+
+Groups:
+  agent          AI coding agents
+  theme          Theme and background controls
+";
+        let omarchy = parse_help_subcommands(omarchy_help);
+        let omarchy_paths: Vec<&str> = omarchy.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(omarchy_paths, vec!["agent", "theme"]);
+
+        let hyprctl_help = "\
+usage: hyprctl [flags] <command> [args...|--help]
+
+commands:
+    activewindow        → Gets the active window name
+    dispatch <dispatcher> [args] → Issue a dispatch
+    keyword <name> <value> → Issue a keyword
+";
+        let hypr = parse_help_subcommands(hyprctl_help);
+        let hypr_paths: Vec<&str> = hypr.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(hypr_paths, vec!["activewindow", "dispatch", "keyword"]);
+        assert_eq!(hypr[1].description, "Issue a dispatch");
+    }
+
+    #[test]
+    fn detects_when_help_output_advertises_a_help_subcommand() {
+        assert!(help_output_advertises_help_subcommand(
+            "aws",
+            "To see help text, you can run:\n  aws help\n  aws <command> help\n"
+        ));
+        assert!(help_output_advertises_help_subcommand(
+            "go",
+            "Use \"go help <command>\" for more information about a command."
+        ));
+        assert!(!help_output_advertises_help_subcommand(
+            "rm",
+            "Usage: rm [OPTION]... [FILE]...\nRemove (unlink) the FILE(s).\n"
+        ));
     }
 }

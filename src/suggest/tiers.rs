@@ -6,9 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::stats::StatsStore;
-use crate::subcommands::{
-    builtin_nested_subcommands, builtin_subcommands, dynamic_local_subcommands,
-};
+use crate::subcommands::dynamic_local_subcommands;
+use crate::tree::TreeIndex;
 
 use super::expand_leading_alias_prefix;
 
@@ -180,6 +179,7 @@ where
 pub(super) fn match_subcommand(
     cmd: &str,
     sub_prefix: &str,
+    trees: Option<&TreeIndex>,
     stats: Option<&StatsStore>,
     now: u64,
     cwd: Option<&Path>,
@@ -203,12 +203,14 @@ pub(super) fn match_subcommand(
     }
 
     let base_offset = candidates.len();
-    for (idx, &item) in builtin_subcommands(cmd).iter().enumerate() {
-        if item.len() > sub_prefix.len()
-            && item.starts_with(sub_prefix)
-            && seen.insert(item.to_string())
-        {
-            candidates.push((item.to_string(), base_offset + idx));
+    if let Some(index) = trees {
+        for (idx, item) in index.subcommands(cmd).iter().enumerate() {
+            if item.len() > sub_prefix.len()
+                && item.starts_with(sub_prefix)
+                && seen.insert(item.clone())
+            {
+                candidates.push((item.clone(), base_offset + idx));
+            }
         }
     }
 
@@ -236,6 +238,7 @@ pub(super) fn match_nested_subcommand(
     cmd: &str,
     sub: &str,
     sub2_prefix: &str,
+    trees: Option<&TreeIndex>,
     stats: Option<&StatsStore>,
     now: u64,
 ) -> Option<String> {
@@ -246,12 +249,14 @@ pub(super) fn match_nested_subcommand(
     let mut candidates: Vec<(String, usize)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    for (idx, &item) in builtin_nested_subcommands(cmd, sub).iter().enumerate() {
-        if item.len() > sub2_prefix.len()
-            && item.starts_with(sub2_prefix)
-            && seen.insert(item.to_string())
-        {
-            candidates.push((item.to_string(), idx));
+    if let Some(index) = trees {
+        for (idx, item) in index.nested_subcommands(cmd, sub).iter().enumerate() {
+            if item.len() > sub2_prefix.len()
+                && item.starts_with(sub2_prefix)
+                && seen.insert(item.clone())
+            {
+                candidates.push((item.clone(), idx));
+            }
         }
     }
 

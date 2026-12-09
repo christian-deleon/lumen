@@ -14,12 +14,10 @@ use crate::config::{
 use crate::highlight::{CommandKind, HighlightEnv, LsColors};
 use crate::history::HistoryStore;
 use crate::stats::StatsStore;
-use crate::subcommands::{
-    builtin_command_paths, builtin_nested_subcommands, builtin_subcommands,
-    dynamic_local_subcommands,
-};
-use crate::tree::load_all_cached_tree_commands;
+use crate::subcommands::dynamic_local_subcommands;
+use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
+use super::help_probe::{maybe_spawn_background_probe, take_tree_cache_dirty};
 use super::symbols::{Symbols, shell_var};
 
 const BASH_BUILTINS: &[&str] = &[
@@ -47,6 +45,8 @@ pub(super) struct RuntimeState {
     pub(super) aliases_map: HashMap<String, String>,
     pub(super) catalog_cache: Vec<(String, String)>,
     pub(super) catalog_paths: Vec<String>,
+    pub(super) tree_index: TreeIndex,
+    pub(super) probed_commands: HashSet<String>,
     pub(super) cached_ls_raw: String,
     pub(super) ls_colors: LsColors,
     pub(super) stats: StatsStore,
@@ -161,6 +161,9 @@ pub(super) fn current_effective_config() -> LumenConfig {
 
 pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
     reload_config(st, false);
+    if take_tree_cache_dirty() {
+        refresh_catalog_cache(st);
+    }
 
     let path_raw = sym.get_var(c"PATH");
     let expired = st
@@ -245,13 +248,33 @@ pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
             }
         }
     }
-    for cmd in builtin_command_paths() {
-        if seen.insert(cmd.clone()) {
-            entries.push((cmd, String::new()));
-        }
-    }
     st.catalog_paths = entries.iter().map(|(c, _)| c.clone()).collect();
+    st.tree_index = TreeIndex::from_command_paths(st.catalog_paths.iter().map(String::as_str));
     st.catalog_cache = entries;
+}
+
+/// Trigger a safe, non-blocking background `--help` probe once per session when the user types
+/// `<cmd> ` for an external `$PATH` binary whose subcommand tree isn't cached yet.
+pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) {
+    let trimmed = line.trim_start();
+    let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+        return;
+    };
+    let first = &trimmed[..ws_idx];
+    let resolved = st
+        .aliases_map
+        .get(first)
+        .and_then(|v| v.split_whitespace().next())
+        .unwrap_or(first);
+    if resolved.is_empty()
+        || !st.path_bins.contains(resolved)
+        || !st.probed_commands.insert(resolved.to_string())
+    {
+        return;
+    }
+    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
+        maybe_spawn_background_probe(resolved, state_dir);
+    }
 }
 
 /// Ensure `st.history_lines_cache` is up to date (oldest-to-newest) without resorting or
@@ -287,6 +310,7 @@ pub(super) struct LiveEnv<'a> {
     pub(super) aliases: &'a HashMap<String, String>,
     pub(super) ls_colors: &'a LsColors,
     pub(super) stats: Option<&'a StatsStore>,
+    pub(super) trees: Option<&'a TreeIndex>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) home: Option<String>,
 }
@@ -341,7 +365,10 @@ impl HighlightEnv for LiveEnv<'_> {
     }
 
     fn is_subcommand(&self, resolved_cmd: &str, word: &str) -> bool {
-        if builtin_subcommands(resolved_cmd).contains(&word) {
+        if self
+            .trees
+            .is_some_and(|t| t.subcommands(resolved_cmd).iter().any(|s| s == word))
+        {
             return true;
         }
         if let Some(dir) = self.cwd
@@ -357,12 +384,15 @@ impl HighlightEnv for LiveEnv<'_> {
     }
 
     fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
-        builtin_nested_subcommands(resolved_cmd, sub).contains(&word)
-            || self.stats.is_some_and(|stats| {
-                stats
-                    .learned_nested_subcommands(resolved_cmd, sub)
-                    .contains(&word)
-            })
+        self.trees.is_some_and(|t| {
+            t.nested_subcommands(resolved_cmd, sub)
+                .iter()
+                .any(|s| s == word)
+        }) || self.stats.is_some_and(|stats| {
+            stats
+                .learned_nested_subcommands(resolved_cmd, sub)
+                .contains(&word)
+        })
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {

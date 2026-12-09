@@ -14,7 +14,7 @@ use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest
 
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, lock_state,
-    refresh_aliases_map, refresh_caches,
+    maybe_trigger_background_probe, refresh_aliases_map, refresh_caches,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -92,6 +92,9 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     let cfg = effective_config(&st);
 
     finalize_previous_command(sym, &mut st, &cfg);
+    if cfg.features.subcommand_tree {
+        maybe_trigger_background_probe(&mut st, line);
+    }
 
     let home = shell_var(c"HOME");
     let display_ghost =
@@ -108,6 +111,7 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
             aliases: &st.aliases_map,
             ls_colors: &st.ls_colors,
             stats: cfg.features.frecency.then_some(&st.stats),
+            trees: Some(&st.tree_index),
             cwd: cwd.as_deref(),
             home,
         };
@@ -206,6 +210,7 @@ fn compute_display_ghost(
             cursor_byte,
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
+            trees: Some(&st.tree_index),
             now,
             commands: &st.all_commands,
             aliases: &st.aliases_map,
@@ -237,6 +242,7 @@ fn compute_display_ghost(
                 cursor_byte,
                 history: &hist_refs,
                 stats: want_frecency.then_some(&st.stats),
+                trees: Some(&st.tree_index),
                 now,
                 commands: &st.all_commands,
                 aliases: &st.aliases_map,

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::stats::StatsStore;
+use crate::tree::TreeIndex;
 
 pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
 pub use prefix_search::PrefixSearch;
@@ -23,6 +24,7 @@ pub struct SuggestContext<'a> {
     pub cursor_byte: usize,
     pub history: &'a [&'a str],
     pub stats: Option<&'a StatsStore>,
+    pub trees: Option<&'a TreeIndex>,
     pub now: u64,
     pub commands: &'a HashSet<String>,
     pub aliases: &'a HashMap<String, String>,
@@ -65,7 +67,7 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
             if !sub_prefix.starts_with('-') && !sub_prefix.contains('/') {
                 let resolved = resolve_alias_cmd(cmd, ctx.aliases);
                 if let Some(suffix) =
-                    match_subcommand(resolved, sub_prefix, ctx.stats, ctx.now, ctx.cwd)
+                    match_subcommand(resolved, sub_prefix, ctx.trees, ctx.stats, ctx.now, ctx.cwd)
                 {
                     return Some(suffix);
                 }
@@ -83,9 +85,14 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         } => {
             if !sub2_prefix.starts_with('-') && !sub2_prefix.contains('/') {
                 let resolved = resolve_alias_cmd(cmd, ctx.aliases);
-                if let Some(suffix) =
-                    match_nested_subcommand(resolved, sub, sub2_prefix, ctx.stats, ctx.now)
-                {
+                if let Some(suffix) = match_nested_subcommand(
+                    resolved,
+                    sub,
+                    sub2_prefix,
+                    ctx.trees,
+                    ctx.stats,
+                    ctx.now,
+                ) {
                     return Some(suffix);
                 }
             }
@@ -246,6 +253,7 @@ mod tests {
             cursor_byte: 4,
             history: &[],
             stats: None,
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -263,6 +271,7 @@ mod tests {
             cursor_byte: 4,
             history: &[],
             stats: Some(&stats),
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -276,6 +285,7 @@ mod tests {
             cursor_byte: 9,
             history: &[],
             stats: Some(&stats),
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -303,6 +313,7 @@ mod tests {
             cursor_byte: 6,
             history: &history,
             stats: Some(&stats),
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -318,12 +329,20 @@ mod tests {
         let commands = cmd_set(&["kubectl", "k"]);
         let mut aliases = HashMap::new();
         aliases.insert("k".to_string(), "kubectl".to_string());
+        let trees = TreeIndex::from_command_paths([
+            "kubectl get",
+            "kubectl get pods",
+            "kubectl describe",
+            "kubectl delete",
+            "flux resume kustomization",
+        ]);
 
         let ctx = SuggestContext {
             line: "kubectl g",
             cursor_byte: 9,
             history: &[],
             stats: None,
+            trees: Some(&trees),
             now,
             commands: &commands,
             aliases: &aliases,
@@ -337,6 +356,7 @@ mod tests {
             cursor_byte: 3,
             history: &[],
             stats: None,
+            trees: Some(&trees),
             now,
             commands: &commands,
             aliases: &aliases,
@@ -354,6 +374,7 @@ mod tests {
             cursor_byte: 3,
             history: &[],
             stats: Some(&stats),
+            trees: Some(&trees),
             now,
             commands: &commands,
             aliases: &aliases,
@@ -367,6 +388,7 @@ mod tests {
             cursor_byte: 15,
             history: &[],
             stats: None,
+            trees: Some(&trees),
             now,
             commands: &commands,
             aliases: &aliases,
@@ -380,6 +402,7 @@ mod tests {
             cursor_byte: 8,
             history: &[],
             stats: None,
+            trees: Some(&trees),
             now,
             commands: &commands,
             aliases: &aliases,
@@ -405,6 +428,7 @@ mod tests {
             cursor_byte: 8,
             history: &[],
             stats: None,
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -418,6 +442,7 @@ mod tests {
             cursor_byte: 5,
             history: &[],
             stats: None,
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -431,6 +456,7 @@ mod tests {
             cursor_byte: 6,
             history: &[],
             stats: None,
+            trees: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -465,6 +491,7 @@ mod tests {
             cursor_byte: 4,
             history,
             stats: None,
+            trees: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,
@@ -485,6 +512,7 @@ mod tests {
             cursor_byte: 7,
             history,
             stats: None,
+            trees: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,

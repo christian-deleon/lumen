@@ -57,6 +57,7 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             aliases: &aliases_map,
             ls_colors: &ls_colors,
             stats: None,
+            trees: None,
             cwd: cwd.as_deref(),
             home,
         };
@@ -314,6 +315,7 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
             aliases: &live_aliases,
             ls_colors: &ls_colors,
             stats: None,
+            trees: None,
             cwd: cwd.as_deref(),
             home,
         };

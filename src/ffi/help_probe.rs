@@ -3,18 +3,27 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::picker::{ItemSource, PickerItem};
 use crate::tree::{
-    TreeEntry, TreeQuery, merge_tree_entries, parse_help_subcommands, serialize_tree_cache,
-    walk_command_tree_batched,
+    TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
+    help_output_advertises_help_subcommand, merge_tree_entries, parse_help_subcommands,
+    serialize_tree_cache, walk_command_tree_batched,
 };
 
 use super::symbols::shell_var;
+
+static BACKGROUND_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static TREE_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn take_tree_cache_dirty() -> bool {
+    TREE_CACHE_DIRTY.swap(false, Ordering::AcqRel)
+}
 
 pub(super) fn tree_entry_to_picker_item(
     display_cmd: &str,
@@ -33,7 +42,7 @@ pub(super) fn tree_entry_to_picker_item(
     }
 }
 
-pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
+fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
     // Never auto-probe explicit/relative paths (e.g. `./deploy.sh`) that may execute side effects.
     if cmd.is_empty() || cmd.contains('/') {
         return None;
@@ -48,7 +57,94 @@ pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
-    Some((mtime, meta.len()))
+    Some((candidate, mtime, meta.len()))
+}
+
+pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
+    let (_, mtime, size) = resolve_path_binary(cmd)?;
+    Some((mtime, size))
+}
+
+/// Only background-probe compiled binaries (ELF/Mach-O) or executables in system-managed
+/// directories so custom user scripts in `~/bin` or `~/.local/bin` are never auto-executed.
+fn is_safe_background_probe_binary(path: &Path) -> bool {
+    if let Some(parent) = path.parent().and_then(Path::to_str)
+        && matches!(
+            parent,
+            "/usr/bin"
+                | "/bin"
+                | "/usr/sbin"
+                | "/sbin"
+                | "/usr/local/bin"
+                | "/opt/homebrew/bin"
+                | "/usr/share/omarchy/bin"
+        )
+    {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    // ELF or Mach-O (32/64/universal).
+    magic == *b"\x7fELF"
+        || matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+                | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+        )
+}
+
+/// Spawn a single-flight, non-blocking background `--help` probe for `cmd` if its tree cache is
+/// missing or stale, persisting `<state_dir>/trees/<cmd>.tsv` (even if empty so non-subcommand
+/// utilities are only probed once per binary upgrade).
+pub(super) fn maybe_spawn_background_probe(cmd: &str, state_dir: &Path) {
+    let Some((bin_path, mtime, size)) = resolve_path_binary(cmd) else {
+        return;
+    };
+    if !is_safe_background_probe_binary(&bin_path) {
+        return;
+    }
+    let cache_path = cache_file_path(state_dir, cmd, &[]);
+    if let Ok(raw) = fs::read_to_string(&cache_path)
+        && deserialize_tree_cache(&raw, mtime, size).is_some()
+    {
+        return;
+    }
+    if BACKGROUND_PROBE_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let cmd_owned = cmd.to_string();
+    let _ = std::thread::Builder::new()
+        .name("lumen-probe".to_string())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let discovered = walk_command_tree_batched(
+                &[cmd_owned.as_str()],
+                2,
+                16,
+                |batch| run_help_batch_parallel(batch, deadline),
+                |_| true,
+            );
+            if let Some(parent) = cache_path.parent()
+                && fs::create_dir_all(parent).is_ok()
+            {
+                let payload = serialize_tree_cache(mtime, size, &discovered);
+                let tmp = cache_path.with_extension(format!("tsv.tmp.{}", std::process::id()));
+                if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
+                    TREE_CACHE_DIRTY.store(true, Ordering::Release);
+                }
+            }
+            BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
+        });
 }
 
 pub(super) fn stream_and_cache_tree(
@@ -111,8 +207,8 @@ pub(super) fn stream_and_cache_tree(
     {
         let payload = serialize_tree_cache(mtime, size, &discovered);
         let tmp = path.with_extension(format!("tsv.tmp.{}", std::process::id()));
-        if fs::write(&tmp, payload).is_ok() {
-            let _ = fs::rename(&tmp, path);
+        if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, path).is_ok() {
+            TREE_CACHE_DIRTY.store(true, Ordering::Release);
         }
     }
 }
@@ -153,38 +249,6 @@ fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Opti
     results
 }
 
-/// CLIs known to use a positional `help` subcommand instead of (or in addition to) `--help`.
-fn allows_positional_help_fallback(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "aws"
-            | "az"
-            | "brew"
-            | "cargo"
-            | "docker"
-            | "flux"
-            | "gcloud"
-            | "gh"
-            | "git"
-            | "go"
-            | "helm"
-            | "jj"
-            | "kubectl"
-            | "nix"
-            | "npm"
-            | "omarchy"
-            | "pnpm"
-            | "rustup"
-            | "systemctl"
-            | "tailscale"
-            | "terraform"
-            | "tmux"
-            | "tofu"
-            | "uv"
-            | "yarn"
-    )
-}
-
 fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     let first = run_help_once(args, "--help", overall_deadline);
     if let Some(ref text) = first
@@ -192,13 +256,11 @@ fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     {
         return first;
     }
-    // Only fall back to `<cmd> [sub...] help` for CLIs known to treat `help` as a subcommand.
-    if args
-        .first()
-        .is_some_and(|cmd| allows_positional_help_fallback(cmd))
-        && first
-            .as_deref()
-            .is_none_or(|t| t.contains(" help") || args.len() == 1)
+    // Only fall back to `<cmd> [sub...] help` when the CLI's own `--help` output explicitly
+    // advertises a `help` subcommand (e.g. `aws help`, `go help <command>`).
+    if let Some(cmd) = args.first()
+        && let Some(ref text) = first
+        && help_output_advertises_help_subcommand(cmd, text)
     {
         let fallback = run_help_once(args, "help", overall_deadline);
         if fallback

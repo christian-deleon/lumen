@@ -8,7 +8,6 @@ mod scan;
 use std::ops::Range;
 
 use crate::config::ColorsConfig;
-use crate::subcommands::{builtin_nested_subcommands, builtin_subcommands};
 
 use brackets::{analyze_brackets, find_matching_pair, merge_adjacent, overlay_single_byte};
 use lexer::Lexer;
@@ -126,12 +125,12 @@ pub trait HighlightEnv {
         None
     }
 
-    fn is_subcommand(&self, resolved_cmd: &str, word: &str) -> bool {
-        builtin_subcommands(resolved_cmd).contains(&word)
+    fn is_subcommand(&self, _resolved_cmd: &str, _word: &str) -> bool {
+        false
     }
 
-    fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
-        builtin_nested_subcommands(resolved_cmd, sub).contains(&word)
+    fn is_nested_subcommand(&self, _resolved_cmd: &str, _sub: &str, _word: &str) -> bool {
+        false
     }
 
     fn classify_path(&self, word: &str) -> Option<String>;
@@ -277,6 +276,14 @@ mod tests {
 
         fn resolve_alias(&self, word: &str) -> Option<&str> {
             self.aliases.get(word).copied()
+        }
+
+        fn is_subcommand(&self, resolved_cmd: &str, word: &str) -> bool {
+            resolved_cmd == "kubectl" && word == "get"
+        }
+
+        fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
+            resolved_cmd == "kubectl" && sub == "get" && word == "pods"
         }
 
         fn classify_path(&self, word: &str) -> Option<String> {

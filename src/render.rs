@@ -213,7 +213,7 @@ mod tests {
     fn prompt_cols_ignores_readline_markers_and_multiline_headers() {
         // Starship-style 2-line prompt with \x01...\x02 wrapped ANSI sequences.
         let prompt =
-            "\x01\x1b[34m\x02~/.dotfiles\x01\x1b[0m\x02\n\x01\x1b[32m\x02❯\x01\x1b[0m\x02 ";
+            "\x01\x1b[34m\x02~/projects/app\x01\x1b[0m\x02\n\x01\x1b[32m\x02❯\x01\x1b[0m\x02 ";
         assert_eq!(prompt_last_line_cols(prompt), 2);
 
         // Also handles raw CSI without \x01/\x02 markers.

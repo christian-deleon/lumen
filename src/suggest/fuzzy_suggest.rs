@@ -5,7 +5,8 @@ use std::path::Path;
 
 use crate::fuzzy::{FuzzyMatch, fuzzy_match_inline};
 use crate::stats::StatsStore;
-use crate::subcommands::{builtin_subcommands, dynamic_local_subcommands};
+use crate::subcommands::dynamic_local_subcommands;
+use crate::tree::TreeIndex;
 
 use super::expand_leading_alias_prefix;
 use super::tiers::resolve_alias_cmd;
@@ -16,6 +17,7 @@ pub struct FuzzySuggestContext<'a> {
     pub cursor_byte: usize,
     pub history: &'a [&'a str],
     pub stats: Option<&'a StatsStore>,
+    pub trees: Option<&'a TreeIndex>,
     pub now: u64,
     pub commands: &'a HashSet<String>,
     pub aliases: &'a HashMap<String, String>,
@@ -124,7 +126,10 @@ fn is_exact_known_history(trimmed: &str, ctx: &FuzzySuggestContext<'_>) -> bool 
 
 fn is_valid_subcommand(cmd: &str, sub: &str, ctx: &FuzzySuggestContext<'_>) -> bool {
     let resolved = resolve_alias_cmd(cmd, ctx.aliases);
-    if builtin_subcommands(resolved).contains(&sub) {
+    if ctx
+        .trees
+        .is_some_and(|t| t.subcommands(resolved).iter().any(|s| s == sub))
+    {
         return true;
     }
     if let Some(dir) = ctx.cwd
@@ -303,13 +308,18 @@ mod tests {
     #[test]
     fn suggest_fuzzy_matches_unseen_catalog_command_for_kugesec() {
         let commands = HashSet::from(["kubectl".to_string(), "git".to_string()]);
-        let catalog = crate::subcommands::builtin_command_paths();
+        let catalog = vec![
+            "kubectl get secrets".to_string(),
+            "kubectl get pods".to_string(),
+            "git status".to_string(),
+        ];
         let empty_aliases = HashMap::new();
         let results = suggest_fuzzy(&FuzzySuggestContext {
             line: "kugesec",
             cursor_byte: 7,
             history: &["git status", "cargo check"],
             stats: None,
+            trees: None,
             now: 1_000_000,
             commands: &commands,
             aliases: &empty_aliases,
@@ -330,13 +340,14 @@ mod tests {
         stats.record("kubectl get secrets -n prod", 1_000_000);
         stats.record("kubectl get secrets -n prod", 1_000_010);
         let commands = HashSet::from(["kubectl".to_string()]);
-        let catalog = crate::subcommands::builtin_command_paths();
+        let catalog = vec!["kubectl get secrets".to_string()];
         let empty_aliases = HashMap::new();
         let results = suggest_fuzzy(&FuzzySuggestContext {
             line: "ku g sec",
             cursor_byte: 8,
             history: &["kubectl get secrets -n prod", "kubectl get services"],
             stats: Some(&stats),
+            trees: None,
             now: 1_000_020,
             commands: &commands,
             aliases: &empty_aliases,
@@ -354,7 +365,7 @@ mod tests {
     #[test]
     fn suggest_fuzzy_skips_paths_pipes_and_exact_single_commands() {
         let commands = HashSet::from(["kubectl".to_string(), "echo".to_string()]);
-        let catalog = crate::subcommands::builtin_command_paths();
+        let catalog = vec!["kubectl get secrets".to_string()];
         let empty_aliases = HashMap::new();
         for line in ["./script", "/usr/bin/env", "echo hi | grep h", "kubectl"] {
             let results = suggest_fuzzy(&FuzzySuggestContext {
@@ -362,6 +373,7 @@ mod tests {
                 cursor_byte: line.len(),
                 history: &["kubectl get secrets"],
                 stats: None,
+                trees: None,
                 now: 1_000_000,
                 commands: &commands,
                 aliases: &empty_aliases,
@@ -389,6 +401,7 @@ mod tests {
             cursor_byte: "just release".len(),
             history: &["just charts release-all"],
             stats: None,
+            trees: None,
             now: 1_000_000,
             commands: &commands,
             aliases: &empty_aliases,
@@ -409,6 +422,7 @@ mod tests {
             cursor_byte: 5,
             history: &["cld mcp remove claude.ai Gmail", "cloc --git"],
             stats: None,
+            trees: None,
             now: 1_000_000,
             commands: &commands,
             aliases: &empty_aliases,
@@ -427,6 +441,7 @@ mod tests {
             cursor_byte: 5,
             history: &["clocg", "cloc --git"],
             stats: None,
+            trees: None,
             now: 1_000_000,
             commands: &commands,
             aliases: &empty_aliases,
@@ -448,11 +463,9 @@ mod tests {
         let results = suggest_fuzzy(&FuzzySuggestContext {
             line: "man nice",
             cursor_byte: "man nice".len(),
-            history: &[
-                "mv github/christian-deleon/neofin codecommit/",
-                "manage-nice-things",
-            ],
+            history: &["mv repos/acme/widgets archive/", "manage-nice-things"],
             stats: None,
+            trees: None,
             now: 1_000_000,
             commands: &commands,
             aliases: &empty_aliases,

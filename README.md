@@ -6,7 +6,7 @@ Because Lumen runs in-process alongside GNU Readline instead of replacing it, yo
 
 ## Features
 
-- **Ghost & fuzzy autosuggestions** — frecency-ranked inline ghost text across history, aliases, commands, subcommands (`just`/`make` + CLI catalog), and paths, plus inline fuzzy replacement when no exact prefix matches.
+- **Ghost & fuzzy autosuggestions** — frecency-ranked inline ghost text across history, aliases, commands, dynamically discovered subcommands (`--help` tree cache + local `justfile`/`Makefile`), and paths, plus inline fuzzy replacement when no exact prefix matches.
 - **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
 - **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search, multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
@@ -50,7 +50,7 @@ Load it at the end of `~/.bashrc` (after prompt, `fzf`, and completion setup):
 [[ -f "$HOME/.local/share/lumen/lumen.bash" ]] && source "$HOME/.local/share/lumen/lumen.bash"
 ```
 
-> **Omarchy:** Source `lumen.bash` at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumen preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, includes a built-in `omarchy` / Arch subcommand catalog, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
+> **Omarchy:** Source `lumen.bash` at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumen preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, automatically discovers `omarchy` and other CLI subcommand trees from `--help`, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
 >
 > **macOS:** Apple's `/bin/bash` is Bash 3.2. Install Bash 5+ via `brew install bash` and use `/opt/homebrew/bin/bash`.
 
