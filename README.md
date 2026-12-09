@@ -35,7 +35,7 @@ Because Lumen runs in-process alongside GNU Readline instead of replacing it, yo
 Download the archive for your platform (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`, `darwin_aarch64`) from [GitHub Releases](https://github.com/christian-deleon/lumen/releases/latest) and extract `lumen-bash.so` into `~/.local/bin/`:
 
 ```bash
-curl -fsSL https://github.com/christian-deleon/lumen/releases/download/v0.6.2/lumen-0.6.2-linux_x86_64.tar.gz \
+curl -fsSL https://github.com/christian-deleon/lumen/releases/download/v0.7.0/lumen-0.7.0-linux_x86_64.tar.gz \
   | tar -xz -C ~/.local/bin lumen-bash.so
 ```
 
