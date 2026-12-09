@@ -13,6 +13,7 @@ use crate::expand::expand_line;
 use crate::history::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
+use crate::render::sanitize_for_terminal;
 use crate::stats::now_epoch;
 use crate::suggest::next_suggestion_word;
 
@@ -397,11 +398,13 @@ unsafe fn print_alias_tip(
     } else {
         "💡 alias:"
     };
+    let safe_name = sanitize_for_terminal(alias_name);
+    let safe_val = sanitize_for_terminal(alias_val);
     let msg = if no_color_enabled() {
-        format!("{prefix} {alias_name}='{alias_val}'\r\n")
+        format!("{prefix} {safe_name}='{safe_val}'\r\n")
     } else {
         let sgr = muted_sgr.unwrap_or("38;5;242");
-        format!("\x1b[{sgr}m{prefix} {alias_name}='{alias_val}'\x1b[0m\r\n")
+        format!("\x1b[{sgr}m{prefix} {safe_name}='{safe_val}'\x1b[0m\r\n")
     };
     unsafe {
         let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);

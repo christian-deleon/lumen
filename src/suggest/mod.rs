@@ -526,4 +526,42 @@ mod tests {
             Some("kubectl get pods -n kube-system")
         );
     }
+
+    #[test]
+    fn suggest_ghost_quotes_shell_metacharacters_and_newlines_in_filenames() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("notes; touch pwned"), "").expect("write semi");
+        fs::write(dir.path().join("inv\npwnhelper"), "").expect("write nl");
+
+        let commands = cmd_set(&["cat"]);
+        let aliases = HashMap::new();
+
+        let semi_ghost = suggest_ghost(&SuggestContext {
+            line: "cat no",
+            cursor_byte: 6,
+            history: &[],
+            stats: None,
+            trees: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+        });
+        assert_eq!(semi_ghost.as_deref(), Some(r"tes\;\ touch\ pwned"));
+
+        let nl_ghost = suggest_ghost(&SuggestContext {
+            line: "cat in",
+            cursor_byte: 6,
+            history: &[],
+            stats: None,
+            trees: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+        });
+        assert_eq!(nl_ghost.as_deref(), Some("v$'\\n'pwnhelper"));
+    }
 }

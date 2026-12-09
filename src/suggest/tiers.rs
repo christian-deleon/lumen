@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::edit::{QuoteContext, quote_filename_for_shell};
 use crate::path_cache::is_slow_path_dir;
 use crate::stats::StatsStore;
 use crate::subcommands::dynamic_local_subcommands;
@@ -329,7 +330,9 @@ pub(super) fn match_path(
     }
 
     best.map(|(name, is_dir)| {
-        let mut suffix = name[file_prefix.len()..].to_string();
+        let raw_suffix = &name[file_prefix.len()..];
+        let mut suffix =
+            quote_filename_for_shell(raw_suffix, QuoteContext::Unquoted, raw_prefix.is_empty());
         if is_dir {
             suffix.push('/');
         }

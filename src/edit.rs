@@ -1,4 +1,260 @@
-//! Line-editing helpers: quick `sudo` toggle and alias reminders.
+//! Line-editing helpers: quick `sudo` toggle, alias reminders, and shell filename quoting.
+
+use std::fmt::Write as _;
+
+use crate::render::is_terminal_control_char;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteContext {
+    Unquoted,
+    Single,
+    Double,
+    AnsiC,
+}
+
+/// Detect the active quote context and byte offset where the current completion token starts
+/// (including any opening quote `'`, `"`, or `$'`).
+pub fn detect_completion_token(prefix: &str) -> (QuoteContext, usize) {
+    let bytes = prefix.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut ctx = QuoteContext::Unquoted;
+    let mut token_start = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        match ctx {
+            QuoteContext::Unquoted => match b {
+                b'\\' => {
+                    let step = prefix[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + step;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                    ctx = QuoteContext::AnsiC;
+                    token_start = i;
+                    i += 2;
+                }
+                b'\'' => {
+                    ctx = QuoteContext::Single;
+                    token_start = i;
+                    i += 1;
+                }
+                b'"' => {
+                    ctx = QuoteContext::Double;
+                    token_start = i;
+                    i += 1;
+                }
+                b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'=' => {
+                    i += 1;
+                    token_start = i;
+                }
+                _ => {
+                    let step = prefix[i..].chars().next().map_or(1, char::len_utf8);
+                    i += step;
+                }
+            },
+            QuoteContext::Single => {
+                if b == b'\'' {
+                    ctx = QuoteContext::Unquoted;
+                }
+                i += 1;
+            }
+            QuoteContext::Double => {
+                if b == b'\\' {
+                    let step = prefix[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + step;
+                } else {
+                    if b == b'"' {
+                        ctx = QuoteContext::Unquoted;
+                    }
+                    i += 1;
+                }
+            }
+            QuoteContext::AnsiC => {
+                if b == b'\\' {
+                    let step = prefix[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    i += 1 + step;
+                } else {
+                    if b == b'\'' {
+                        ctx = QuoteContext::Unquoted;
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    (ctx, token_start)
+}
+
+fn push_ansi_c_escaped(out: &mut String, ch: char) {
+    match ch {
+        '\n' => out.push_str(r"\n"),
+        '\r' => out.push_str(r"\r"),
+        '\t' => out.push_str(r"\t"),
+        '\\' => out.push_str(r"\\"),
+        '\'' => out.push_str(r"\'"),
+        c if (c as u32) <= 0xff => {
+            let _ = write!(out, "\\x{:02x}", c as u32);
+        }
+        c if (c as u32) <= 0xffff => {
+            let _ = write!(out, "\\u{:04x}", c as u32);
+        }
+        c => {
+            let _ = write!(out, "\\U{:08x}", c as u32);
+        }
+    }
+}
+
+fn push_ansi_c_run(
+    out: &mut String,
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    prefix: &str,
+    suffix: &str,
+) {
+    out.push_str(prefix);
+    push_ansi_c_escaped(out, first);
+    while let Some(&next) = chars.peek() {
+        if is_terminal_control_char(next) {
+            chars.next();
+            push_ansi_c_escaped(out, next);
+        } else {
+            break;
+        }
+    }
+    out.push_str(suffix);
+}
+
+/// Shell-quote `raw` for safe single-line insertion in `ctx` with zero raw control characters.
+pub fn quote_filename_for_shell(raw: &str, ctx: QuoteContext, preserve_tilde: bool) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut chars = raw.chars().peekable();
+    let mut at_start = true;
+
+    while let Some(ch) = chars.next() {
+        match ctx {
+            QuoteContext::Unquoted => {
+                if at_start && ch == '~' {
+                    if preserve_tilde && matches!(chars.peek(), None | Some('/')) {
+                        out.push('~');
+                    } else {
+                        out.push_str(r"\~");
+                    }
+                } else if is_terminal_control_char(ch) {
+                    push_ansi_c_run(&mut out, ch, &mut chars, "$'", "'");
+                } else if matches!(
+                    ch,
+                    ' ' | '\t'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '&'
+                        | ';'
+                        | '\''
+                        | '"'
+                        | '$'
+                        | '`'
+                        | '\\'
+                        | '|'
+                        | '*'
+                        | '?'
+                        | '<'
+                        | '>'
+                        | '!'
+                        | '#'
+                ) {
+                    out.push('\\');
+                    out.push(ch);
+                } else {
+                    out.push(ch);
+                }
+            }
+            QuoteContext::Single => {
+                if ch == '\'' {
+                    out.push_str(r"'\''");
+                } else if is_terminal_control_char(ch) {
+                    push_ansi_c_run(&mut out, ch, &mut chars, "'$'", "''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            QuoteContext::Double => {
+                if matches!(ch, '"' | '$' | '`' | '\\') {
+                    out.push('\\');
+                    out.push(ch);
+                } else if ch == '!' {
+                    out.push_str(r#""\!""#);
+                } else if is_terminal_control_char(ch) {
+                    push_ansi_c_run(&mut out, ch, &mut chars, "\"$'", "'\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            QuoteContext::AnsiC => {
+                if matches!(ch, '\\' | '\'') || is_terminal_control_char(ch) {
+                    push_ansi_c_escaped(&mut out, ch);
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        at_start = false;
+    }
+
+    out
+}
+
+/// Format a completed token replacement for `line[token_start..pt]`, preserving or closing open
+/// quotes and appending `/` for directories or `' '` for finished non-directory completions.
+pub fn format_completed_token(
+    choice: &str,
+    typed_token: &str,
+    ctx: QuoteContext,
+    is_filename: bool,
+    is_dir: bool,
+) -> String {
+    if !is_filename && ctx == QuoteContext::Unquoted {
+        let mut out = choice.to_string();
+        if !choice.ends_with('/') && !choice.ends_with('=') {
+            out.push(' ');
+        }
+        return out;
+    }
+
+    let preserve_tilde = ctx == QuoteContext::Unquoted
+        && typed_token.starts_with('~')
+        && (choice == "~" || choice.starts_with("~/"));
+    let open = match ctx {
+        QuoteContext::Unquoted => "",
+        QuoteContext::Single => "'",
+        QuoteContext::Double => "\"",
+        QuoteContext::AnsiC => "$'",
+    };
+    let close = match ctx {
+        QuoteContext::Unquoted => "",
+        QuoteContext::Single | QuoteContext::AnsiC => "'",
+        QuoteContext::Double => "\"",
+    };
+
+    let mut out = String::with_capacity(choice.len() + 8);
+    out.push_str(open);
+    out.push_str(&quote_filename_for_shell(choice, ctx, preserve_tilde));
+    if is_dir {
+        if !choice.ends_with('/') {
+            out.push('/');
+        }
+    } else {
+        out.push_str(close);
+        if !choice.ends_with('/') && (is_filename || !choice.ends_with('=')) {
+            out.push(' ');
+        }
+    }
+    out
+}
 
 /// Toggle a leading `sudo ` prefix on `line` while keeping `cursor_byte` anchored to the
 /// same character in the command.
@@ -125,5 +381,49 @@ mod tests {
         assert_eq!(find_alias_tip("kubectllogs foo", &aliases), None);
         // Never nag about self-wrapping flag aliases like alias grep='grep --color=auto'.
         assert_eq!(find_alias_tip("grep --color=auto foo file", &aliases), None);
+    }
+
+    #[test]
+    fn quotes_completed_filenames_across_unquoted_single_double_and_control_chars() {
+        assert_eq!(
+            detect_completion_token("cat \"rep"),
+            (QuoteContext::Double, 4)
+        );
+        assert_eq!(
+            detect_completion_token("cat 'rep"),
+            (QuoteContext::Single, 4)
+        );
+        assert_eq!(
+            detect_completion_token("curl --out=/tmp/a"),
+            (QuoteContext::Unquoted, 11)
+        );
+        assert_eq!(detect_completion_token("cat $'a"), (QuoteContext::AnsiC, 4));
+
+        assert_eq!(
+            format_completed_token(
+                "rep$(touch x).txt",
+                "\"rep",
+                QuoteContext::Double,
+                true,
+                false
+            ),
+            "\"rep\\$(touch x).txt\" "
+        );
+        assert_eq!(
+            format_completed_token("a'b.txt", "'a", QuoteContext::Single, true, false),
+            "'a'\\''b.txt' "
+        );
+        assert_eq!(
+            format_completed_token("a.txt\npwn", "a", QuoteContext::Unquoted, true, false),
+            "a.txt$'\\n'pwn "
+        );
+        assert_eq!(
+            format_completed_token("~/Docs", "~/D", QuoteContext::Unquoted, true, true),
+            "~/Docs/"
+        );
+        assert_eq!(
+            format_completed_token("~evil", "~", QuoteContext::Unquoted, true, false),
+            "\\~evil "
+        );
     }
 }

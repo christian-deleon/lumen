@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::config::LumosConfig;
 use crate::expand::preview_alias_expand;
 use crate::highlight::highlight_line;
-use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
+use crate::render::{
+    FrameParams, compose_frame, has_terminal_control_chars, prompt_last_line_cols,
+};
 use crate::stats::now_epoch;
 use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest_ghost};
 
@@ -259,6 +261,7 @@ fn compute_display_ghost(
     let preview_opt =
         if !st.suppress_ghost && cfg.alias_expand.enabled && cfg.alias_expand.preview && at_eol {
             preview_alias_expand(line, &st.aliases_map, &cfg.alias_expand)
+                .filter(|g| !has_terminal_control_chars(g))
         } else {
             None
         };
@@ -287,6 +290,7 @@ fn compute_display_ghost(
             cwd: cwd.as_deref(),
             home,
         })
+        .filter(|g| !has_terminal_control_chars(g))
     } else {
         None
     };
@@ -326,7 +330,10 @@ fn compute_display_ghost(
                 cwd: cwd.as_deref(),
                 first_word_valid,
                 limit: 8,
-            });
+            })
+            .into_iter()
+            .filter(|m| !has_terminal_control_chars(m))
+            .collect();
             st.fuzzy_query = line.to_string();
             st.fuzzy_index = 0;
         }

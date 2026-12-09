@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::config::{ColorsConfig, LumosConfig};
+use crate::edit::{detect_completion_token, format_completed_token};
 use crate::highlight::{HighlightEnv, LsColors};
 use crate::history::delete_history_entry_file;
 use crate::picker::{ItemSource, PickerItem, PickerState};
@@ -439,7 +440,7 @@ pub(super) unsafe extern "C" fn on_display_matches(
             return;
         }
 
-        let common = ptr_to_str(*matches).unwrap_or_default();
+        let _common = ptr_to_str(*matches).unwrap_or_default();
         let total = usize::try_from(num_matches).unwrap_or(0);
         let mut candidates = Vec::with_capacity(total);
         let mut seen = HashSet::with_capacity(total);
@@ -461,7 +462,7 @@ pub(super) unsafe extern "C" fn on_display_matches(
         });
 
         if let Some(choice) = chosen {
-            apply_completion_choice(sym, &common, &choice);
+            apply_completion_choice(sym, &choice);
         }
         if let Some(last_func) = sym.rl_last_func {
             *last_func = None;
@@ -475,75 +476,29 @@ unsafe fn ptr_to_str(p: *mut c_char) -> Option<String> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-unsafe fn apply_completion_choice(sym: &Symbols, common: &str, choice: &str) {
+unsafe fn apply_completion_choice(sym: &Symbols, choice: &str) {
     let is_filename = unsafe { *sym.rl_filename_completion_desired != 0 };
-    let in_quote = sym
-        .current_buffer()
-        .is_some_and(|(line, pt)| is_inside_open_quote(&line[..pt]));
-
-    let mut suffix = if let Some(rest) = choice.strip_prefix(common) {
-        rest.to_string()
-    } else {
-        if let Some((line, pt)) = sym.current_buffer()
-            && pt >= common.len()
-            && line[pt - common.len()..pt].eq_ignore_ascii_case(common)
-        {
-            let start = c_int::try_from(pt - common.len()).unwrap_or(0);
-            let end = c_int::try_from(pt).unwrap_or(0);
-            unsafe {
-                (sym.rl_delete_text)(start, end);
-                *sym.rl_point = start;
-            }
-        }
-        choice.to_string()
+    let Some((line, pt)) = sym.current_buffer() else {
+        return;
     };
-
-    if is_filename && !in_quote {
-        suffix = escape_filename_chars(&suffix);
-    }
-
+    let (ctx, token_start) = detect_completion_token(&line[..pt]);
+    let typed_token = &line[token_start..pt];
     let home = shell_var(c"HOME");
-    if is_filename && resolve_completion_path(choice, home.as_deref()).is_dir() {
-        if !choice.ends_with('/') {
-            suffix.push('/');
-        }
-    } else if !in_quote && !choice.ends_with('/') && !choice.ends_with('=') {
-        suffix.push(' ');
-    }
+    let is_dir = is_filename && resolve_completion_path(choice, home.as_deref()).is_dir();
 
-    if let Ok(c_text) = CString::new(suffix) {
-        unsafe {
-            (sym.rl_insert_text)(c_text.as_ptr());
+    let replacement = format_completed_token(choice, typed_token, ctx, is_filename, is_dir);
+    let Ok(c_text) = CString::new(replacement) else {
+        return;
+    };
+    let start = c_int::try_from(token_start).unwrap_or(0);
+    let end = c_int::try_from(pt).unwrap_or(0);
+    unsafe {
+        if end > start {
+            (sym.rl_delete_text)(start, end);
+            *sym.rl_point = start;
         }
+        (sym.rl_insert_text)(c_text.as_ptr());
     }
-}
-
-fn is_inside_open_quote(prefix: &str) -> bool {
-    let bytes = prefix.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            None => match b {
-                b'\\' => i += 1,
-                b'\'' | b'"' => quote = Some(b),
-                _ => {}
-            },
-            Some(b'\'') => {
-                if b == b'\'' {
-                    quote = None;
-                }
-            }
-            Some(_) => match b {
-                b'\\' => i += 1,
-                b'"' => quote = None,
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    quote.is_some()
 }
 
 fn resolve_completion_path(choice: &str, home: Option<&str>) -> PathBuf {
@@ -560,50 +515,12 @@ fn resolve_completion_path(choice: &str, home: Option<&str>) -> PathBuf {
     PathBuf::from(choice)
 }
 
-fn escape_filename_chars(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for ch in s.chars() {
-        if matches!(
-            ch,
-            ' ' | '\t'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '&'
-                | ';'
-                | '\''
-                | '"'
-                | '$'
-                | '`'
-                | '\\'
-                | '|'
-                | '*'
-                | '?'
-                | '<'
-                | '>'
-                | '!'
-                | '#'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn escapes_shell_metacharacters_and_expands_tilde_paths() {
-        assert_eq!(
-            escape_filename_chars("cost $100|a*b?`id`\\x.txt"),
-            r"cost\ \$100\|a\*b\?\`id\`\\x.txt"
-        );
+    fn expands_tilde_completion_paths() {
         assert_eq!(
             resolve_completion_path("~/Documents", Some("/home/alice")),
             PathBuf::from("/home/alice/Documents")

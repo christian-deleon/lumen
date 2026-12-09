@@ -524,3 +524,89 @@ fn sigwinch_resize_redraws_multiline_prompt_in_place_without_extra_lines() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn tab_picker_and_path_ghosts_shell_quote_hostile_filenames_without_executing() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let work = tmp.path().join("work");
+    fs::create_dir(&work).expect("mkdir work");
+    let marker_subst = work.join("pwn_subst");
+    let marker_nl = work.join("pwn_nl");
+    let marker_semi = work.join("pwn_semi");
+
+    fs::write(work.join("rep1.txt"), "ok1\n").expect("rep1");
+    fs::write(work.join("rep$(touch pwn_subst).txt"), "ok_subst\n").expect("rep_subst");
+    fs::write(work.join("aa1.txt"), "a1\n").expect("aa1");
+    fs::write(work.join("aa2.txt\ntouch pwn_nl"), "a2\n").expect("aa2");
+    fs::write(work.join("notes; touch pwn_semi"), "semi\n").expect("semi");
+
+    let rc = tmp.path().join("bashrc_quote");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='Q_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             cd '{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            tmp.path().join("state").display(),
+            work.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "Q_PROMPT> ");
+
+    // D1: double-quoted Tab picker completion must escape $(...) and never execute it.
+    transcript.clear();
+    master.write_all(b"cat \"rep\t\t").expect("open tab picker");
+    expect_out(&mut master, &mut transcript, "COMPLETE");
+    master.write_all(b"\x1b[B\r").expect("pick second item");
+    expect_out(&mut master, &mut transcript, ".txt");
+    transcript.clear();
+    master.write_all(b"\r").expect("execute quoted cat");
+    expect_out(&mut master, &mut transcript, "Q_PROMPT> ");
+    assert!(
+        !marker_subst.exists(),
+        "double-quoted Tab completion executed embedded command substitution!"
+    );
+
+    // D2: unquoted Tab picker completion on filename with newline must not run second line.
+    transcript.clear();
+    master.write_all(b"cat aa\t\t").expect("open aa picker");
+    expect_out(&mut master, &mut transcript, "COMPLETE");
+    master.write_all(b"\x1b[B\r").expect("pick aa2");
+    expect_out(&mut master, &mut transcript, "aa2.txt");
+    transcript.clear();
+    master.write_all(b"\r").expect("execute newline cat");
+    expect_out(&mut master, &mut transcript, "Q_PROMPT> ");
+    assert!(
+        !marker_nl.exists(),
+        "newline filename in Tab completion executed second command!"
+    );
+
+    // E1: path ghost suggestion on filename with semicolon must be quoted.
+    transcript.clear();
+    master.write_all(b"cat no").expect("type cat no");
+    expect_out(&mut master, &mut transcript, "tes");
+    transcript.clear();
+    master.write_all(b"\x1b[C\r").expect("accept ghost + enter");
+    expect_out(&mut master, &mut transcript, "Q_PROMPT> ");
+    assert!(
+        !marker_semi.exists(),
+        "path ghost suggestion executed unquoted semicolon command!"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
