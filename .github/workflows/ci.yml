@@ -1,9 +1,10 @@
-name: ci
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, edited, synchronize, reopened]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -13,18 +14,101 @@ permissions:
   contents: read
 
 jobs:
+  preflight:
+    name: Preflight (PR Title & Docs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+      audit: ${{ steps.changes.outputs.audit }}
+      shell: ${{ steps.changes.outputs.shell }}
+    steps:
+      - name: Check Conventional Commits PR title
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          pattern='^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+(,[a-z0-9._/-]+)*\))?!?: .+$|^Revert "'
+          if ! [[ "$PR_TITLE" =~ $pattern ]]; then
+            echo "::error::PR title must follow Conventional Commits (e.g. 'feat(scope): summary'), got: ${PR_TITLE}"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Detect changed file groups
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          all_true() {
+            {
+              echo "rust=true"
+              echo "audit=true"
+              echo "shell=true"
+              echo "docs=true"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            files="$(git diff --name-only "origin/${BASE_REF}...HEAD")"
+          elif [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            files="$(git diff --name-only "${BEFORE_SHA}" "${CURRENT_SHA}")"
+          else
+            all_true
+            exit 0
+          fi
+
+          match() {
+            if grep -qE "$1" <<< "$files"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          rust="$(match '^(src/|tests/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.config/nextest\.toml$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
+          audit="$(match '^(Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)')"
+          shell="$(match '^(install\.sh$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
+          docs="$(match '(\.md$|\.ya?ml$)')"
+
+          {
+            echo "rust=${rust}"
+            echo "audit=${audit}"
+            echo "shell=${shell}"
+            echo "docs=${docs}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Changed groups: rust=${rust} audit=${audit} shell=${shell} docs=${docs}"
+      - name: Check Markdown & YAML formatting
+        if: steps.changes.outputs.docs == 'true'
+        run: npx --yes prettier@3.10.2 --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+
   check:
-    name: check (${{ matrix.os }})
+    name: ${{ matrix.label }}
+    needs: preflight
+    if: needs.preflight.outputs.rust == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            label: Rust Checks (Linux)
+            components: clippy, rustfmt
+          - os: macos-latest
+            label: Rust Tests (macOS)
+            components: clippy
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          components: clippy, rustfmt
+          components: ${{ matrix.components }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
         with:
@@ -32,23 +116,56 @@ jobs:
       - name: Install Bash 5 on macOS for PTY tests
         if: runner.os == 'macOS'
         run: brew install bash
-      - run: cargo fmt --all --check
-      - name: Check Markdown & YAML formatting
+      - name: Check Rust formatting
         if: runner.os == 'Linux'
-        run: npx --yes prettier@3.10.2 --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
-      - run: cargo clippy --all-targets --all-features --locked -- -D warnings
-      - run: cargo nextest run --all-features --locked
-      - run: cargo test --doc --locked
+        run: cargo fmt --all --check
+      - name: Lint with Clippy
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+      - name: Run unit and PTY tests
+        run: cargo nextest run --all-features --locked
+      - name: Run doctests
+        run: cargo test --doc --locked
 
   security:
-    name: security
+    name: Security & Shell Lint
+    needs: preflight
+    if: needs.preflight.outputs.audit == 'true' || needs.preflight.outputs.shell == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        if: needs.preflight.outputs.audit == 'true'
         with:
           tool: cargo-audit
       - name: Audit Cargo.lock advisories
+        if: needs.preflight.outputs.audit == 'true'
         run: cargo audit
       - name: Lint shell scripts
+        if: needs.preflight.outputs.shell == 'true'
         run: shellcheck install.sh share/lumos.bash
+
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [preflight, check, security]
+    if: always()
+    steps:
+      - name: Verify required job outcomes
+        env:
+          PREFLIGHT: ${{ needs.preflight.result }}
+          CHECK: ${{ needs.check.result }}
+          SECURITY: ${{ needs.security.result }}
+        run: |
+          echo "preflight=${PREFLIGHT} check=${CHECK} security=${SECURITY}"
+          if [[ "$PREFLIGHT" != "success" ]]; then
+            echo "::error::preflight job did not succeed (${PREFLIGHT})"
+            exit 1
+          fi
+          for res in "$CHECK" "$SECURITY"; do
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "::error::downstream job did not pass (${res})"
+              exit 1
+            fi
+          done
