@@ -26,7 +26,10 @@ use crate::config::{
 use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::expand::{expand_line, preview_alias_expand};
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, highlight_line};
-use crate::history::{dedup_history_file, delete_history_entry_file};
+use crate::history::{
+    HistoryStore, contains_secret, dedup_history_file, default_history_path,
+    delete_history_entry_file, should_ignore_history_line, trim_trailing_unescaped_whitespace,
+};
 use crate::picker::{
     ItemSource, PickerAction, PickerItem, PickerState, parse_key, render_picker_frame,
 };
@@ -165,6 +168,7 @@ struct Symbols {
     find_alias: unsafe extern "C" fn(*const c_char) -> *const AliasEntry,
     all_aliases: Option<unsafe extern "C" fn() -> *mut *const AliasEntry>,
     get_string_value: unsafe extern "C" fn(*const c_char) -> *const c_char,
+    last_command_exit_value: Option<*mut c_int>,
 }
 
 unsafe impl Send for Symbols {}
@@ -199,6 +203,9 @@ struct RuntimeState {
     stats: StatsStore,
     stats_path: Option<PathBuf>,
     stats_seeded: bool,
+    history: HistoryStore,
+    history_path: Option<PathBuf>,
+    last_submitted_cmd: Option<String>,
     config: LumenConfig,
     config_path: Option<PathBuf>,
     config_mtime: Option<SystemTime>,
@@ -228,6 +235,9 @@ impl Default for RuntimeState {
             stats: StatsStore::new(),
             stats_path: None,
             stats_seeded: false,
+            history: HistoryStore::new(),
+            history_path: None,
+            last_submitted_cmd: None,
             config: LumenConfig::default(),
             config_path: None,
             config_mtime: None,
@@ -290,6 +300,8 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             )
         })
     };
+    let last_command_exit_value =
+        unsafe { lookup(c"last_command_exit_value").map(<*mut c_void>::cast::<c_int>) };
 
     Some(Symbols {
         rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
@@ -366,6 +378,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"get_string_value",
             unsafe extern "C" fn(*const c_char) -> *const c_char
         ),
+        last_command_exit_value,
     })
 }
 
@@ -406,6 +419,7 @@ unsafe fn run_builtin(mut list: *mut WordList) -> c_int {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn cmd_init() -> c_int {
     let Some(sym) = symbols() else {
         return EXECUTION_FAILURE;
@@ -481,6 +495,58 @@ fn cmd_init() -> c_int {
     }
     st.stats_seeded = st.stats.total_entries() > 0;
 
+    st.history_path = default_history_path(
+        lumen_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+    );
+    let histfile_path = shell_var(c"HISTFILE").map(PathBuf::from).or_else(|| {
+        home.as_deref()
+            .map(|h| PathBuf::from(h).join(".bash_history"))
+    });
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+
+    if cfg.history.enabled
+        && let Some(hpath) = st.history_path.clone()
+    {
+        if hpath.exists() {
+            st.history = HistoryStore::load_or_init(&hpath);
+        } else {
+            let mut imported = HistoryStore::new();
+            if let Some(ref hf) = histfile_path
+                && let Ok(bytes) = fs::read(hf)
+            {
+                let raw = String::from_utf8_lossy(&bytes);
+                imported.import_bash_history(&raw, &st.aliases_map, &cfg, &histignore);
+            }
+            // Fold in any in-memory Readline history (e.g. loaded via `history -r`).
+            let mem_hist = unsafe { collect_history_with_timestamps(sym) };
+            if !mem_hist.is_empty() {
+                let mut buf = String::new();
+                for (line, ts_opt) in mem_hist {
+                    if let Some(ts) = ts_opt {
+                        let _ = writeln!(buf, "#{ts}");
+                    }
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+                imported.import_bash_history(&buf, &st.aliases_map, &cfg, &histignore);
+            }
+            let _ = imported.compact_to_file(&hpath, cfg.history.max_entries);
+            st.history = imported;
+        }
+        if cfg.history.expand_historical {
+            let aliases_snapshot = st.aliases_map.clone();
+            let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+        }
+    }
+
+    if cfg.history.dedup_bash_histfile
+        && let Some(ref hf) = histfile_path
+    {
+        let _ = dedup_history_file(hf, &histignore, false);
+    }
+
     st.attached = true;
     EXECUTION_SUCCESS
 }
@@ -490,15 +556,30 @@ fn cmd_reload() -> c_int {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     reload_config(&mut st, true);
+    let cfg = effective_config(&st);
+    if cfg.history.enabled
+        && cfg.history.expand_historical
+        && let Some(hpath) = st.history_path.clone()
+    {
+        let aliases_snapshot = st.aliases_map.clone();
+        let _ = st.history.sync_from_disk(&hpath);
+        let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+    }
     EXECUTION_SUCCESS
 }
 
 fn cmd_status() -> c_int {
-    let (attached, stats_count, cfg, cfg_path) = {
+    let (attached, stats_count, history_count, cfg, cfg_path) = {
         let mut st = state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         reload_config(&mut st, false);
+        let cfg = effective_config(&st);
+        if cfg.history.enabled
+            && let Some(hpath) = st.history_path.clone()
+        {
+            let _ = st.history.sync_from_disk(&hpath);
+        }
         let path_str = st
             .config_path
             .as_ref()
@@ -507,13 +588,14 @@ fn cmd_status() -> c_int {
         (
             st.attached,
             st.stats.total_entries(),
-            effective_config(&st),
+            st.history.len(),
+            cfg,
             path_str,
         )
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -521,6 +603,7 @@ fn cmd_status() -> c_int {
         cfg.features.suggest,
         cfg.features.fuzzy_suggest,
         cfg.features.history_picker,
+        history_count,
         cfg.features.frecency,
         stats_count,
         cfg.features.highlight,
@@ -628,6 +711,7 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
         st.path_bins = bins;
 
         let aliases_map = unsafe { collect_aliases_map(sym) };
+        let aliases_changed = aliases_map != st.aliases_map;
         let mut all_commands = st.path_bins.clone();
         for &builtin in BASH_BUILTINS {
             all_commands.insert(builtin.to_string());
@@ -639,6 +723,18 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
         st.all_commands = all_commands;
         refresh_catalog_cache(st);
         reload_config(st, false);
+
+        if aliases_changed && st.attached {
+            let cfg = effective_config(st);
+            if cfg.history.enabled
+                && cfg.history.expand_historical
+                && let Some(hpath) = st.history_path.clone()
+            {
+                let aliases_snapshot = st.aliases_map.clone();
+                let _ = st.history.sync_from_disk(&hpath);
+                let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+            }
+        }
     }
 
     let ls_raw = unsafe {
@@ -815,6 +911,67 @@ unsafe fn collect_history(sym: &Symbols) -> Vec<String> {
     out
 }
 
+unsafe fn merged_history_lines(
+    sym: &Symbols,
+    st: &mut RuntimeState,
+    cfg: &LumenConfig,
+) -> Vec<String> {
+    if cfg.history.enabled
+        && let Some(hpath) = st.history_path.clone()
+    {
+        let _ = st.history.sync_from_disk(&hpath);
+        if !st.history.is_empty() {
+            // Return oldest-to-newest so `.iter().rev()` scans newest-first.
+            return st
+                .history
+                .entries_newest_first()
+                .into_iter()
+                .rev()
+                .map(|e| e.cmd.clone())
+                .collect();
+        }
+    }
+    unsafe { collect_history(sym) }
+}
+
+unsafe fn remove_from_bash_history_list(sym: &Symbols, needle: &str) {
+    let Some(remove_fn) = sym.remove_history else {
+        return;
+    };
+    let list_ptr = unsafe { (sym.history_list)() };
+    if list_ptr.is_null() {
+        return;
+    }
+    let mut indices = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let entry_ptr = unsafe { *list_ptr.add(idx) };
+        if entry_ptr.is_null() {
+            break;
+        }
+        let line_ptr = unsafe { (*entry_ptr).line };
+        if !line_ptr.is_null()
+            && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+            && s.trim_end_matches([' ', '\t']) == needle
+        {
+            indices.push(idx);
+        }
+        idx += 1;
+    }
+    for del_idx in indices.into_iter().rev() {
+        if let Ok(pos) = c_int::try_from(del_idx) {
+            let removed = unsafe { remove_fn(pos) };
+            if !removed.is_null()
+                && let Some(free_fn) = sym.free_history_entry
+            {
+                unsafe {
+                    let _ = free_fn(removed);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 unsafe extern "C" fn on_redisplay() {
     let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -850,6 +1007,34 @@ unsafe extern "C" fn on_redisplay() {
             refresh_caches(sym, &mut st, false);
 
             let cfg = effective_config(&st);
+
+            // Finalize the previous command's exit status once Bash returns to the next prompt.
+            if !st.suppress_ghost
+                && let Some(prev_cmd) = st.last_submitted_cmd.take()
+            {
+                let exit_code = sym.last_command_exit_value.map_or(0, |ptr| *ptr);
+                if exit_code == 127 && cfg.history.drop_not_found {
+                    if let Some(hpath) = st.history_path.clone() {
+                        let _ = st.history.delete(Some(&hpath), &prev_cmd);
+                    }
+                    st.stats.remove_line(&prev_cmd);
+                    if let Some(spath) = st.stats_path.clone() {
+                        let _ = st.stats.flush_to_file(&spath, now_epoch());
+                    }
+                    remove_from_bash_history_list(sym, &prev_cmd);
+                } else if exit_code != 0
+                    && cfg.history.enabled
+                    && let Some(hpath) = st.history_path.clone()
+                {
+                    let _ = st.history.update_exit_code(
+                        Some(&hpath),
+                        &prev_cmd,
+                        now_epoch(),
+                        exit_code,
+                    );
+                }
+            }
+
             let want_ghost = !st.suppress_ghost && cfg.features.suggest;
             let want_frecency = cfg.features.frecency;
             let want_hl = cfg.features.highlight;
@@ -876,7 +1061,7 @@ unsafe extern "C" fn on_redisplay() {
                 && !line.is_empty()
                 && cursor_byte == line.len()
             {
-                let history = collect_history(sym);
+                let history = merged_history_lines(sym, &mut st, &cfg);
                 let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
                 let now = now_epoch();
                 if want_frecency && !st.stats_seeded && !hist_refs.is_empty() {
@@ -908,7 +1093,7 @@ unsafe extern "C" fn on_redisplay() {
                 && cursor_byte == line.len()
             {
                 if st.fuzzy_query != line {
-                    let history = collect_history(sym);
+                    let history = merged_history_lines(sym, &mut st, &cfg);
                     let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
                     let now = now_epoch();
                     st.fuzzy_matches = suggest_fuzzy(&FuzzySuggestContext {
@@ -1144,13 +1329,16 @@ unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int {
         let Some((line, _)) = current_buffer(sym) else {
             return (sym.rl_get_previous_history)(count, key);
         };
-        let history = collect_history(sym);
-        let refs: Vec<&str> = history.iter().map(String::as_str).collect();
         let replacement = {
             let mut st = state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.prefix_search.step_up(&line, &refs)
+            let cfg = effective_config(&st);
+            let history = merged_history_lines(sym, &mut st, &cfg);
+            let refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            let aliases = st.aliases_map.clone();
+            st.prefix_search
+                .step_up_with_aliases(&line, &refs, &aliases)
         };
         if let Some(new_line) = replacement
             && let Ok(c_line) = CString::new(new_line.as_str())
@@ -1273,64 +1461,102 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
             if st.catalog_cache.is_empty() {
                 refresh_catalog_cache(&mut st);
             }
-
-            let mut seen = HashSet::with_capacity(raw_history.len());
-            let mut hist_items = Vec::with_capacity(raw_history.len());
-            let mut rank = 0usize;
-
-            // Live Bash history newest-first.
-            for (line, ts_opt) in raw_history.into_iter().rev() {
-                let trimmed = line.trim_end();
-                if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
-                    continue;
-                }
-                let (frec, stat_ts) = st.stats.line_score(trimmed, now).unwrap_or((0.0, 0));
-                let dir_opt = if scope.is_empty() {
-                    None
-                } else {
-                    st.stats.dir_line_score(&scope, trimmed, now)
-                };
-                let timestamp = ts_opt.or((stat_ts > 0).then_some(stat_ts));
-                hist_items.push(PickerItem {
-                    text: trimmed.to_string(),
-                    description: String::new(),
-                    recency_rank: rank,
-                    timestamp,
-                    frecency: frec,
-                    dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
-                    in_current_scope: dir_opt.is_some(),
-                    source: ItemSource::History,
-                });
-                rank += 1;
+            if cfg.history.enabled
+                && let Some(hpath) = st.history_path.clone()
+            {
+                let _ = st.history.sync_from_disk(&hpath);
             }
 
-            // Persisted stats lines not already in this shell's live history (e.g. from other panes).
-            let mut extra_stats: Vec<(&str, crate::stats::StatEntry)> = st
-                .stats
-                .iter_lines()
-                .filter(|(line, _)| !line.is_empty() && !seen.contains(*line))
-                .collect();
-            extra_stats.sort_by_key(|a| std::cmp::Reverse(a.1.last_seen));
-            for (line, stat) in extra_stats {
-                if !seen.insert(line.to_string()) {
-                    continue;
+            let mut seen = HashSet::with_capacity(st.history.len().max(raw_history.len()));
+            let mut hist_items = Vec::with_capacity(st.history.len().max(raw_history.len()));
+            let mut rank = 0usize;
+
+            // Primary source: Lumen's structured history store (synced across all tmux panes).
+            if cfg.history.enabled && !st.history.is_empty() {
+                for entry in st.history.entries_newest_first() {
+                    if !seen.insert(entry.cmd.clone()) {
+                        continue;
+                    }
+                    let (frec, stat_ts) = st.stats.line_score(&entry.cmd, now).unwrap_or((0.0, 0));
+                    let dir_opt = if scope.is_empty() {
+                        None
+                    } else {
+                        st.stats.dir_line_score(&scope, &entry.cmd, now)
+                    };
+                    let in_scope =
+                        (!scope.is_empty() && entry.scopes.contains(&scope)) || dir_opt.is_some();
+                    let timestamp = (entry.timestamp > 0)
+                        .then_some(entry.timestamp)
+                        .or((stat_ts > 0).then_some(stat_ts));
+                    hist_items.push(PickerItem {
+                        text: entry.cmd.clone(),
+                        description: String::new(),
+                        recency_rank: rank,
+                        timestamp,
+                        frecency: frec.max(
+                            #[allow(clippy::cast_precision_loss)]
+                            (entry.count as f64),
+                        ),
+                        dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+                        in_current_scope: in_scope,
+                        source: ItemSource::History,
+                    });
+                    rank += 1;
                 }
-                let dir_opt = if scope.is_empty() {
-                    None
-                } else {
-                    st.stats.dir_line_score(&scope, line, now)
-                };
-                hist_items.push(PickerItem {
-                    text: line.to_string(),
-                    description: String::new(),
-                    recency_rank: rank,
-                    timestamp: (stat.last_seen > 0).then_some(stat.last_seen),
-                    frecency: stat.frecency(now),
-                    dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
-                    in_current_scope: dir_opt.is_some(),
-                    source: ItemSource::History,
-                });
-                rank += 1;
+            } else {
+                // Fallback when structured history store is disabled: live Bash history + stats.
+                for (line, ts_opt) in raw_history.into_iter().rev() {
+                    let trimmed = line.trim_end();
+                    if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                        continue;
+                    }
+                    let (frec, stat_ts) = st.stats.line_score(trimmed, now).unwrap_or((0.0, 0));
+                    let dir_opt = if scope.is_empty() {
+                        None
+                    } else {
+                        st.stats.dir_line_score(&scope, trimmed, now)
+                    };
+                    let timestamp = ts_opt.or((stat_ts > 0).then_some(stat_ts));
+                    hist_items.push(PickerItem {
+                        text: trimmed.to_string(),
+                        description: String::new(),
+                        recency_rank: rank,
+                        timestamp,
+                        frecency: frec,
+                        dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+                        in_current_scope: dir_opt.is_some(),
+                        source: ItemSource::History,
+                    });
+                    rank += 1;
+                }
+
+                let mut extra_stats: Vec<(&str, crate::stats::StatEntry)> = st
+                    .stats
+                    .iter_lines()
+                    .filter(|(line, _)| !line.is_empty() && !seen.contains(*line))
+                    .collect();
+                extra_stats.sort_by_key(|a| std::cmp::Reverse(a.1.last_seen));
+                for (line, stat) in extra_stats {
+                    if !seen.insert(line.to_string()) {
+                        continue;
+                    }
+                    let dir_opt = if scope.is_empty() {
+                        None
+                    } else {
+                        st.stats.dir_line_score(&scope, line, now)
+                    };
+                    hist_items.push(PickerItem {
+                        text: line.to_string(),
+                        description: String::new(),
+                        recency_rank: rank,
+                        timestamp: (stat.last_seen > 0).then_some(stat.last_seen),
+                        frecency: stat.frecency(now),
+                        dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+                        in_current_scope: dir_opt.is_some(),
+                        source: ItemSource::History,
+                    });
+                    rank += 1;
+                }
             }
 
             let cat_items: Vec<PickerItem> = st
@@ -1390,7 +1616,8 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
             cwd: cwd.as_deref(),
             home,
         };
-        let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now);
+        let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now)
+            .with_aliases(aliases_map.clone());
         let chosen = run_native_picker(
             &mut picker,
             cfg.features.highlight.then_some(&env),
@@ -1468,39 +1695,9 @@ unsafe fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
     if needle.is_empty() {
         return;
     }
-    // 1. Remove all matching entries from live in-memory Readline history (back-to-front so indices stay valid).
-    if let Some(remove_fn) = sym.remove_history {
-        let list_ptr = unsafe { (sym.history_list)() };
-        if !list_ptr.is_null() {
-            let mut indices = Vec::new();
-            let mut idx = 0usize;
-            loop {
-                let entry_ptr = unsafe { *list_ptr.add(idx) };
-                if entry_ptr.is_null() {
-                    break;
-                }
-                let line_ptr = unsafe { (*entry_ptr).line };
-                if !line_ptr.is_null()
-                    && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
-                    && s.trim_end_matches([' ', '\t']) == needle
-                {
-                    indices.push(idx);
-                }
-                idx += 1;
-            }
-            for del_idx in indices.into_iter().rev() {
-                if let Ok(pos) = c_int::try_from(del_idx) {
-                    let removed = unsafe { remove_fn(pos) };
-                    if !removed.is_null()
-                        && let Some(free_fn) = sym.free_history_entry
-                    {
-                        unsafe {
-                            let _ = free_fn(removed);
-                        }
-                    }
-                }
-            }
-        }
+    // 1. Remove all matching entries from live in-memory Readline history.
+    unsafe {
+        remove_from_bash_history_list(sym, needle);
     }
 
     // 2. Remove from HISTFILE on disk.
@@ -1511,11 +1708,14 @@ unsafe fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
         let _ = delete_history_entry_file(&path, needle);
     }
 
-    // 3. Remove from Lumen's stats store and flush.
+    // 3. Remove from Lumen's structured history store (tombstone) and stats store.
     let now = now_epoch();
     let mut st = state()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hpath) = st.history_path.clone() {
+        let _ = st.history.delete(Some(&hpath), needle);
+    }
     st.stats.remove_line(needle);
     if let Some(path) = st.stats_path.clone() {
         let _ = st.stats.flush_to_file(&path, now);
@@ -2080,24 +2280,34 @@ fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Op
     }
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
         let cfg = current_effective_config();
-        let mut line_opt = current_buffer(sym).map(|(l, _)| l);
+        let raw_line_opt = current_buffer(sym).map(|(l, _)| l);
+        let mut line_opt = raw_line_opt.clone();
         let live_aliases = collect_aliases_map(sym);
         let mut expanded_alias = false;
 
         if let Some(ref line) = line_opt {
-            let expanded = expand_line(line, &live_aliases, &cfg);
-            if expanded.changed
-                && let Ok(c_expanded) = CString::new(expanded.line.as_str())
+            let trimmed = trim_trailing_unescaped_whitespace(line);
+            let expanded = expand_line(trimmed, &live_aliases, &cfg);
+            let updated = if expanded.changed {
+                Some(expanded.line)
+            } else if trimmed.len() != line.len() {
+                Some(trimmed.to_string())
+            } else {
+                None
+            };
+            if let Some(new_line) = updated
+                && let Ok(c_expanded) = CString::new(new_line.as_str())
             {
                 (sym.rl_replace_line)(c_expanded.as_ptr(), 0);
                 *sym.rl_point = *sym.rl_end;
-                line_opt = Some(expanded.line);
+                line_opt = Some(new_line);
                 expanded_alias = expanded.expanded_alias;
             }
         }
@@ -2144,19 +2354,58 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
 
         let rc = (sym.rl_newline)(count, key);
 
-        if cfg.features.frecency
-            && let Some(ref line) = line_opt
+        if let Some(ref line) = line_opt
             && !line.is_empty()
         {
-            let now = now_epoch();
-            let scope = std::env::current_dir().ok().map(|d| resolve_scope(&d));
-            let mut st = state()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.stats.record_with_scope(line, scope.as_deref(), now);
-            st.stats_seeded = true;
-            if let Some(path) = st.stats_path.clone() {
-                let _ = st.stats.flush_to_file(&path, now);
+            let raw_line = raw_line_opt.as_deref().unwrap_or(line.as_str());
+            let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
+            let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+            let ignored = should_ignore_history_line(
+                raw_line,
+                line,
+                &histcontrol,
+                &histignore,
+                &cfg.history.ignore,
+            );
+            let secret =
+                cfg.history.scrub_secrets && (contains_secret(raw_line) || contains_secret(line));
+
+            if !ignored && !secret {
+                let now = now_epoch();
+                let scope = std::env::current_dir()
+                    .ok()
+                    .map(|d| resolve_scope(&d))
+                    .unwrap_or_default();
+                let mut st = state()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cfg.history.enabled {
+                    let hpath = st.history_path.clone();
+                    let raw_if_different = (raw_line.trim_end_matches([' ', '\t'])
+                        != line.as_str())
+                    .then_some(raw_line);
+                    let _ = st.history.record(
+                        hpath.as_deref(),
+                        line,
+                        raw_if_different,
+                        &scope,
+                        now,
+                        0,
+                        cfg.history.max_entries,
+                    );
+                }
+                if cfg.features.frecency {
+                    st.stats.record_with_scope(
+                        line,
+                        (!scope.is_empty()).then_some(scope.as_str()),
+                        now,
+                    );
+                    st.stats_seeded = true;
+                    if let Some(path) = st.stats_path.clone() {
+                        let _ = st.stats.flush_to_file(&path, now);
+                    }
+                }
+                st.last_submitted_cmd = Some(line.clone());
             }
         }
 

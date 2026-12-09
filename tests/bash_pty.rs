@@ -299,3 +299,88 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let hist = tmp.path().join("bash_history");
+    fs::write(&hist, "#100\nmyecho seeded_target\n").expect("seed bash_history");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='LUMEN_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             export LUMEN_STATE_DIR='{}'\n\
+             alias myecho='echo expanded_prefix'\n\
+             enable -f '{}' lumen\n\
+             lumen init\n\
+             lumen status\n",
+            hist.display(),
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+
+    expect_out(&mut master, &mut transcript, "history=1");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    // 1. Imported & expanded entry is persisted in history.tsv.
+    let initial_hist =
+        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv migrated");
+    assert!(initial_hist.contains("echo expanded_prefix seeded_target"));
+
+    // 2. Alias-aware ghost suggestion: typing `myecho seed` suggests `ed_target`.
+    transcript.clear();
+    master.write_all(b"myecho seed").expect("type alias prefix");
+    expect_out(&mut master, &mut transcript, "ed_target");
+    master.write_all(b"\x15").expect("clear line");
+
+    // 3. Running a nonexistent command (exit 127) auto-prunes it from history.tsv.
+    transcript.clear();
+    master
+        .write_all(b"nonexistent_lumen_typo_999\r")
+        .expect("run typo");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    // 4. Running a command with a literal secret executes cleanly but never lands in history.tsv or stats.tsv.
+    transcript.clear();
+    master
+        .write_all(b"GITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwx echo secret_ok\r")
+        .expect("run secret cmd");
+    expect_out(&mut master, &mut transcript, "secret_ok\r\n");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    // 5. Running a normal command persists to history.tsv with trailing whitespace trimmed.
+    transcript.clear();
+    master
+        .write_all(b"echo kept_clean_cmd   \r")
+        .expect("run clean cmd");
+    expect_out(&mut master, &mut transcript, "kept_clean_cmd\r\n");
+    expect_out(&mut master, &mut transcript, "LUMEN_PROMPT> ");
+
+    let final_hist =
+        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv readable");
+    assert!(final_hist.contains("echo kept_clean_cmd\n"));
+    assert!(final_hist.contains("D\tnonexistent_lumen_typo_999\n"));
+    assert!(!final_hist.contains("ghp_1234567890"));
+    if let Ok(stats_raw) = fs::read_to_string(state_dir.join("stats.tsv")) {
+        assert!(!stats_raw.contains("ghp_1234567890"));
+    }
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
