@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::config::LumosConfig;
+use crate::fs_util::{atomic_write_private_state, should_persist_state};
 use crate::history::{HistoryStore, dedup_history_file, default_history_path};
 use crate::stats::{StatsStore, default_stats_path};
 
@@ -22,8 +23,8 @@ use super::state::{
     spawn_catalog_cache_load,
 };
 use super::symbols::{
-    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_interactive_tty, no_color_enabled,
-    pin_self_dso, shell_var, symbols, term_is_dumb,
+    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_effective_root, is_interactive_tty,
+    no_color_enabled, pin_self_dso, shell_var, symbols, term_is_dumb,
 };
 
 pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
@@ -177,34 +178,51 @@ fn restore_readline_keys(sym: &Symbols) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfig) {
     let lumos_state_dir = shell_var(c"LUMOS_STATE_DIR");
     let xdg_state_home = shell_var(c"XDG_STATE_HOME");
     let home = shell_var(c"HOME");
 
-    st.stats_path = default_stats_path(
+    let is_root = is_effective_root();
+    let stats_path = default_stats_path(
         lumos_state_dir.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     );
-    if let Some(ref path) = st.stats_path {
+    if let Some(ref path) = stats_path {
         st.stats = StatsStore::load_file(path);
     }
+    st.stats_path = stats_path.filter(|p| {
+        p.parent()
+            .is_some_and(|dir| should_persist_state(dir, is_root))
+    });
     st.stats_seeded = st.stats.total_entries() > 0;
 
-    st.history_path = default_history_path(
+    let history_path = default_history_path(
         lumos_state_dir.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     );
+    let can_persist_history = history_path
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .is_some_and(|dir| should_persist_state(dir, is_root));
+    st.history_path = if can_persist_history {
+        history_path.clone()
+    } else {
+        None
+    };
+
     let histfile_path = shell_var(c"HISTFILE").map(PathBuf::from).or_else(|| {
         home.as_deref()
             .map(|h| PathBuf::from(h).join(".bash_history"))
     });
+    let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
     let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
 
     if cfg.history.enabled
-        && let Some(hpath) = st.history_path.clone()
+        && let Some(hpath) = history_path
     {
         if hpath.exists() {
             st.history = HistoryStore::load_or_init(&hpath);
@@ -214,7 +232,13 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
                 && let Ok(bytes) = fs::read(hf)
             {
                 let raw = String::from_utf8_lossy(&bytes);
-                imported.import_bash_history(&raw, &st.aliases_map, cfg, &histignore);
+                imported.import_bash_history_with_control(
+                    &raw,
+                    &st.aliases_map,
+                    cfg,
+                    &histcontrol,
+                    &histignore,
+                );
             }
             let mem_hist = sym.collect_history_with_timestamps();
             if !mem_hist.is_empty() {
@@ -226,12 +250,20 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
                     buf.push_str(&line);
                     buf.push('\n');
                 }
-                imported.import_bash_history(&buf, &st.aliases_map, cfg, &histignore);
+                imported.import_bash_history_with_control(
+                    &buf,
+                    &st.aliases_map,
+                    cfg,
+                    &histcontrol,
+                    &histignore,
+                );
             }
-            let _ = imported.compact_to_file(&hpath, cfg.history.max_entries);
+            if can_persist_history {
+                let _ = imported.compact_to_file(&hpath, cfg.history.max_entries);
+            }
             st.history = imported;
         }
-        if cfg.history.expand_historical {
+        if can_persist_history && cfg.history.expand_historical {
             let fp = expansion_fingerprint(&st.aliases_map, cfg);
             let fp_path = hpath.parent().map(|p| p.join("expand.fp"));
             let unchanged = fp_path
@@ -246,10 +278,7 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
                     .is_ok()
                     && let Some(ref p) = fp_path
                 {
-                    if let Some(parent) = p.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let _ = fs::write(p, format!("{fp}\n"));
+                    let _ = atomic_write_private_state(p, format!("{fp}\n").as_bytes(), "fp");
                 }
             }
         }
@@ -446,8 +475,10 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
         return EXECUTION_FAILURE;
     };
     let raw = String::from_utf8_lossy(&bytes);
+    let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
     let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
     let live_aliases = sym.collect_aliases_map();
+    let is_root = is_effective_root();
 
     let (added, total) = {
         let mut st = lock_state();
@@ -460,16 +491,24 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
                 lumos_state_dir.as_deref(),
                 xdg_state_home.as_deref(),
                 home.as_deref(),
-            );
+            )
+            .filter(|p| {
+                p.parent()
+                    .is_some_and(|dir| should_persist_state(dir, is_root))
+            });
         }
         let Some(hpath) = st.history_path.clone() else {
-            eprintln!("lumos: could not resolve Lumos history store path");
+            eprintln!("lumos: refusing to persist history store in current state directory");
             return EXECUTION_FAILURE;
         };
         let _ = st.history.sync_from_disk(&hpath);
-        let added = st
-            .history
-            .import_bash_history(&raw, &live_aliases, &cfg, &histignore);
+        let added = st.history.import_bash_history_with_control(
+            &raw,
+            &live_aliases,
+            &cfg,
+            &histcontrol,
+            &histignore,
+        );
         if cfg.history.expand_historical {
             let _ = st.history.expand_all(None, &live_aliases, &cfg);
         }

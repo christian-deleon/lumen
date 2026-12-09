@@ -57,16 +57,22 @@ pub fn should_ignore_history_line(
 }
 
 /// Detect high-confidence literal secrets (tokens, API keys, JWTs, auth headers, URL creds,
-/// sensitive `KEY=literal` assignments) without false positives on variable references like `$TOKEN`.
+/// sensitive `KEY=literal` assignments, and CLI secret flags) without false positives on variable
+/// references like `$TOKEN`.
 pub fn contains_secret(line: &str) -> bool {
     if has_auth_header_literal(line) {
         return true;
     }
-    for token in line.split_whitespace() {
-        let cleaned = token.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | ')' | '('));
-        if cleaned.is_empty() {
-            continue;
-        }
+    let tokens: Vec<&str> = line
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | ')' | '(')))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut is_mysql_cmd = false;
+    let mut is_curl_cmd = false;
+
+    for (idx, &cleaned) in tokens.iter().enumerate() {
         if has_known_token_prefix(cleaned)
             || is_jwt_token(cleaned)
             || has_url_inline_credentials(cleaned)
@@ -74,13 +80,69 @@ pub fn contains_secret(line: &str) -> bool {
         {
             return true;
         }
+        let base = cleaned.rsplit('/').next().unwrap_or(cleaned);
+        if matches!(base, "mysql" | "mariadb" | "mysqldump" | "mysqladmin") {
+            is_mysql_cmd = true;
+        } else if base == "curl" {
+            is_curl_cmd = true;
+        }
+        if is_mysql_cmd
+            && let Some(rest) = cleaned.strip_prefix("-p")
+            && !cleaned.starts_with("--")
+            && !rest.is_empty()
+            && !rest.starts_with('$')
+        {
+            return true;
+        }
+        if is_curl_cmd
+            && let Some(rest) = cleaned.strip_prefix("-u")
+            && !rest.is_empty()
+            && has_inline_user_pass(rest)
+        {
+            return true;
+        }
+        if let Some(&next) = tokens.get(idx + 1) {
+            let lower = cleaned.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "--password"
+                    | "--passwd"
+                    | "--secret"
+                    | "--token"
+                    | "--api-key"
+                    | "--apikey"
+                    | "--access-key"
+                    | "--client-secret"
+                    | "--auth-token"
+            ) && !next.starts_with('$')
+                && !next.starts_with('-')
+            {
+                return true;
+            }
+            if matches!(lower.as_str(), "-u" | "--user") && has_inline_user_pass(next) {
+                return true;
+            }
+        }
     }
     false
 }
 
+fn has_inline_user_pass(val: &str) -> bool {
+    let Some((_, pass)) = val.split_once(':') else {
+        return false;
+    };
+    !pass.is_empty() && !pass.starts_with('$')
+}
+
 fn has_auth_header_literal(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    for marker in ["authorization: bearer ", "authorization: basic "] {
+    for marker in [
+        "authorization: bearer ",
+        "authorization: basic ",
+        "x-api-key:",
+        "x-auth-token:",
+        "api-key:",
+    ] {
         if let Some(idx) = lower.find(marker) {
             let rest = line[idx + marker.len()..].trim_start();
             let val = rest
@@ -96,7 +158,7 @@ fn has_auth_header_literal(line: &str) -> bool {
 }
 
 fn has_known_token_prefix(token: &str) -> bool {
-    const PREFIXES: [&str; 14] = [
+    const PREFIXES: [&str; 18] = [
         "ghp_",
         "gho_",
         "ghu_",
@@ -111,9 +173,13 @@ fn has_known_token_prefix(token: &str) -> bool {
         "sk-ant-",
         "sk-proj-",
         "sk-live-",
+        "sk_live_",
+        "rk_live_",
+        "sk_test_",
+        "rk_test_",
     ];
     let candidate = token
-        .split_once('=')
+        .rsplit_once('=')
         .map_or(token, |(_, v)| v.trim_matches(|c| matches!(c, '\'' | '"')));
     if PREFIXES
         .iter()
@@ -125,6 +191,15 @@ fn has_known_token_prefix(token: &str) -> bool {
     if let Some(rest) = candidate.strip_prefix("sk-")
         && rest.len() >= 20
         && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return true;
+    }
+
+    if candidate.starts_with("AIza")
+        && candidate.len() == 39
+        && candidate
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
@@ -255,5 +330,27 @@ mod tests {
             "curl -H \"Authorization: Bearer $TOKEN\" https://api.example.com"
         ));
         assert!(!contains_secret("mkdir -p /tmp/foo && ssh -p 2222 host"));
+    }
+
+    #[test]
+    fn detects_stripe_google_space_separated_flags_headers_and_mysql_passwords() {
+        assert!(contains_secret(
+            "curl -d key=sk_live_1234567890abcdefghij https://api.stripe.com"
+        ));
+        assert!(contains_secret("echo rk_live_1234567890abcdefghij"));
+        assert!(contains_secret(
+            "curl 'https://maps.googleapis.com/maps/api/js?key=AIzaSyA1234567890abcdefghijklmnopqrstuv'"
+        ));
+        assert!(contains_secret("app --password supersecret --user alice"));
+        assert!(contains_secret("cli --token my_secret_token_value"));
+        assert!(contains_secret("curl -u admin:s3cr3t https://example.com"));
+        assert!(contains_secret(
+            "curl -H 'X-API-Key: supersecretkey123' https://api.example.com"
+        ));
+        assert!(contains_secret("mysql -u root -ps3cr3t mydb"));
+
+        assert!(!contains_secret("app --password $MY_PASS"));
+        assert!(!contains_secret("curl -u admin https://example.com"));
+        assert!(!contains_secret("mysql --port 3306 -u root mydb"));
     }
 }

@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use crate::config::{ColorsConfig, LumosConfig};
 use crate::edit::{detect_completion_token, format_completed_token};
 use crate::highlight::{HighlightEnv, LsColors};
-use crate::history::delete_history_entry_file;
+use crate::history::{contains_secret, delete_history_entry_file};
 use crate::picker::{ItemSource, PickerItem, PickerState};
 use crate::stats::{now_epoch, scope_label};
 use crate::tree::{
@@ -175,7 +175,10 @@ fn build_history_items(
 
     for (line, ts_opt) in raw_history.into_iter().rev() {
         let trimmed = line.trim_end();
-        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+        if trimmed.is_empty()
+            || (cfg.history.scrub_secrets && contains_secret(trimmed))
+            || !seen.insert(trimmed.to_string())
+        {
             continue;
         }
         let (frec, stat_ts) = st.stats.line_score(trimmed, now).unwrap_or((0.0, 0));

@@ -832,3 +832,55 @@ fn auto_probe_is_disabled_by_default_and_shift_tab_survives_flood_and_grandchild
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn history_store_disabled_still_filters_secrets_from_ghost_and_stats_seeding() {
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let secret_token = "ghp_1234567890abcdefghijklmnopqrstuvwx";
+    let histfile = home.join(".bash_history");
+    fs::write(
+        &histfile,
+        format!("export GITHUB_TOKEN={secret_token}\necho normal_entry\n"),
+    )
+    .expect("write histfile");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "export HISTFILE='{}'\nhistory -r\nexport LUMOS_HISTORY_STORE=0\nexport PS1='SEC_PROMPT$ '\nenable -f '{}' lumos\nlumos init\n",
+            histfile.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, &home);
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "SEC_PROMPT$ ");
+
+    transcript.clear();
+    master.write_all(b"export GITHUB_TOK").expect("type prefix");
+    std::thread::sleep(Duration::from_millis(250));
+    // Press Right Arrow to accept any ghost suggestion, then run a harmless echo.
+    master
+        .write_all(b"\x1b[C\x15echo DONE_SECRET_CHECK\r")
+        .expect("check");
+    expect_out(&mut master, &mut transcript, "DONE_SECRET_CHECK");
+    assert!(
+        !transcript.contains(secret_token),
+        "secret from HISTFILE leaked into ghost suggestion when LUMOS_HISTORY_STORE=0: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

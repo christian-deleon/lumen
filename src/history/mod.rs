@@ -7,7 +7,8 @@ mod hygiene;
 mod store;
 
 pub use bash_histfile::{
-    dedup_history_file, dedup_history_text, delete_history_entry_file, delete_history_entry_text,
+    dedup_history_bytes, dedup_history_file, dedup_history_text, delete_history_entry_bytes,
+    delete_history_entry_file, delete_history_entry_text,
 };
 pub use hygiene::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,

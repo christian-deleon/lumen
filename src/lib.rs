@@ -5,6 +5,7 @@ pub mod edit;
 pub mod expand;
 #[cfg(unix)]
 pub mod ffi;
+pub mod fs_util;
 pub mod fuzzy;
 pub mod highlight;
 pub mod history;

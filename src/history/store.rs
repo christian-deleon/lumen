@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::hash::BuildHasher;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::LumosConfig;
 use crate::expand::expand_line;
+use crate::fs_util::{atomic_write_private_state, open_private_append};
 
 use super::bash_histfile::is_timestamp_line;
 use super::hygiene::{
@@ -297,6 +298,19 @@ impl HistoryStore {
         cfg: &LumosConfig,
         histignore: &str,
     ) -> usize {
+        self.import_bash_history_with_control(bash_hist_content, aliases, cfg, "", histignore)
+    }
+
+    /// Import entries from raw `.bash_history` contents while also honoring `HISTCONTROL`
+    /// (e.g. `ignorespace` / `ignoreboth`).
+    pub fn import_bash_history_with_control<S: BuildHasher>(
+        &mut self,
+        bash_hist_content: &str,
+        aliases: &HashMap<String, String, S>,
+        cfg: &LumosConfig,
+        histcontrol: &str,
+        histignore: &str,
+    ) -> usize {
         let mut pending_ts: u64 = 0;
         let before = self.entries.len();
 
@@ -326,8 +340,13 @@ impl HistoryStore {
             if final_cmd.is_empty() {
                 continue;
             }
-            if should_ignore_history_line(raw_line, final_cmd, "", histignore, &cfg.history.ignore)
-            {
+            if should_ignore_history_line(
+                raw_line,
+                final_cmd,
+                histcontrol,
+                histignore,
+                &cfg.history.ignore,
+            ) {
                 continue;
             }
             if cfg.history.scrub_secrets && contains_secret(final_cmd) {
@@ -359,8 +378,10 @@ impl HistoryStore {
         for entry in &self.entries {
             let res = expand_line(&entry.cmd, aliases, cfg);
             let new_cmd = trim_trailing_unescaped_whitespace(&res.line);
+            let introduces_secret = cfg.history.scrub_secrets && contains_secret(new_cmd);
             let (target_cmd, new_raw) =
-                if res.changed && !new_cmd.is_empty() && new_cmd != entry.cmd {
+                if res.changed && !new_cmd.is_empty() && new_cmd != entry.cmd && !introduces_secret
+                {
                     expanded_count += 1;
                     (
                         new_cmd.to_string(),
@@ -399,11 +420,6 @@ impl HistoryStore {
 
     /// Atomically compact all surviving entries to `path` with a fresh generation header.
     pub fn compact_to_file(&mut self, path: &Path, max_entries: usize) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            set_private_dir_permissions(parent);
-        }
-
         self.trim_to_max_entries(max_entries);
 
         let new_gen = next_generation();
@@ -424,14 +440,7 @@ impl HistoryStore {
             );
         }
 
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".history.tsv.lumos.{}", std::process::id()));
-        fs::write(&tmp, out.as_bytes())?;
-        set_private_permissions(&tmp);
-        if let Err(err) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
+        atomic_write_private_state(path, out.as_bytes(), "lumos")?;
 
         self.loaded_gen = new_gen;
         self.loaded_offset = u64::try_from(out.len()).unwrap_or(0);
@@ -465,14 +474,9 @@ impl HistoryStore {
     }
 
     fn append_event_to_file(&mut self, path: &Path, event_line: &str) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            set_private_dir_permissions(parent);
-        }
         let needs_header = fs::metadata(path).map_or(true, |m| m.len() == 0);
-        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut file = open_private_append(path)?;
         if needs_header {
-            set_private_permissions(path);
             let generation = next_generation();
             let header = format!("{HISTORY_HEADER_PREFIX}{generation:016x}\n");
             let mut payload = String::with_capacity(header.len() + event_line.len());
@@ -785,24 +789,6 @@ fn unescape_field(s: &str) -> String {
     out
 }
 
-#[cfg(unix)]
-fn set_private_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_permissions(_path: &Path) {}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) {}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -925,5 +911,40 @@ k get nodes J
         assert!(gs.scopes.contains("/repo/x"));
         assert!(gs.scopes.contains("/repo/y"));
         assert_eq!(gs.raw_cmd.as_deref(), Some("gs"));
+    }
+
+    #[test]
+    fn expand_all_skips_secret_introducing_alias_expansion() {
+        let mut cfg = LumosConfig::default();
+        cfg.history.scrub_secrets = true;
+        let aliases = HashMap::from([(
+            "auth".to_string(),
+            "curl -H 'Authorization: Bearer secret123456' https://api.example.com".to_string(),
+        )]);
+
+        let mut store = HistoryStore::new();
+        store
+            .record(None, "auth", None, "/tmp", 100, 0, 1000)
+            .expect("record");
+        let expanded = store.expand_all(None, &aliases, &cfg).expect("expand_all");
+        assert_eq!(expanded, 0);
+        assert!(store.get("auth").is_some());
+    }
+
+    #[test]
+    fn import_bash_history_with_control_honors_ignorespace() {
+        let cfg = LumosConfig::default();
+        let aliases: HashMap<String, String> = HashMap::new();
+        let mut store = HistoryStore::new();
+        let imported = store.import_bash_history_with_control(
+            " secret_cmd\necho public_cmd\n",
+            &aliases,
+            &cfg,
+            "ignorespace",
+            "",
+        );
+        assert_eq!(imported, 1);
+        assert!(store.get("secret_cmd").is_none());
+        assert!(store.get("echo public_cmd").is_some());
     }
 }

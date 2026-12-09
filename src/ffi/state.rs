@@ -15,7 +15,7 @@ use crate::config::{
     read_bounded_regular_file,
 };
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
-use crate::history::HistoryStore;
+use crate::history::{HistoryStore, contains_secret};
 use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
 use crate::stats::{StatsStore, resolve_scope};
 use crate::subcommands::dynamic_local_subcommands;
@@ -582,7 +582,15 @@ pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, c
             return;
         }
     }
-    st.history_lines_cache = sym.collect_history();
+    let raw_history = sym.collect_history();
+    st.history_lines_cache = if cfg.history.scrub_secrets {
+        raw_history
+            .into_iter()
+            .filter(|line| !contains_secret(line))
+            .collect()
+    } else {
+        raw_history
+    };
     st.history_cache_dirty = true;
 }
 

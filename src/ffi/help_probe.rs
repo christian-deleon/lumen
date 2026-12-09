@@ -6,10 +6,11 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::fs_util::atomic_write_private_state;
 use crate::path_cache::is_slow_path_dir;
 use crate::picker::{ItemSource, PickerItem};
 use crate::tree::{
@@ -27,12 +28,6 @@ const MAX_HELP_OUTPUT_BYTES: u64 = 256 * 1024;
 
 static BACKGROUND_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TREE_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
-static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn unique_tmp_cache_path(cache_path: &Path) -> PathBuf {
-    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    cache_path.with_extension(format!("tsv.tmp.{}.{seq}", std::process::id()))
-}
 
 /// Returns `true` for Windows interop executable/script extensions that must never be
 /// auto-probed (e.g. GUI `.exe` binaries on WSL that ignore `--help` and spawn desktop windows).
@@ -175,16 +170,9 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, path_raw: &str, state_dir:
             |batch| run_help_batch_parallel(&bin_path, batch, deadline),
             |_| true,
         );
-        if let Some(parent) = cache_path.parent()
-            && fs::create_dir_all(parent).is_ok()
-        {
-            let payload = serialize_tree_cache_with_cmd(&cmd_owned, mtime, size, &discovered);
-            let tmp = unique_tmp_cache_path(&cache_path);
-            if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
-                TREE_CACHE_DIRTY.store(true, Ordering::Release);
-            } else {
-                let _ = fs::remove_file(&tmp);
-            }
+        let payload = serialize_tree_cache_with_cmd(&cmd_owned, mtime, size, &discovered);
+        if atomic_write_private_state(&cache_path, payload.as_bytes(), "tree").is_ok() {
+            TREE_CACHE_DIRTY.store(true, Ordering::Release);
         }
     });
     if spawned.is_err() {
@@ -249,8 +237,6 @@ pub(super) fn stream_and_cache_tree(
     if !disconnected
         && let Some((_, mtime, size)) = resolved_bin
         && let Some(path) = cache_path
-        && let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_ok()
     {
         let mut root_cmd = query.resolved_cmd.clone();
         for arg in &query.alias_args {
@@ -258,11 +244,8 @@ pub(super) fn stream_and_cache_tree(
             root_cmd.push_str(arg);
         }
         let payload = serialize_tree_cache_with_cmd(&root_cmd, *mtime, *size, &discovered);
-        let tmp = unique_tmp_cache_path(path);
-        if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, path).is_ok() {
+        if atomic_write_private_state(path, payload.as_bytes(), "tree").is_ok() {
             TREE_CACHE_DIRTY.store(true, Ordering::Release);
-        } else {
-            let _ = fs::remove_file(&tmp);
         }
     }
 }

@@ -6,10 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::fs_util::{atomic_write_private_state, open_private_append};
 
 const HEADER: &str = "# lumos stats v1";
 const COMPACT_FLUSH_THRESHOLD: usize = 150;
@@ -281,21 +283,8 @@ impl StatsStore {
         prune(&mut merged.commands, MAX_COMMANDS, now);
         prune(&mut merged.subcommands, MAX_SUBCOMMANDS, now);
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-            set_private_dir_permissions(parent);
-        }
-
         let serialized = merged.serialize();
-        let tmp_name = format!(
-            ".{}.tmp.{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("stats"),
-            std::process::id()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, serialized)?;
-        set_private_file_permissions(&tmp_path);
-        fs::rename(&tmp_path, path)?;
+        atomic_write_private_state(path, serialized.as_bytes(), "stats")?;
 
         self.lines = merged.lines;
         self.dir_lines = merged.dir_lines;
@@ -318,7 +307,7 @@ impl StatsStore {
         if out.is_empty() {
             return Ok(());
         }
-        let mut file = OpenOptions::new().append(true).open(path)?;
+        let mut file = open_private_append(path)?;
         file.write_all(out.as_bytes())
     }
 
@@ -606,24 +595,6 @@ fn write_section(out: &mut String, kind: &str, map: &HashMap<String, StatEntry>)
         let _ = writeln!(out, "{kind}\t{}\t{}\t{key}", entry.count, entry.last_seen);
     }
 }
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) {}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
