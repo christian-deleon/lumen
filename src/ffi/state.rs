@@ -40,6 +40,15 @@ static PATH_SCAN_RESCAN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PATH_SCAN_RESULT: OnceLock<Mutex<Option<PathScanSnapshot>>> = OnceLock::new();
 static PATH_DIR_CACHE: OnceLock<Mutex<PathDirCache>> = OnceLock::new();
 
+struct CatalogSnapshot {
+    entries: Vec<(String, String)>,
+    paths: Vec<String>,
+    tree_index: TreeIndex,
+}
+
+static CATALOG_LOAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static CATALOG_LOAD_RESULT: OnceLock<Mutex<Option<CatalogSnapshot>>> = OnceLock::new();
+
 const BASH_BUILTINS: &[&str] = &[
     "alias", "bg", "bind", "builtin", "cd", "command", "compgen", "complete", "declare", "dirs",
     "disown", "echo", "enable", "eval", "exec", "exit", "export", "fg", "hash", "help", "history",
@@ -254,8 +263,9 @@ pub(super) fn current_effective_config() -> LumosConfig {
 
 pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
     reload_config(st, false);
+    apply_pending_catalog_load(st);
     if take_tree_cache_dirty() {
-        refresh_catalog_cache(st);
+        spawn_catalog_cache_load(st);
     }
 
     apply_pending_path_scan(st);
@@ -414,20 +424,84 @@ pub(super) fn refresh_aliases_map(sym: &Symbols, st: &mut RuntimeState) {
     }
 }
 
-pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
+fn build_catalog_snapshot(state_dir: &Path) -> CatalogSnapshot {
     let mut seen: HashSet<String> = HashSet::new();
     let mut entries: Vec<(String, String)> = Vec::new();
-
-    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
-        for (cmd, desc) in load_all_cached_tree_commands(state_dir) {
-            if seen.insert(cmd.clone()) {
-                entries.push((cmd, desc));
-            }
+    for (cmd, desc) in load_all_cached_tree_commands(state_dir) {
+        if seen.insert(cmd.clone()) {
+            entries.push((cmd, desc));
         }
     }
-    st.catalog_paths = entries.iter().map(|(c, _)| c.clone()).collect();
-    st.tree_index = TreeIndex::from_command_paths(st.catalog_paths.iter().map(String::as_str));
-    st.catalog_cache = entries;
+    let paths: Vec<String> = entries.iter().map(|(c, _)| c.clone()).collect();
+    let tree_index = TreeIndex::from_command_paths(paths.iter().map(String::as_str));
+    CatalogSnapshot {
+        entries,
+        paths,
+        tree_index,
+    }
+}
+
+pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
+    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
+        let snap = build_catalog_snapshot(state_dir);
+        st.catalog_paths = snap.paths;
+        st.tree_index = snap.tree_index;
+        st.catalog_cache = snap.entries;
+    } else {
+        st.catalog_paths.clear();
+        st.tree_index = TreeIndex::default();
+        st.catalog_cache.clear();
+    }
+}
+
+pub(super) fn spawn_catalog_cache_load(st: &RuntimeState) {
+    let Some(state_dir) = st
+        .stats_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+    else {
+        return;
+    };
+    if CATALOG_LOAD_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("lumos-catalog".to_string())
+        .spawn(move || {
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    CATALOG_LOAD_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ActiveGuard;
+            let snap = build_catalog_snapshot(&state_dir);
+            let slot = CATALOG_LOAD_RESULT.get_or_init(|| Mutex::new(None));
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = Some(snap);
+        });
+    if spawned.is_err() {
+        CATALOG_LOAD_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+fn apply_pending_catalog_load(st: &mut RuntimeState) {
+    let slot = CATALOG_LOAD_RESULT.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    let Some(snap) = guard.take() else {
+        return;
+    };
+    st.catalog_paths = snap.paths;
+    st.tree_index = snap.tree_index;
+    st.catalog_cache = snap.entries;
 }
 
 /// Trigger a safe, non-blocking background `--help` probe once per session when the user types

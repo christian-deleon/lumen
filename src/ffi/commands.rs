@@ -1,5 +1,6 @@
 //! Safe Bash builtin subcommand handlers: `init`, `reload`, `status`, `import-history`, `dedup-history`.
 
+use std::collections::HashMap;
 use std::ffi::c_int;
 use std::fmt::Write as _;
 use std::fs;
@@ -17,8 +18,8 @@ use super::keys::{
 use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
 use super::state::{
-    RuntimeState, effective_config, lock_state, refresh_caches, refresh_catalog_cache,
-    reload_config,
+    RuntimeState, effective_config, lock_state, refresh_caches, reload_config,
+    spawn_catalog_cache_load,
 };
 use super::symbols::{
     EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_interactive_tty, no_color_enabled,
@@ -61,7 +62,7 @@ fn cmd_init() -> c_int {
 
     refresh_caches(sym, &mut st, true);
     init_stats_and_history(sym, &mut st, &cfg);
-    refresh_catalog_cache(&mut st);
+    spawn_catalog_cache_load(&st);
 
     st.attached = true;
     EXECUTION_SUCCESS
@@ -229,8 +230,26 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
             st.history = imported;
         }
         if cfg.history.expand_historical {
-            let aliases_snapshot = st.aliases_map.clone();
-            let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, cfg);
+            let fp = expansion_fingerprint(&st.aliases_map, cfg);
+            let fp_path = hpath.parent().map(|p| p.join("expand.fp"));
+            let unchanged = fp_path
+                .as_deref()
+                .and_then(|p| fs::read_to_string(p).ok())
+                .is_some_and(|raw| raw.trim() == fp);
+            if !unchanged {
+                let aliases_snapshot = st.aliases_map.clone();
+                if st
+                    .history
+                    .expand_all(Some(&hpath), &aliases_snapshot, cfg)
+                    .is_ok()
+                    && let Some(ref p) = fp_path
+                {
+                    if let Some(parent) = p.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::write(p, format!("{fp}\n"));
+                }
+            }
         }
         st.invalidate_history_cache();
     }
@@ -240,6 +259,48 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
     {
         let _ = dedup_history_file(hf, &histignore, false);
     }
+}
+
+fn expansion_fingerprint(aliases: &HashMap<String, String>, cfg: &LumosConfig) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    };
+    feed(&[
+        u8::from(cfg.alias_expand.enabled),
+        u8::from(cfg.alias_expand.skip_self_wrapping),
+        u8::from(cfg.dot_expand.enabled),
+    ]);
+    let mut ignore_sorted: Vec<&str> = cfg.alias_expand.ignore.iter().map(String::as_str).collect();
+    ignore_sorted.sort_unstable();
+    for item in ignore_sorted {
+        feed(item.as_bytes());
+    }
+    let mut abbrs: Vec<(&str, &str)> = cfg
+        .abbreviations
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    abbrs.sort_unstable();
+    for (k, v) in abbrs {
+        feed(k.as_bytes());
+        feed(v.as_bytes());
+    }
+    let mut alias_pairs: Vec<(&str, &str)> = aliases
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    alias_pairs.sort_unstable();
+    for (k, v) in alias_pairs {
+        feed(k.as_bytes());
+        feed(v.as_bytes());
+    }
+    format!("{hash:016x}")
 }
 
 fn cmd_reload() -> c_int {

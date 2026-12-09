@@ -6,12 +6,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "# lumos stats v1";
+const COMPACT_FLUSH_THRESHOLD: usize = 150;
 const MAX_LINES: usize = 4000;
 const MAX_DIR_LINES: usize = 6000;
 const MAX_COMMANDS: usize = 1000;
@@ -56,6 +57,7 @@ pub struct StatsStore {
     pending_commands: HashMap<String, StatEntry>,
     pending_subcommands: HashMap<String, StatEntry>,
     deleted_lines: HashSet<String>,
+    flushes_since_compact: usize,
 }
 
 impl StatsStore {
@@ -80,7 +82,16 @@ impl StatsStore {
             let (Ok(count), Ok(last_seen)) = (count_s.parse::<u64>(), seen_s.parse::<u64>()) else {
                 continue;
             };
-            if count == 0 || key.is_empty() {
+            if key.is_empty() {
+                continue;
+            }
+            if kind == "-L" {
+                store.lines.remove(key);
+                let suffix = format!("\t{key}");
+                store.dir_lines.retain(|k, _| !k.ends_with(&suffix));
+                continue;
+            }
+            if count == 0 {
                 continue;
             }
             let entry = StatEntry { count, last_seen };
@@ -99,6 +110,14 @@ impl StatsStore {
                 "S" => {
                     store.subcommands.insert(key.to_string(), entry);
                 }
+                "+L" => merge_single_delta(&mut store.lines, key, entry),
+                "+D" => {
+                    if key.contains('\t') {
+                        merge_single_delta(&mut store.dir_lines, key, entry);
+                    }
+                }
+                "+C" => merge_single_delta(&mut store.commands, key, entry),
+                "+S" => merge_single_delta(&mut store.subcommands, key, entry),
                 _ => {}
             }
         }
@@ -209,7 +228,8 @@ impl StatsStore {
         self.deleted_lines.insert(trimmed.to_string());
     }
 
-    /// Merge pending increments into the on-disk file and persist atomically.
+    /// Persist pending increments to `path`. Appends tiny O(1) delta lines on normal `Enter`
+    /// presses and periodically compacts the full file atomically to bound disk size.
     pub fn flush_to_file(&mut self, path: &Path, now: u64) -> io::Result<()> {
         if self.pending_lines.is_empty()
             && self.pending_dir_lines.is_empty()
@@ -217,6 +237,14 @@ impl StatsStore {
             && self.pending_subcommands.is_empty()
             && self.deleted_lines.is_empty()
         {
+            return Ok(());
+        }
+
+        let can_append = self.flushes_since_compact < COMPACT_FLUSH_THRESHOLD
+            && fs::metadata(path).is_ok_and(|m| m.len() > 0);
+        if can_append && self.append_pending_deltas(path).is_ok() {
+            self.flushes_since_compact += 1;
+            self.clear_pending();
             return Ok(());
         }
 
@@ -273,12 +301,33 @@ impl StatsStore {
         self.dir_lines = merged.dir_lines;
         self.commands = merged.commands;
         self.subcommands = merged.subcommands;
+        self.flushes_since_compact = 0;
+        self.clear_pending();
+        Ok(())
+    }
+
+    fn append_pending_deltas(&self, path: &Path) -> io::Result<()> {
+        let mut out = String::with_capacity(256);
+        for del in &self.deleted_lines {
+            let _ = writeln!(out, "-L\t0\t0\t{del}");
+        }
+        write_delta_section(&mut out, "+C", &self.pending_commands);
+        write_delta_section(&mut out, "+S", &self.pending_subcommands);
+        write_delta_section(&mut out, "+L", &self.pending_lines);
+        write_delta_section(&mut out, "+D", &self.pending_dir_lines);
+        if out.is_empty() {
+            return Ok(());
+        }
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        file.write_all(out.as_bytes())
+    }
+
+    fn clear_pending(&mut self) {
         self.pending_lines.clear();
         self.pending_dir_lines.clear();
         self.pending_commands.clear();
         self.pending_subcommands.clear();
         self.deleted_lines.clear();
-        Ok(())
     }
 
     pub fn serialize(&self) -> String {
@@ -510,15 +559,25 @@ fn bump(map: &mut HashMap<String, StatEntry>, key: &str, now: u64) {
         });
 }
 
+fn merge_single_delta(target: &mut HashMap<String, StatEntry>, key: &str, d: StatEntry) {
+    target
+        .entry(key.to_string())
+        .and_modify(|e| {
+            e.count = e.count.saturating_add(d.count);
+            e.last_seen = e.last_seen.max(d.last_seen);
+        })
+        .or_insert(d);
+}
+
 fn merge_deltas(target: &mut HashMap<String, StatEntry>, deltas: &HashMap<String, StatEntry>) {
     for (k, d) in deltas {
-        target
-            .entry(k.clone())
-            .and_modify(|e| {
-                e.count = e.count.saturating_add(d.count);
-                e.last_seen = e.last_seen.max(d.last_seen);
-            })
-            .or_insert(*d);
+        merge_single_delta(target, k, *d);
+    }
+}
+
+fn write_delta_section(out: &mut String, kind: &str, map: &HashMap<String, StatEntry>) {
+    for (key, entry) in map {
+        let _ = writeln!(out, "{kind}\t{}\t{}\t{key}", entry.count, entry.last_seen);
     }
 }
 
@@ -731,6 +790,42 @@ mod tests {
         assert_eq!(
             mode, 0o600,
             "stats.tsv must be owner-readable/writable only"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_to_file_appends_deltas_and_merges_across_panes() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("stats.tsv");
+        let now = 1_700_000_000;
+
+        let mut pane_a = StatsStore::new();
+        pane_a.record("git status", now);
+        pane_a.flush_to_file(&path, now).expect("initial flush");
+        let initial_ino = fs::metadata(&path).expect("meta").ino();
+
+        let mut pane_b = StatsStore::load_file(&path);
+        pane_a.record("git status", now + 10);
+        pane_a.flush_to_file(&path, now + 10).expect("append a");
+
+        pane_b.record_with_scope("cargo check", Some("/repos/app"), now + 20);
+        pane_b.flush_to_file(&path, now + 20).expect("append b");
+
+        // Appending deltas should preserve the same inode (no full rewrite per Enter).
+        assert_eq!(fs::metadata(&path).expect("meta after").ino(), initial_ino);
+        let raw = fs::read_to_string(&path).expect("read raw");
+        assert!(raw.contains("+L\t"), "expected append-only delta lines");
+
+        let merged = StatsStore::load_file(&path);
+        assert_eq!(merged.lines.get("git status").map(|e| e.count), Some(2));
+        assert_eq!(merged.lines.get("cargo check").map(|e| e.count), Some(1));
+        assert!(
+            merged
+                .dir_line_score("/repos/app", "cargo check", now + 20)
+                .is_some()
         );
     }
 }
