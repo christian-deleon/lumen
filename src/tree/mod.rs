@@ -1,11 +1,19 @@
 //! Multi-level subcommand tree discovery and caching for `Shift+Tab`.
 
+mod cache;
+mod parse;
+
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::subcommands::{
     builtin_nested_subcommands, builtin_subcommands, dynamic_local_subcommands,
 };
+
+pub use cache::{
+    cache_file_path, deserialize_tree_cache, load_all_cached_tree_commands, serialize_tree_cache,
+};
+pub use parse::{parse_help_subcommands, strip_ansi_and_overstrike};
 
 /// A single subcommand combination relative to the root executable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,195 +39,6 @@ pub struct TreeQuery {
     pub initial_query: String,
     /// Whether the raw buffer ended with whitespace (used to scope into a typed subcommand like `aws ec2 `).
     pub trailing_space: bool,
-}
-
-/// Strip ANSI CSI/SGR escape sequences and groff backspace-overstrike sequences (`x\bx`).
-pub fn strip_ansi_and_overstrike(raw: &str) -> String {
-    let mut no_overstrike = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch == '\x08' {
-            no_overstrike.pop();
-        } else {
-            no_overstrike.push(ch);
-        }
-    }
-
-    let mut out = String::with_capacity(no_overstrike.len());
-    let mut chars = no_overstrike.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// Meta-subcommands that add noise and should not be crawled or listed in the tree.
-fn is_ignored_subcommand(name: &str) -> bool {
-    matches!(
-        name,
-        "help" | "completion" | "completions" | "__complete" | "__completeNoDesc"
-    )
-}
-
-fn is_valid_subcommand_token(tok: &str) -> bool {
-    if tok.is_empty() || tok.len() > 64 {
-        return false;
-    }
-    let bytes = tok.as_bytes();
-    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-}
-
-/// Returns `true` when a non-indented heading starts a subcommand section
-/// (e.g. `Available Commands:`, `Available Services`, `Commands:`, `CORE COMMANDS`, `Basic Commands (Beginner):`).
-fn is_command_section_header(trimmed: &str) -> bool {
-    let clean = trimmed.trim_end_matches(':');
-    if clean.is_empty() || clean.len() > 64 {
-        return false;
-    }
-    let lower = clean.to_ascii_lowercase();
-    lower == "commands"
-        || lower == "subcommands"
-        || lower == "services"
-        || lower.ends_with(" commands")
-        || lower.ends_with(" subcommands")
-        || lower.ends_with(" services")
-        || (lower.contains("commands (") && lower.ends_with(')'))
-}
-
-/// Parse immediate subcommands and their descriptions from a CLI's `--help` or `help` output.
-pub fn parse_help_subcommands(help_text: &str) -> Vec<TreeEntry> {
-    let cleaned = strip_ansi_and_overstrike(help_text);
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    let mut in_section = false;
-    let mut section_indent: Option<usize> = None;
-
-    for raw_line in cleaned.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        if indent == 0 {
-            in_section = is_command_section_header(trimmed);
-            section_indent = None;
-            continue;
-        }
-
-        if !in_section {
-            continue;
-        }
-
-        // Skip deeply-indented wrapped description continuation lines.
-        if let Some(base) = section_indent {
-            if indent > base + 2 {
-                continue;
-            }
-        } else if indent > 8 {
-            continue;
-        }
-
-        if let Some((name, desc)) = parse_command_line(trimmed) {
-            if section_indent.is_none() {
-                section_indent = Some(indent);
-            }
-            if !is_ignored_subcommand(&name) && seen.insert(name.clone()) {
-                entries.push(TreeEntry {
-                    path: name,
-                    description: desc,
-                });
-            }
-        }
-    }
-
-    entries
-}
-
-/// Parse an indented command entry like:
-/// - `reconcile     Reconcile sources and resources`
-/// - `pr:           Manage pull requests`
-/// - `ls, list      List resources`
-/// - `* ec2` / `o ec2` (man/AWS CLI bullet style)
-fn parse_command_line(trimmed: &str) -> Option<(String, String)> {
-    // Reject flag lines like `-h, --help` or `--flag`.
-    if trimmed.starts_with('-') {
-        return None;
-    }
-
-    // Strip leading man/groff bullet (`* `, `o `, `• `) used by AWS CLI and similar tools.
-    let trimmed = trimmed
-        .strip_prefix("* ")
-        .or_else(|| trimmed.strip_prefix("o "))
-        .or_else(|| trimmed.strip_prefix("• "))
-        .map_or(trimmed, str::trim_start);
-
-    // Split into the command column and description column on >=2 spaces, a tab, or `:` + space.
-    let (cmd_col, desc_col) = split_command_and_desc(trimmed)?;
-
-    // Take primary name before any `,` alias separator and strip trailing `:` (gh style).
-    let primary = cmd_col
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_end_matches(':');
-
-    // If the command column had spaces (like `get [flags]`), only accept when there is a single
-    // command word or `cmd, alias` form.
-    if primary.contains(char::is_whitespace) || !is_valid_subcommand_token(primary) {
-        return None;
-    }
-
-    let desc = desc_col.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some((primary.to_string(), desc))
-}
-
-fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
-    let bytes = trimmed.as_bytes();
-
-    // Case 1: `gh`-style `pr:  Manage pull requests` (single colon followed by whitespace).
-    if let Some(colon) = bytes.iter().position(|&b| b == b':')
-        && colon > 0
-        && colon + 1 < bytes.len()
-        && bytes[colon + 1].is_ascii_whitespace()
-        && !trimmed[..colon].contains(char::is_whitespace)
-    {
-        return Some((&trimmed[..colon], trimmed[colon + 1..].trim()));
-    }
-
-    // Case 2: Separated by a tab or at least two consecutive spaces.
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\t' {
-            return Some((trimmed[..i].trim(), trimmed[i + 1..].trim()));
-        }
-        if bytes[i] == b' ' && i + 1 < bytes.len() && bytes[i + 1] == b' ' {
-            return Some((trimmed[..i].trim(), trimmed[i + 2..].trim()));
-        }
-        i += 1;
-    }
-
-    // Case 3: Bare single-word subcommand with no description.
-    if is_valid_subcommand_token(trimmed) {
-        return Some((trimmed, ""));
-    }
-
-    None
 }
 
 /// Maximum children from a single node before skipping deeper recursion (e.g. `aws` has ~380 services).
@@ -386,107 +205,6 @@ pub fn merge_tree_entries(
     discovered
 }
 
-/// Serialize a cached command tree tagged with the executable's `(mtime_secs, size_bytes)`.
-pub fn serialize_tree_cache(mtime_secs: u64, size_bytes: u64, entries: &[TreeEntry]) -> String {
-    let mut out = format!("# v2 mtime={mtime_secs} size={size_bytes}\n");
-    for entry in entries {
-        let path = entry.path.replace(['\t', '\n', '\r'], " ");
-        let desc = entry.description.replace(['\t', '\n', '\r'], " ");
-        out.push_str(&path);
-        out.push('\t');
-        out.push_str(&desc);
-        out.push('\n');
-    }
-    out
-}
-
-/// Deserialize a cached command tree if its recorded `(mtime_secs, size_bytes)` still match.
-pub fn deserialize_tree_cache(
-    content: &str,
-    expected_mtime_secs: u64,
-    expected_size_bytes: u64,
-) -> Option<Vec<TreeEntry>> {
-    let mut lines = content.lines();
-    let header = lines.next()?;
-    let expected_header = format!("# v2 mtime={expected_mtime_secs} size={expected_size_bytes}");
-    if header.trim() != expected_header {
-        return None;
-    }
-
-    let mut entries = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (path, desc) = line.split_once('\t').unwrap_or((line, ""));
-        if !path.is_empty() {
-            entries.push(TreeEntry {
-                path: path.to_string(),
-                description: desc.to_string(),
-            });
-        }
-    }
-    Some(entries)
-}
-
-/// Build a safe cache file path under `<state_dir>/trees/<key>.tsv`.
-pub fn cache_file_path(state_dir: &Path, resolved_cmd: &str, alias_args: &[String]) -> PathBuf {
-    let mut key = String::from(resolved_cmd);
-    for arg in alias_args {
-        key.push('_');
-        key.push_str(arg);
-    }
-    let safe: String = key
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    state_dir.join("trees").join(format!("{safe}.tsv"))
-}
-
-/// Load all cached `<cmd> <subcommand>` pairs and descriptions from `<state_dir>/trees/*.tsv`
-/// without invoking any subprocesses. Used by inline fuzzy suggestions and `Ctrl+R` Catalog mode.
-pub fn load_all_cached_tree_commands(state_dir: &Path) -> Vec<(String, String)> {
-    let trees_dir = state_dir.join("trees");
-    let Ok(read_dir) = std::fs::read_dir(&trees_dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("tsv") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let root = stem.replace('_', " ");
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        for line in content.lines() {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (sub_path, desc) = line.split_once('\t').unwrap_or((line, ""));
-            if sub_path.is_empty() {
-                continue;
-            }
-            let full = format!("{root} {sub_path}");
-            if seen.insert(full.clone()) {
-                out.push((full, desc.to_string()));
-            }
-        }
-    }
-    out
-}
-
 /// Extract the root command, alias resolution, leading prefix (`sudo `), and initial query from `line`.
 pub fn parse_tree_line<S: std::hash::BuildHasher>(
     line: &str,
@@ -588,141 +306,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cobra_help_sections() {
-        let help = "\
-Command line utility for Flux.
-
-Usage:
-  flux [command]
-
-Available Commands:
-  get           Get Flux resources
-  reconcile     Reconcile sources and resources
-  suspend       Suspend reconciliation of Flux resources
-  help          Help about any command
-  completion    Generate autocompletion scripts
-
-Flags:
-  -h, --help      help for flux
-  -n, --namespace string   the namespace scope
-";
-        let entries = parse_help_subcommands(help);
-        assert_eq!(
-            entries,
-            vec![
-                TreeEntry {
-                    path: "get".into(),
-                    description: "Get Flux resources".into(),
-                },
-                TreeEntry {
-                    path: "reconcile".into(),
-                    description: "Reconcile sources and resources".into(),
-                },
-                TreeEntry {
-                    path: "suspend".into(),
-                    description: "Suspend reconciliation of Flux resources".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_gh_colon_and_multiple_command_sections() {
-        let help = "\
-Work seamlessly with GitHub from the command line.
-
-USAGE
-  gh <command> <subcommand> [flags]
-
-CORE COMMANDS
-  pr:          Manage pull requests
-  issue:       Manage issues
-  repo:        Manage repositories
-
-GITHUB ACTIONS COMMANDS
-  run:         View details about workflow runs
-  workflow:    View details about GitHub Actions workflows
-
-FLAGS
-  --help       Show help for command
-";
-        let entries = parse_help_subcommands(help);
-        assert_eq!(
-            entries,
-            vec![
-                TreeEntry {
-                    path: "pr".into(),
-                    description: "Manage pull requests".into(),
-                },
-                TreeEntry {
-                    path: "issue".into(),
-                    description: "Manage issues".into(),
-                },
-                TreeEntry {
-                    path: "repo".into(),
-                    description: "Manage repositories".into(),
-                },
-                TreeEntry {
-                    path: "run".into(),
-                    description: "View details about workflow runs".into(),
-                },
-                TreeEntry {
-                    path: "workflow".into(),
-                    description: "View details about GitHub Actions workflows".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_clap_and_comma_aliases_and_skips_wrapped_lines() {
-        let help = "\
-Usage: demo [COMMAND]
-
-Commands:
-  ls, list    List all items
-              across all namespaces
-  rm          Remove an item
-  help        Print this message
-
-Options:
-  -h, --help  Print help
-";
-        let entries = parse_help_subcommands(help);
-        assert_eq!(
-            entries,
-            vec![
-                TreeEntry {
-                    path: "ls".into(),
-                    description: "List all items".into(),
-                },
-                TreeEntry {
-                    path: "rm".into(),
-                    description: "Remove an item".into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
     fn walks_command_tree_bfs_with_depth_and_budget() {
         let tree = walk_command_tree(&["flux"], 3, 20, |args| {
             match args {
-            ["flux"] => Some(
-                "Available Commands:\n  reconcile  Reconcile resources\n  get        Get resources\n"
-                    .into(),
-            ),
-            ["flux", "reconcile"] => Some(
-                "Available Commands:\n  kustomization  Reconcile a Kustomization\n  source         Reconcile a source\n"
-                    .into(),
-            ),
-            ["flux", "get"] => Some("Available Commands:\n  all            Get all resources\n".into()),
-            ["flux", "reconcile", "source"] => Some(
-                "Available Commands:\n  git            Reconcile a GitRepository\n  helm           Reconcile a HelmRepository\n"
-                    .into(),
-            ),
-            _ => Some("Usage:\n  flux ...\nFlags:\n  -h, --help  help\n".into()),
-        }
+                ["flux"] => Some(
+                    "Available Commands:\n  reconcile  Reconcile resources\n  get        Get resources\n"
+                        .into(),
+                ),
+                ["flux", "reconcile"] => Some(
+                    "Available Commands:\n  kustomization  Reconcile a Kustomization\n  source         Reconcile a source\n"
+                        .into(),
+                ),
+                ["flux", "get"] => {
+                    Some("Available Commands:\n  all            Get all resources\n".into())
+                }
+                ["flux", "reconcile", "source"] => Some(
+                    "Available Commands:\n  git            Reconcile a GitRepository\n  helm           Reconcile a HelmRepository\n"
+                        .into(),
+                ),
+                _ => Some("Usage:\n  flux ...\nFlags:\n  -h, --help  help\n".into()),
+            }
         });
 
         let paths: Vec<&str> = tree.iter().map(|e| e.path.as_str()).collect();
@@ -758,27 +361,6 @@ Options:
             1
         );
         assert!(merged.iter().any(|e| e.path == "suspend helmrelease"));
-    }
-
-    #[test]
-    fn cache_roundtrip_and_invalidation() {
-        let entries = vec![
-            TreeEntry {
-                path: "reconcile kustomization".into(),
-                description: "Reconcile a Kustomization".into(),
-            },
-            TreeEntry {
-                path: "get all".into(),
-                description: String::new(),
-            },
-        ];
-        let raw = serialize_tree_cache(1_700_000_000, 42_000, &entries);
-        assert_eq!(
-            deserialize_tree_cache(&raw, 1_700_000_000, 42_000),
-            Some(entries)
-        );
-        assert_eq!(deserialize_tree_cache(&raw, 1_700_000_001, 42_000), None);
-        assert_eq!(deserialize_tree_cache(&raw, 1_700_000_000, 42_001), None);
     }
 
     #[test]
@@ -864,34 +446,6 @@ Options:
         );
         assert_eq!(streamed, vec!["reconcile", "get"]);
         assert_eq!(entries.len(), 2);
-    }
-
-    #[test]
-    fn parses_aws_man_style_ansi_and_bullet_sections() {
-        let help = "\
-\x1b[1mAvailable Services\x1b[0m
-     * ec2
-
-     * s3
-
-     * eks
-
-\x1b[1mSee Also\x1b[0m
-     * aws help topics
-";
-        let entries = parse_help_subcommands(help);
-        let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(paths, vec!["ec2", "s3", "eks"]);
-
-        let s3_help = "\
-A\x08Av\x08va\x08ai\x08il\x08la\x08ab\x08bl\x08le\x08e C\x08Co\x08om\x08mm\x08ma\x08an\x08nd\x08ds\x08s
-     * cp
-     * ls
-     * sync
-";
-        let s3_entries = parse_help_subcommands(s3_help);
-        let s3_paths: Vec<&str> = s3_entries.iter().map(|e| e.path.as_str()).collect();
-        assert_eq!(s3_paths, vec!["cp", "ls", "sync"]);
     }
 
     #[test]
