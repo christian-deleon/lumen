@@ -5,10 +5,11 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::path_cache::is_slow_path_dir;
 use crate::picker::{ItemSource, PickerItem};
 use crate::tree::{
     TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
@@ -20,6 +21,24 @@ use super::symbols::shell_var;
 
 static BACKGROUND_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TREE_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_tmp_cache_path(cache_path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    cache_path.with_extension(format!("tsv.tmp.{}.{seq}", std::process::id()))
+}
+
+/// Returns `true` for Windows interop executable/script extensions that must never be
+/// auto-probed (e.g. GUI `.exe` binaries on WSL that ignore `--help` and spawn desktop windows).
+pub(super) fn is_windows_interop_binary(cmd: &str) -> bool {
+    let Some(ext) = Path::new(cmd).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe" | "msi" | "bat" | "cmd" | "com" | "scr" | "cpl" | "ps1"
+    )
+}
 
 pub(super) fn take_tree_cache_dirty() -> bool {
     TREE_CACHE_DIRTY.swap(false, Ordering::AcqRel)
@@ -42,13 +61,13 @@ pub(super) fn tree_entry_to_picker_item(
     }
 }
 
-fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
+fn resolve_path_binary_in(cmd: &str, path_var: &str) -> Option<(PathBuf, u64, u64)> {
     // Never auto-probe explicit/relative paths (e.g. `./deploy.sh`) that may execute side effects.
-    if cmd.is_empty() || cmd.contains('/') {
+    if cmd.is_empty() || cmd.contains('/') || is_windows_interop_binary(cmd) {
         return None;
     }
-    let path_var = shell_var(c"PATH")?;
-    let candidate = std::env::split_paths(&path_var)
+    let candidate = std::env::split_paths(path_var)
+        .filter(|dir| !is_slow_path_dir(dir))
         .map(|dir| dir.join(cmd))
         .find(|p| p.is_file())?;
     let meta = fs::metadata(&candidate).ok()?;
@@ -58,6 +77,11 @@ fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     Some((candidate, mtime, meta.len()))
+}
+
+fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
+    let path_var = shell_var(c"PATH")?;
+    resolve_path_binary_in(cmd, &path_var)
 }
 
 pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
@@ -102,30 +126,48 @@ fn is_safe_background_probe_binary(path: &Path) -> bool {
 /// Spawn a single-flight, non-blocking background `--help` probe for `cmd` if its tree cache is
 /// missing or stale, persisting `<state_dir>/trees/<cmd>.tsv` (even if empty so non-subcommand
 /// utilities are only probed once per binary upgrade).
-pub(super) fn maybe_spawn_background_probe(cmd: &str, state_dir: &Path) {
-    let Some((bin_path, mtime, size)) = resolve_path_binary(cmd) else {
-        return;
-    };
-    if !is_safe_background_probe_binary(&bin_path) {
-        return;
-    }
-    let cache_path = cache_file_path(state_dir, cmd, &[]);
-    if let Ok(raw) = fs::read_to_string(&cache_path)
-        && deserialize_tree_cache(&raw, mtime, size).is_some()
-    {
-        return;
+///
+/// Returns `true` when the command is handled (spawned or permanently ineligible) and should be
+/// recorded in `probed_commands`, or `false` if another probe is currently active and this command
+/// should be retried later.
+pub(super) fn maybe_spawn_background_probe(cmd: &str, path_raw: &str, state_dir: &Path) -> bool {
+    if cmd.is_empty() || cmd.contains('/') || is_windows_interop_binary(cmd) {
+        return true;
     }
     if BACKGROUND_PROBE_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        return;
+        return false;
     }
 
     let cmd_owned = cmd.to_string();
-    let _ = std::thread::Builder::new()
+    let path_owned = path_raw.to_string();
+    let cache_path = cache_file_path(state_dir, cmd, &[]);
+    let spawned = std::thread::Builder::new()
         .name("lumos-probe".to_string())
         .spawn(move || {
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ActiveGuard;
+
+            let Some((bin_path, mtime, size)) = resolve_path_binary_in(&cmd_owned, &path_owned)
+            else {
+                return;
+            };
+            if !is_safe_background_probe_binary(&bin_path) {
+                return;
+            }
+            if let Ok(raw) = fs::read_to_string(&cache_path)
+                && deserialize_tree_cache(&raw, mtime, size).is_some()
+            {
+                return;
+            }
+
             let deadline = Instant::now() + Duration::from_millis(1200);
             let discovered = walk_command_tree_batched(
                 &[cmd_owned.as_str()],
@@ -138,13 +180,19 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, state_dir: &Path) {
                 && fs::create_dir_all(parent).is_ok()
             {
                 let payload = serialize_tree_cache(mtime, size, &discovered);
-                let tmp = cache_path.with_extension(format!("tsv.tmp.{}", std::process::id()));
+                let tmp = unique_tmp_cache_path(&cache_path);
                 if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
                     TREE_CACHE_DIRTY.store(true, Ordering::Release);
+                } else {
+                    let _ = fs::remove_file(&tmp);
                 }
             }
-            BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
         });
+    if spawned.is_err() {
+        BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
+        return false;
+    }
+    true
 }
 
 pub(super) fn stream_and_cache_tree(
@@ -206,9 +254,11 @@ pub(super) fn stream_and_cache_tree(
         && fs::create_dir_all(parent).is_ok()
     {
         let payload = serialize_tree_cache(mtime, size, &discovered);
-        let tmp = path.with_extension(format!("tsv.tmp.{}", std::process::id()));
+        let tmp = unique_tmp_cache_path(path);
         if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, path).is_ok() {
             TREE_CACHE_DIRTY.store(true, Ordering::Release);
+        } else {
+            let _ = fs::remove_file(&tmp);
         }
     }
 }

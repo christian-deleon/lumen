@@ -142,13 +142,21 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
 
 unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
     let mut st = lock_state();
+    if !st.suppress_ghost && st.last_submitted_cmd.is_some() {
+        let cfg = effective_config(&st);
+        finalize_previous_command(sym, &mut st, &cfg);
+    }
     if !st.suppress_ghost && has_pending_input(sym) {
+        st.last_ghost.clear();
+        st.last_ghost_line.clear();
+        st.fuzzy_query.clear();
+        st.fuzzy_matches.clear();
+        st.fuzzy_index = 0;
         return;
     }
     refresh_caches(sym, &mut st, false);
     let cfg = effective_config(&st);
 
-    finalize_previous_command(sym, &mut st, &cfg);
     if cfg.features.subcommand_tree {
         maybe_trigger_background_probe(&mut st, line);
     }
@@ -278,6 +286,12 @@ fn compute_display_ghost(
         None
     };
     st.last_ghost = ghost_opt.clone().unwrap_or_default();
+    if st.last_ghost.is_empty() {
+        st.last_ghost_line.clear();
+    } else {
+        st.last_ghost_line.clear();
+        st.last_ghost_line.push_str(line);
+    }
 
     let browsing_history = st.prefix_search.is_showing(line);
     let fuzzy_preview = if preview_opt.is_none()

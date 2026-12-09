@@ -31,6 +31,7 @@ struct PathScanSnapshot {
 }
 
 static PATH_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PATH_SCAN_RESCAN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PATH_SCAN_RESULT: OnceLock<Mutex<Option<PathScanSnapshot>>> = OnceLock::new();
 static PATH_DIR_CACHE: OnceLock<Mutex<PathDirCache>> = OnceLock::new();
 
@@ -47,6 +48,7 @@ pub(super) struct RuntimeState {
     pub(super) attached: bool,
     pub(super) suppress_ghost: bool,
     pub(super) last_ghost: String,
+    pub(super) last_ghost_line: String,
     pub(super) fuzzy_query: String,
     pub(super) fuzzy_matches: Vec<String>,
     pub(super) fuzzy_index: usize,
@@ -86,6 +88,7 @@ pub(super) struct RuntimeState {
 impl RuntimeState {
     pub(super) fn clear_suggestions(&mut self) {
         self.last_ghost.clear();
+        self.last_ghost_line.clear();
         self.fuzzy_query.clear();
         self.fuzzy_matches.clear();
         self.fuzzy_index = 0;
@@ -236,15 +239,20 @@ fn maybe_spawn_path_scan(st: &mut RuntimeState, path_raw: String, force: bool) {
         .cached_path_at
         .is_some_and(|t| t.elapsed() > PATH_REFRESH_TTL);
     let never_started = st.path_scan_requested_raw.is_empty() && st.cached_path_at.is_none();
-    if !(force || path_changed || expired || never_started) {
+    let rescan_pending = PATH_SCAN_RESCAN_REQUESTED.load(Ordering::Acquire);
+    if !(force || rescan_pending || path_changed || expired || never_started) {
         return;
     }
     if PATH_SCAN_ACTIVE
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
+        if force {
+            PATH_SCAN_RESCAN_REQUESTED.store(true, Ordering::Release);
+        }
         return;
     }
+    PATH_SCAN_RESCAN_REQUESTED.store(false, Ordering::Release);
     st.path_scan_requested_raw.clone_from(&path_raw);
 
     let spawned = std::thread::Builder::new()
@@ -362,12 +370,19 @@ pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) 
         .unwrap_or(first);
     if resolved.is_empty()
         || !st.path_bins.contains(resolved)
-        || !st.probed_commands.insert(resolved.to_string())
+        || st.probed_commands.contains(resolved)
     {
         return;
     }
-    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
-        maybe_spawn_background_probe(resolved, state_dir);
+    let path_raw = if st.cached_path_raw.is_empty() {
+        st.path_scan_requested_raw.as_str()
+    } else {
+        st.cached_path_raw.as_str()
+    };
+    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent)
+        && maybe_spawn_background_probe(resolved, path_raw, state_dir)
+    {
+        st.probed_commands.insert(resolved.to_string());
     }
 }
 

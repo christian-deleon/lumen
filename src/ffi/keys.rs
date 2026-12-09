@@ -73,15 +73,27 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
     }
     let (ghost_suffix, fuzzy_replacement) = {
         let mut st = lock_state();
-        if !st.last_ghost.is_empty() {
+        if !st.last_ghost.is_empty() && st.last_ghost_line == line {
             let chunk = if word_only {
-                next_suggestion_word(&st.last_ghost).to_string()
+                let word = next_suggestion_word(&st.last_ghost).to_string();
+                let remaining = st.last_ghost[word.len()..].to_string();
+                st.last_ghost = remaining;
+                if st.last_ghost.is_empty() {
+                    st.last_ghost_line.clear();
+                } else {
+                    st.last_ghost_line.push_str(&word);
+                }
+                word
             } else {
+                st.last_ghost_line.clear();
                 std::mem::take(&mut st.last_ghost)
             };
             st.prefix_search.reset();
             (Some(chunk), None)
-        } else if !word_only && let Some(cand) = st.fuzzy_matches.get(st.fuzzy_index).cloned() {
+        } else if !word_only
+            && st.fuzzy_query == line
+            && let Some(cand) = st.fuzzy_matches.get(st.fuzzy_index).cloned()
+        {
             st.clear_suggestions();
             (None, Some(cand))
         } else {
@@ -225,6 +237,7 @@ pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_
         if expanded.changed && sym.replace_line_to_end(&expanded.line) {
             let mut st = lock_state();
             st.last_ghost.clear();
+            st.last_ghost_line.clear();
             st.prefix_search.reset();
             if expanded.expanded_alias {
                 st.last_expanded_prefix = Some(expanded.line);

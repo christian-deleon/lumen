@@ -20,7 +20,10 @@ use crate::tree::{
     merge_tree_entries, parse_tree_line, scope_tree_query,
 };
 
-use super::help_probe::{resolve_binary_meta, stream_and_cache_tree, tree_entry_to_picker_item};
+use super::help_probe::{
+    is_windows_interop_binary, resolve_binary_meta, stream_and_cache_tree,
+    tree_entry_to_picker_item,
+};
 use super::state::{
     LiveEnv, RuntimeState, current_effective_config, lock_state, refresh_caches,
     refresh_catalog_cache,
@@ -279,6 +282,9 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
         let Some(initial_query) = parse_tree_line(&line, &live_aliases) else {
             return 0;
         };
+        if is_windows_interop_binary(&initial_query.resolved_cmd) {
+            return 0;
+        }
 
         let (state_dir, path_bins, ls_colors) = {
             let st = lock_state();
