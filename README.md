@@ -10,8 +10,8 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 - **Inline fuzzy command suggestions** (`kugesec` or `ku g sec` → `→ kubectl get secrets`) across history, persisted stats, the built-in CLI catalog, and cached `--help` trees when no exact prefix matches (`→`, `End`, or `Ctrl+F` replaces the typed fragment; `Alt+N` / `Alt+P` cycles runner-up matches; never auto-runs on `Enter`).
 - **Native inline `Ctrl+R` fuzzy history & catalog picker** written in pure Rust with zero subprocess overhead: pre-fills from the current prompt line, syntax-highlights entries, shows relative timestamps and repository/directory scope badges, and supports live toggles (`Ctrl+S` sort Recent/Frecency/Dir-first, `Ctrl+D` filter to current repo/dir, `Ctrl+T` flip between History and Subcommand Catalog, `Ctrl+X` / `Alt+D` delete bad entries from live history, `HISTFILE`, and `stats.tsv`).
 - **Live syntax highlighting** for valid vs. unknown commands (builtins, functions, aliases, keywords, and `$PATH` executables), quoted strings, flags, operators, variables, `LS_COLORS` file paths, and matching brackets under the cursor.
-- **`fzf`-powered `Tab` completion** when multiple candidates match (single matches still complete inline with zero subprocess overhead; automatically falls back to standard Readline columns when `fzf` is absent).
-- **Subcommand-tree fuzzy finder (`Shift+Tab`)** that discovers and caches multi-level subcommand combinations (plus their `--help` descriptions) for the command on your line, lets you fuzzy-search across commands and descriptions in any order via `fzf`, and pastes the chosen command cleanly onto your prompt.
+- **Native inline `Tab` completion picker** when multiple candidates match (single matches still complete inline with zero overhead; zero external dependencies).
+- **Native subcommand-tree fuzzy finder (`Shift+Tab`)** that discovers and caches multi-level subcommand combinations (plus their `--help` descriptions) for the command on your line, streams discoveries live into Lumen's native inline picker, lets you fuzzy-search across commands and descriptions in any order, and pastes the chosen command cleanly onto your prompt.
 - **Prefix-aware `↑` / `↓` history navigation** that filters history to what you have already typed on the current line.
 - **Quick `sudo` toggle (`Alt+S`)** that adds or removes `sudo ` without losing your cursor position.
 - **Alias expansion with dim preview (`Enter` or `Alt+E`)** that expands shell aliases into the full command on `Enter` (so scrollback and `~/.bash_history` record the real command) or in place without executing via `Alt+E`, automatically skips self-wrapping aliases (like `mkdir='mkdir -pv'`), and shows a subtle `→ <expansion>` preview while typing.
@@ -27,8 +27,8 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 | `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of inline ghost autosuggestion (at end of line) |
 | `Alt+N` / `Alt+P` | Cycle next / previous inline fuzzy suggestion |
 | `Ctrl+R` | Native inline fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` repo/dir scope, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
-| `Tab` | Single-step completion (`fzf` picker when multiple candidates match) |
-| `Shift+Tab` | Fuzzy-search all multi-level subcommand combinations for the current command (`fzf`, cached `--help` discovery + built-in catalog) |
+| `Tab` | Single-step completion (native inline fuzzy picker when multiple candidates match) |
+| `Shift+Tab` | Native fuzzy finder over all multi-level subcommand combinations for the current command (cached `--help` discovery + built-in catalog, streamed live) |
 | `↑` / `↓` | Prefix-filtered history navigation |
 | `Alt+S` | Toggle `sudo ` at the start of the line without losing cursor position |
 | `Alt+E` | Expand aliases, dot-paths (`...`), and abbreviations in place without executing |
@@ -83,7 +83,7 @@ highlight = true
 suggest = true
 fuzzy_suggest = true
 frecency = true
-fzf_tab = true
+tab_picker = true
 subcommand_tree = true
 history_search = true
 history_picker = true
@@ -106,7 +106,7 @@ enabled = true
 # G = "| grep"
 ```
 
-Environment variables (`LUMEN_GHOST`, `LUMEN_FUZZY_SUGGEST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_SUBCOMMAND_TREE`, `LUMEN_HISTORY_SEARCH`, `LUMEN_HISTORY_PICKER`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
+Environment variables (`LUMEN_GHOST`, `LUMEN_FUZZY_SUGGEST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_TAB_PICKER`, `LUMEN_SUBCOMMAND_TREE`, `LUMEN_HISTORY_SEARCH`, `LUMEN_HISTORY_PICKER`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
 
 ## License
 

@@ -16,6 +16,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -35,10 +36,9 @@ use crate::suggest::{
     suggest_ghost,
 };
 use crate::tree::{
-    MAX_FANOUT_FOR_DEEP_CRAWL, TreeQuery, cache_file_path, deserialize_tree_cache,
-    extract_picked_command, format_fzf_line, format_fzf_lines, load_all_cached_tree_commands,
-    merge_tree_entries, parse_help_subcommands, parse_tree_line, scope_tree_query,
-    serialize_tree_cache, walk_command_tree_batched,
+    MAX_FANOUT_FOR_DEEP_CRAWL, TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
+    load_all_cached_tree_commands, merge_tree_entries, parse_help_subcommands, parse_tree_line,
+    scope_tree_query, serialize_tree_cache, walk_command_tree_batched,
 };
 
 const BUILTIN_ENABLED: c_int = 0x01;
@@ -101,8 +101,8 @@ struct NullTermDocs([*const c_char; 5]);
 unsafe impl Sync for NullTermDocs {}
 
 static LONG_DOC: NullTermDocs = NullTermDocs([
-    c"Attach native ghost autosuggestions, syntax highlighting, prefix history".as_ptr(),
-    c"search, and fzf Tab completion to GNU Readline.".as_ptr(),
+    c"Attach native ghost autosuggestions, inline fuzzy suggestions, syntax".as_ptr(),
+    c"highlighting, and native fuzzy pickers (Ctrl+R, Tab, Shift+Tab) to Readline.".as_ptr(),
     c"".as_ptr(),
     c"Subcommands: init | reload | status | dedup-history [PATH]".as_ptr(),
     ptr::null(),
@@ -122,7 +122,6 @@ struct Symbols {
     rl_redisplay_function: *mut Option<VoidFn>,
     rl_redisplay: VoidFn,
     rl_forced_update_display: unsafe extern "C" fn() -> c_int,
-    rl_on_new_line: unsafe extern "C" fn() -> c_int,
     rl_line_buffer: *mut *mut c_char,
     rl_point: *mut c_int,
     rl_end: *mut c_int,
@@ -294,7 +293,6 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"rl_forced_update_display",
             unsafe extern "C" fn() -> c_int
         ),
-        rl_on_new_line: sym_fn!(c"rl_on_new_line", unsafe extern "C" fn() -> c_int),
         rl_line_buffer: sym_ptr!(c"rl_line_buffer", *mut c_char),
         rl_point: sym_ptr!(c"rl_point", c_int),
         rl_end: sym_ptr!(c"rl_end", c_int),
@@ -453,8 +451,8 @@ fn cmd_init() -> c_int {
         // Shift+Tab fuzzy-searches the full multi-level subcommand tree for the current command.
         (sym.rl_bind_keyseq)(c"\x1b[Z".as_ptr(), on_subcommand_tree);
         // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
-        // across Tab presses and clobbers fzf's inserted selection on chained Tabs).
-        if cfg.features.fzf_tab {
+        // across Tab presses and clobbers the picker's inserted selection on chained Tabs).
+        if cfg.features.tab_picker {
             (sym.rl_bind_keyseq)(c"\t".as_ptr(), sym.rl_complete);
         }
         // Enter runs configured expansions, clears unaccepted ghost text, and prints optional alias tip.
@@ -510,7 +508,7 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, frecency={}, stats={}, highlight={}, fzf_tab={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -521,7 +519,7 @@ fn cmd_status() -> c_int {
         cfg.features.frecency,
         stats_count,
         cfg.features.highlight,
-        cfg.features.fzf_tab,
+        cfg.features.tab_picker,
         cfg.features.subcommand_tree,
         cfg.features.alias_remind,
         cfg.alias_expand.enabled,
@@ -1322,10 +1320,14 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
             home,
         };
         let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now);
-        let chosen =
-            run_native_picker(&mut picker, cfg.features.highlight.then_some(&env), |cmd| {
+        let chosen = run_native_picker(
+            &mut picker,
+            cfg.features.highlight.then_some(&env),
+            None,
+            |cmd| {
                 delete_history_everywhere(sym, cmd);
-            });
+            },
+        );
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
         prep(1);
@@ -1471,9 +1473,11 @@ fn tty_winsize(fd: c_int) -> (usize, usize) {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_native_picker<F>(
     picker: &mut PickerState,
     env: Option<&dyn HighlightEnv>,
+    incoming: Option<&Receiver<PickerItem>>,
     mut on_delete: F,
 ) -> Option<String>
 where
@@ -1520,11 +1524,52 @@ where
     let mut read_buf = [0u8; 64];
 
     'event_loop: loop {
+        // Drain any newly streamed items from a background discovery channel.
+        if let Some(rx) = incoming
+            && picker.loading
+        {
+            let mut batch = Vec::new();
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => batch.push(item),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        picker.loading = false;
+                        break;
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                picker.push_tree_items(batch);
+            }
+        }
+
         let (cols, rows) = tty_winsize(fd);
         let cur_height = drawer_height.min(rows.saturating_sub(2).max(5));
         let frame = render_picker_frame(picker, cols, cur_height, env);
         if tty.write_all(frame.as_bytes()).is_err() || tty.flush().is_err() {
             break;
+        }
+
+        // While background discovery is still running, poll with a short timeout so streamed
+        // items repaint live; once discovery finishes, block on read.
+        if incoming.is_some() && picker.loading {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&raw mut pfd, 1, 50) };
+            if prc == 0 {
+                continue;
+            }
+            if prc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break 'event_loop;
+            }
         }
 
         let n = loop {
@@ -1570,12 +1615,14 @@ where
     result
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !current_effective_config().features.subcommand_tree || !has_fzf() {
+        let cfg = current_effective_config();
+        if !cfg.features.subcommand_tree {
             return 0;
         }
         let Some((line, _)) = current_buffer(sym) else {
@@ -1586,14 +1633,18 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
             return 0;
         };
 
-        let state_dir = {
+        let (state_dir, path_bins, ls_colors) = {
             let st = state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.stats_path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
+            (
+                st.stats_path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(Path::to_path_buf),
+                st.path_bins.clone(),
+                st.ls_colors.clone(),
+            )
         };
         let cwd = std::env::current_dir().ok();
         let bin_meta = resolve_binary_meta(&query.resolved_cmd);
@@ -1624,7 +1675,7 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
             });
         }
 
-        // If the binary isn't on PATH and there are no built-in/local entries, don't flash fzf.
+        // If the binary isn't on PATH and there are no built-in/local entries, don't open the picker.
         if bin_meta.is_none()
             && merge_tree_entries(
                 Vec::new(),
@@ -1654,19 +1705,26 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
         let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
         deprep();
 
+        let home = shell_var(c"HOME");
+        let env = LiveEnv {
+            sym,
+            path_bins: &path_bins,
+            ls_colors: &ls_colors,
+            home,
+        };
         let chosen = pick_subcommand_tree(
             &query,
             cached_entries,
             bin_meta,
             cache_path.as_deref(),
             cwd.as_deref(),
+            cfg.features.highlight.then_some(&env),
         );
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
         prep(1);
 
-        if let Some(choice) = chosen {
-            let picked = extract_picked_command(&choice);
+        if let Some(picked) = chosen {
             let new_line = format!("{}{} ", query.leading_prefix, picked);
             if let Ok(c_line) = CString::new(new_line.as_str()) {
                 (sym.rl_replace_line)(c_line.as_ptr(), 0);
@@ -1675,42 +1733,62 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 st.last_ghost.clear();
+                st.fuzzy_query.clear();
+                st.fuzzy_matches.clear();
+                st.fuzzy_index = 0;
                 st.prefix_search.reset();
             }
         }
 
-        let _ = (sym.rl_on_new_line)();
         let _ = (sym.rl_forced_update_display)();
         0
     }))
     .unwrap_or(0)
 }
 
+fn tree_entry_to_picker_item(display_cmd: &str, entry: &TreeEntry, rank: usize) -> PickerItem {
+    PickerItem {
+        text: format!("{display_cmd} {}", entry.path),
+        description: entry.description.clone(),
+        recency_rank: rank,
+        timestamp: None,
+        frecency: 0.0,
+        dir_frecency: 0.0,
+        in_current_scope: false,
+        source: ItemSource::SubcommandTree,
+    }
+}
+
 fn pick_subcommand_tree(
     query: &TreeQuery,
-    cached_entries: Option<Vec<crate::tree::TreeEntry>>,
+    cached_entries: Option<Vec<TreeEntry>>,
     bin_meta: Option<(u64, u64)>,
     cache_path: Option<&Path>,
     cwd: Option<&Path>,
+    env: Option<&dyn HighlightEnv>,
 ) -> Option<String> {
     if let Some(cached) = cached_entries {
         let entries = merge_tree_entries(cached, &query.resolved_cmd, &query.alias_args, cwd);
         if entries.is_empty() {
             return None;
         }
-        let lines = format_fzf_lines(&query.display_cmd, &entries);
-        run_fzf_tree_picker(&query.initial_query, |stdin| {
-            for item in &lines {
-                if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
-                    break;
-                }
-            }
-        })
-    } else {
-        run_fzf_tree_picker(&query.initial_query, |stdin| {
-            stream_and_cache_tree(query, bin_meta, cache_path, cwd, stdin);
-        })
+        let items: Vec<PickerItem> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| tree_entry_to_picker_item(&query.display_cmd, e, idx))
+            .collect();
+        let mut picker = PickerState::new_subcommand_tree(items, &query.initial_query, false);
+        return run_native_picker(&mut picker, env, None, |_| {});
     }
+
+    let (tx, rx) = mpsc::channel::<PickerItem>();
+    let mut picker = PickerState::new_subcommand_tree(Vec::new(), &query.initial_query, true);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            stream_and_cache_tree(query, bin_meta, cache_path, cwd, &tx);
+        });
+        run_native_picker(&mut picker, env, Some(&rx), |_| {})
+    })
 }
 
 fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
@@ -1736,11 +1814,11 @@ fn stream_and_cache_tree(
     bin_meta: Option<(u64, u64)>,
     cache_path: Option<&Path>,
     cwd: Option<&Path>,
-    stdin: &mut impl Write,
+    tx: &mpsc::Sender<PickerItem>,
 ) {
-    const STREAM_PAD_WIDTH: usize = 36;
     let mut streamed_paths = HashSet::new();
-    let mut broken_pipe = false;
+    let mut disconnected = false;
+    let mut next_rank = 0usize;
 
     let discovered = if bin_meta.is_some() {
         let mut root_args: Vec<&str> = Vec::with_capacity(1 + query.alias_args.len());
@@ -1756,12 +1834,12 @@ fn stream_and_cache_tree(
             |batch| run_help_batch_parallel(batch, deadline),
             |entry| {
                 streamed_paths.insert(entry.path.clone());
-                let line = format_fzf_line(&query.display_cmd, entry, STREAM_PAD_WIDTH);
-                if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
-                    broken_pipe = true;
+                let item = tree_entry_to_picker_item(&query.display_cmd, entry, next_rank);
+                next_rank += 1;
+                if tx.send(item).is_err() {
+                    disconnected = true;
                     return false;
                 }
-                let _ = stdin.flush();
                 true
             },
         )
@@ -1769,21 +1847,21 @@ fn stream_and_cache_tree(
         Vec::new()
     };
 
-    if !broken_pipe {
+    if !disconnected {
         let fallback = merge_tree_entries(Vec::new(), &query.resolved_cmd, &query.alias_args, cwd);
         for entry in fallback {
             if streamed_paths.insert(entry.path.clone()) {
-                let line = format_fzf_line(&query.display_cmd, &entry, STREAM_PAD_WIDTH);
-                if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\0").is_err() {
+                let item = tree_entry_to_picker_item(&query.display_cmd, &entry, next_rank);
+                next_rank += 1;
+                if tx.send(item).is_err() {
                     break;
                 }
             }
         }
-        let _ = stdin.flush();
     }
 
     // Only persist the cache if the walk completed without early user interruption.
-    if !broken_pipe
+    if !disconnected
         && let Some((mtime, size)) = bin_meta
         && let Some(path) = cache_path
         && let Some(parent) = path.parent()
@@ -1924,59 +2002,6 @@ fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Op
     }
 }
 
-fn run_fzf_tree_picker<F>(initial_query: &str, feed: F) -> Option<String>
-where
-    F: FnOnce(&mut std::process::ChildStdin) + Send,
-{
-    let tty = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
-    let mut cmd = Command::new("fzf");
-    cmd.args([
-        "--read0",
-        "--ansi",
-        "--delimiter=\t",
-        "--with-nth=1,2",
-        "--tiebreak=begin,length,index",
-        "--height=~15",
-        "--layout=reverse",
-        "--cycle",
-        "--exit-0",
-        "--prompt=❯ ",
-    ]);
-    if !initial_query.is_empty() {
-        cmd.arg(format!("--query={initial_query}"));
-    }
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(tty))
-        .spawn()
-        .ok()?;
-
-    let mut out = String::new();
-    std::thread::scope(|scope| {
-        if let Some(mut stdin) = child.stdin.take() {
-            scope.spawn(move || {
-                feed(&mut stdin);
-            });
-        }
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_string(&mut out);
-        }
-    });
-    match child.wait() {
-        Ok(status) if !status.success() => return None,
-        Ok(_) => {}
-        Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
-        Err(_) => return None,
-    }
-    let picked = out.trim_end_matches(['\r', '\n']);
-    (!picked.is_empty()).then(|| picked.to_string())
-}
-
 unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
@@ -2113,11 +2138,7 @@ unsafe extern "C" fn on_display_matches(
         let Some(sym) = symbols() else {
             return;
         };
-        if num_matches < 2
-            || matches.is_null()
-            || !current_effective_config().features.fzf_tab
-            || !has_fzf()
-        {
+        if num_matches < 2 || matches.is_null() || !current_effective_config().features.tab_picker {
             (sym.rl_display_match_list)(matches, num_matches, max_length);
             let _ = (sym.rl_forced_update_display)();
             return;
@@ -2139,7 +2160,7 @@ unsafe extern "C" fn on_display_matches(
             return;
         }
 
-        // Wipe ghost suffix and restore cooked terminal state before fzf opens /dev/tty.
+        // Wipe ghost suffix and restore cooked terminal state before opening our native picker.
         {
             let mut st = state()
                 .lock()
@@ -2157,7 +2178,8 @@ unsafe extern "C" fn on_display_matches(
         let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
         deprep();
 
-        let chosen = run_fzf_picker(&candidates);
+        let mut picker = PickerState::new_completions(candidates);
+        let chosen = run_native_picker(&mut picker, None, None, |_| {});
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
         prep(1);
@@ -2169,68 +2191,12 @@ unsafe extern "C" fn on_display_matches(
             *last_func = None;
         }
 
-        let _ = (sym.rl_on_new_line)();
         let _ = (sym.rl_forced_update_display)();
     }));
 }
 
 unsafe fn ptr_to_str(p: *mut c_char) -> Option<String> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
-}
-
-fn has_fzf() -> bool {
-    state().lock().is_ok_and(|s| s.path_bins.contains("fzf"))
-}
-
-fn run_fzf_picker(candidates: &[String]) -> Option<String> {
-    let tty = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/tty")
-        .ok()?;
-    let mut child = Command::new("fzf")
-        .args([
-            "--read0",
-            "--height=~12",
-            "--layout=reverse",
-            "--cycle",
-            "--no-sort",
-            "--select-1",
-            "--exit-0",
-            "--prompt=❯ ",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(tty))
-        .spawn()
-        .ok()?;
-
-    let mut out = String::new();
-    std::thread::scope(|scope| {
-        if let Some(mut stdin) = child.stdin.take() {
-            scope.spawn(move || {
-                for item in candidates {
-                    if stdin.write_all(item.as_bytes()).is_err() || stdin.write_all(b"\0").is_err()
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-        if let Some(mut stdout) = child.stdout.take() {
-            let _ = stdout.read_to_string(&mut out);
-        }
-    });
-    match child.wait() {
-        Ok(status) if !status.success() => return None,
-        Ok(_) => {}
-        // Bash's SIGCHLD handler can reap fzf before waitpid runs (ECHILD).
-        // fzf only writes to stdout on acceptance (empty on Esc / Ctrl+C).
-        Err(err) if err.raw_os_error() == Some(libc::ECHILD) => {}
-        Err(_) => return None,
-    }
-    let picked = out.trim_end_matches(['\r', '\n']);
-    (!picked.is_empty()).then(|| picked.to_string())
 }
 
 unsafe fn apply_completion_choice(sym: &Symbols, common: &str, choice: &str) {

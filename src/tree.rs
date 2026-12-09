@@ -1,4 +1,4 @@
-//! Multi-level subcommand tree discovery, caching, and `fzf` formatting for `Shift+Tab`.
+//! Multi-level subcommand tree discovery and caching for `Shift+Tab`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +27,7 @@ pub struct TreeQuery {
     pub resolved_cmd: String,
     /// Extra subcommand words already baked into an alias (e.g. `["get"]` for `alias kg='kubectl get'`).
     pub alias_args: Vec<String>,
-    /// Text already typed after the command, passed as `fzf --query`.
+    /// Text already typed after the command, pre-filled into the native tree picker.
     pub initial_query: String,
     /// Whether the raw buffer ended with whitespace (used to scope into a typed subcommand like `aws ec2 `).
     pub trailing_space: bool,
@@ -226,7 +226,7 @@ fn split_command_and_desc(trimmed: &str) -> Option<(&str, &str)> {
 pub const MAX_FANOUT_FOR_DEEP_CRAWL: usize = 60;
 
 /// Walk a CLI's subcommand tree breadth-first in batches (one BFS level at a time), calling
-/// `on_entry` as each new subcommand is discovered so callers can stream directly into `fzf`.
+/// `on_entry` as each new subcommand is discovered so callers can stream directly into the picker.
 /// Returning `false` from `on_entry` stops the walk early (e.g. if the user already picked a match).
 pub fn walk_command_tree_batched<B, E>(
     root_args: &[&str],
@@ -583,45 +583,6 @@ pub fn scope_tree_query(query: &TreeQuery, top_level: &[TreeEntry]) -> Option<Tr
     })
 }
 
-/// Format a single entry into an aligned `fzf --ansi --delimiter=\t` line.
-pub fn format_fzf_line(display_cmd: &str, entry: &TreeEntry, pad_width: usize) -> String {
-    let full = format!("{display_cmd} {}", entry.path);
-    if entry.description.is_empty() {
-        full
-    } else {
-        let pad = pad_width.saturating_sub(full.len()) + 2;
-        format!(
-            "{full}{}\t\x1b[38;5;242m{}\x1b[0m",
-            " ".repeat(pad),
-            entry.description
-        )
-    }
-}
-
-/// Format entries into aligned `fzf --ansi --delimiter=\t` lines.
-pub fn format_fzf_lines(display_cmd: &str, entries: &[TreeEntry]) -> Vec<String> {
-    let max_width = entries
-        .iter()
-        .map(|e| display_cmd.len() + 1 + e.path.len())
-        .max()
-        .unwrap_or(0)
-        .min(44);
-
-    entries
-        .iter()
-        .map(|e| format_fzf_line(display_cmd, e, max_width))
-        .collect()
-}
-
-/// Strip the `\t<description>` column and padding from a line chosen in `fzf`.
-pub fn extract_picked_command(selected: &str) -> String {
-    selected
-        .split_once('\t')
-        .map_or(selected, |(cmd, _)| cmd)
-        .trim_end()
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,29 +836,6 @@ Options:
                 trailing_space: false,
             })
         );
-    }
-
-    #[test]
-    fn formats_fzf_lines_and_extracts_command() {
-        let entries = vec![
-            TreeEntry {
-                path: "reconcile kustomization".into(),
-                description: "Reconcile a Kustomization".into(),
-            },
-            TreeEntry {
-                path: "get all".into(),
-                description: String::new(),
-            },
-        ];
-        let lines = format_fzf_lines("flux", &entries);
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains('\t'));
-        assert!(lines[0].contains("Reconcile a Kustomization"));
-        assert_eq!(
-            extract_picked_command(&lines[0]),
-            "flux reconcile kustomization"
-        );
-        assert_eq!(extract_picked_command(&lines[1]), "flux get all");
     }
 
     #[test]

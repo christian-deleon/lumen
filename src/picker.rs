@@ -15,6 +15,8 @@ use crate::highlight::{HighlightEnv, highlight_line};
 pub enum ItemSource {
     History,
     Catalog,
+    Completions,
+    SubcommandTree,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,8 @@ pub enum PickerKey {
     End,
     Up,
     Down,
+    TabNext,
+    TabPrev,
     PageUp,
     PageDown,
     Enter,
@@ -121,6 +125,7 @@ pub struct PickerState {
     pub now: u64,
     pub selected: usize,
     pub scroll_offset: usize,
+    pub loading: bool,
     pub status_notice: Option<String>,
     filtered: Vec<FilteredEntry>,
 }
@@ -147,6 +152,7 @@ impl PickerState {
             now,
             selected: 0,
             scroll_offset: 0,
+            loading: false,
             status_notice: None,
             filtered: Vec::new(),
         };
@@ -154,10 +160,81 @@ impl PickerState {
         st
     }
 
+    /// Create a picker for `Tab` completion candidates.
+    pub fn new_completions(candidates: Vec<String>) -> Self {
+        let items = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, text)| PickerItem {
+                text,
+                description: String::new(),
+                recency_rank: idx,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::Completions,
+            })
+            .collect();
+        let mut st = Self {
+            history_items: Vec::new(),
+            catalog_items: items,
+            query: String::new(),
+            cursor_byte: 0,
+            sort_mode: SortMode::Recency,
+            scope_mode: ScopeMode::All,
+            source_mode: ItemSource::Completions,
+            scope_label: String::new(),
+            now: 0,
+            selected: 0,
+            scroll_offset: 0,
+            loading: false,
+            status_notice: None,
+            filtered: Vec::new(),
+        };
+        st.refilter();
+        st
+    }
+
+    /// Create a picker for `Shift+Tab` multi-level subcommand trees (supports live streaming via [`Self::push_tree_items`]).
+    pub fn new_subcommand_tree(items: Vec<PickerItem>, initial_query: &str, loading: bool) -> Self {
+        let query = initial_query.to_string();
+        let cursor_byte = query.len();
+        let mut st = Self {
+            history_items: Vec::new(),
+            catalog_items: items,
+            query,
+            cursor_byte,
+            sort_mode: SortMode::Recency,
+            scope_mode: ScopeMode::All,
+            source_mode: ItemSource::SubcommandTree,
+            scope_label: String::new(),
+            now: 0,
+            selected: 0,
+            scroll_offset: 0,
+            loading,
+            status_notice: None,
+            filtered: Vec::new(),
+        };
+        st.refilter();
+        st
+    }
+
+    /// Append newly streamed subcommand-tree items and refilter while preserving the current query.
+    pub fn push_tree_items(&mut self, incoming: Vec<PickerItem>) {
+        if incoming.is_empty() {
+            return;
+        }
+        self.catalog_items.extend(incoming);
+        self.refilter();
+    }
+
     pub fn active_items(&self) -> &[PickerItem] {
         match self.source_mode {
             ItemSource::History => &self.history_items,
-            ItemSource::Catalog => &self.catalog_items,
+            ItemSource::Catalog | ItemSource::Completions | ItemSource::SubcommandTree => {
+                &self.catalog_items
+            }
         }
     }
 
@@ -174,7 +251,9 @@ impl PickerState {
     pub fn refilter(&mut self) {
         let items = match self.source_mode {
             ItemSource::History => &self.history_items,
-            ItemSource::Catalog => &self.catalog_items,
+            ItemSource::Catalog | ItemSource::Completions | ItemSource::SubcommandTree => {
+                &self.catalog_items
+            }
         };
         let has_query = !self.query.trim().is_empty();
         let scope_only =
@@ -225,7 +304,7 @@ impl PickerState {
             let ia = &items[a.item_idx];
             let ib = &items[b.item_idx];
 
-            if source_mode == ItemSource::Catalog {
+            if source_mode != ItemSource::History {
                 return b
                     .fuzzy_score
                     .cmp(&a.fuzzy_score)
@@ -365,6 +444,22 @@ impl PickerState {
                 }
                 PickerAction::Continue
             }
+            PickerKey::TabNext => {
+                if !self.filtered.is_empty() {
+                    self.selected = (self.selected + 1) % self.filtered.len();
+                }
+                PickerAction::Continue
+            }
+            PickerKey::TabPrev => {
+                if !self.filtered.is_empty() {
+                    self.selected = if self.selected == 0 {
+                        self.filtered.len() - 1
+                    } else {
+                        self.selected - 1
+                    };
+                }
+                PickerAction::Continue
+            }
             PickerKey::PageUp => {
                 let step = page_size.max(1);
                 self.selected = self.selected.saturating_sub(step);
@@ -378,10 +473,12 @@ impl PickerState {
                 PickerAction::Continue
             }
             PickerKey::CycleSort => {
-                self.sort_mode = self.sort_mode.next();
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.refilter();
+                if self.source_mode == ItemSource::History {
+                    self.sort_mode = self.sort_mode.next();
+                    self.selected = 0;
+                    self.scroll_offset = 0;
+                    self.refilter();
+                }
                 PickerAction::Continue
             }
             PickerKey::ToggleScope => {
@@ -394,13 +491,21 @@ impl PickerState {
                 PickerAction::Continue
             }
             PickerKey::ToggleSource => {
-                self.source_mode = match self.source_mode {
-                    ItemSource::History => ItemSource::Catalog,
-                    ItemSource::Catalog => ItemSource::History,
-                };
-                self.selected = 0;
-                self.scroll_offset = 0;
-                self.refilter();
+                match self.source_mode {
+                    ItemSource::History => {
+                        self.source_mode = ItemSource::Catalog;
+                        self.selected = 0;
+                        self.scroll_offset = 0;
+                        self.refilter();
+                    }
+                    ItemSource::Catalog => {
+                        self.source_mode = ItemSource::History;
+                        self.selected = 0;
+                        self.scroll_offset = 0;
+                        self.refilter();
+                    }
+                    ItemSource::Completions | ItemSource::SubcommandTree => {}
+                }
                 PickerAction::Continue
             }
             PickerKey::DeleteEntry => {
@@ -442,6 +547,7 @@ pub fn parse_key(buf: &[u8]) -> Option<(PickerKey, usize)> {
     let &first = buf.first()?;
     match first {
         b'\r' => Some((PickerKey::Enter, 1)),
+        b'\t' => Some((PickerKey::TabNext, 1)),
         0x03 | 0x07 => Some((PickerKey::Cancel, 1)), // Ctrl+C, Ctrl+G
         0x7f | 0x08 => Some((PickerKey::Backspace, 1)),
         0x17 => Some((PickerKey::DeleteWord, 1)), // Ctrl+W
@@ -485,6 +591,7 @@ fn parse_escape_seq(buf: &[u8]) -> Option<(PickerKey, usize)> {
                 b'D' => Some((PickerKey::Left, 3)),
                 b'H' => Some((PickerKey::Home, 3)),
                 b'F' => Some((PickerKey::End, 3)),
+                b'Z' => Some((PickerKey::TabPrev, 3)),
                 b'1' if buf.get(3) == Some(&b'~') => Some((PickerKey::Home, 4)),
                 b'3' if buf.get(3) == Some(&b'~') => Some((PickerKey::DeleteEntry, 4)),
                 b'4' if buf.get(3) == Some(&b'~') => Some((PickerKey::End, 4)),
@@ -571,6 +678,8 @@ pub fn render_picker_frame(
     let source_pill = match state.source_mode {
         ItemSource::History => "HIST",
         ItemSource::Catalog => "CATALOG",
+        ItemSource::Completions => "COMPLETE",
+        ItemSource::SubcommandTree => "TREE",
     };
     let sort_pill = if state.source_mode == ItemSource::History {
         format!(" {}", state.sort_mode.label())
@@ -583,12 +692,14 @@ pub fn render_picker_frame(
         } else {
             String::new()
         };
+    let loading_pill = if state.loading { " …" } else { "" };
     let notice_pill = state
         .status_notice
         .as_deref()
         .map_or_else(String::new, |n| format!(" ({n})"));
-    let right_plain =
-        format!("{matched}/{total} [{source_pill}{sort_pill}]{scope_pill}{notice_pill}");
+    let right_plain = format!(
+        "{matched}/{total} [{source_pill}{sort_pill}]{scope_pill}{loading_pill}{notice_pill}"
+    );
     let right_w = display_width(&right_plain);
 
     let max_query_w = width.saturating_sub(prompt_w + right_w + 2);
@@ -611,6 +722,7 @@ pub fn render_picker_frame(
     let hints = match state.source_mode {
         ItemSource::History => "^S sort  ^D dir  ^T catalog  ^X del  ↵ pick  Esc cancel",
         ItemSource::Catalog => "^T history  ↵ pick  Esc cancel",
+        ItemSource::Completions | ItemSource::SubcommandTree => "Tab/↑↓ move  ↵ pick  Esc cancel",
     };
     let hints_trunc = truncate_plain(hints, width.saturating_sub(2));
     let rem = width.saturating_sub(display_width(&hints_trunc) + 2);
@@ -985,5 +1097,75 @@ mod tests {
         assert!(!frame.contains("\x1b[c")); // zero DA1 queries
         assert!(frame.contains("HIST"));
         assert!(frame.contains("1/3"));
+    }
+
+    #[test]
+    fn completions_picker_cycles_with_tab_and_filters() {
+        let mut st = PickerState::new_completions(vec![
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            "README.md".to_string(),
+        ]);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.toml")
+        );
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.lock")
+        );
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("README.md")
+        );
+        // Wraps around cleanly.
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.toml")
+        );
+        st.handle_key(PickerKey::TabPrev, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("README.md")
+        );
+
+        assert_eq!(parse_key(b"\t"), Some((PickerKey::TabNext, 1)));
+        assert_eq!(parse_key(b"\x1b[Z"), Some((PickerKey::TabPrev, 3)));
+    }
+
+    #[test]
+    fn subcommand_tree_picker_accepts_streamed_items_live() {
+        let mut st = PickerState::new_subcommand_tree(Vec::new(), "rec", true);
+        assert_eq!(st.filtered_len(), 0);
+        st.push_tree_items(vec![
+            PickerItem {
+                text: "flux get kustomizations".to_string(),
+                description: "Get kustomizations".to_string(),
+                recency_rank: 0,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::SubcommandTree,
+            },
+            PickerItem {
+                text: "flux reconcile kustomization".to_string(),
+                description: "Reconcile a Kustomization".to_string(),
+                recency_rank: 1,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::SubcommandTree,
+            },
+        ]);
+        st.loading = false;
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("flux reconcile kustomization")
+        );
     }
 }

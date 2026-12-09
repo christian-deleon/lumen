@@ -15,6 +15,7 @@ Lumen runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 9. **Config reload precedence.** `config.toml` (`~/.config/lumen/config.toml`, overridden by `LUMEN_CONFIG`) auto-reloads on mtime change and via `lumen reload`; `LUMEN_*` environment variables always take precedence over file values.
 10. **Confine `unsafe` to `src/ffi.rs`.** Crate-level `unsafe_code = "deny"` stays on; only `src/ffi.rs` carries `#![allow(unsafe_code)]`. Pure logic (`config`, `edit`, `expand`, `highlight`, `history`, `render`, `stats`, `subcommands`, `suggest`, `tree`) must remain 100% safe Rust and unit-testable without a Bash host process.
 11. **Release binary compatibility.** Linux release artifacts must build against a glibc `2.28` baseline (`cargo-zigbuild` targeting `*-unknown-linux-gnu.2.28`) so one prebuilt `lumen-bash.so` loads on Ubuntu 22.04+, AL2023, Debian 12+, and Arch. Both Linux and macOS archives package the shared object as `lumen-bash.so`.
+12. **Native-first — never wrap external interactive tools.** Do not shell out to or wrap external tools (such as `fzf`) for fuzzy finding, pickers, or interactive UI when Lumen can implement them natively in Rust. In-process native implementations eliminate subprocess overhead and external dependencies, share Lumen's fuzzy scorer and syntax highlighter, and give full control over look, feel, and live state.
 
 ## Verification & local install
 

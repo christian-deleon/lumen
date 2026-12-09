@@ -22,7 +22,8 @@ pub struct FeaturesConfig {
     pub suggest: bool,
     pub fuzzy_suggest: bool,
     pub frecency: bool,
-    pub fzf_tab: bool,
+    #[serde(alias = "fzf_tab")]
+    pub tab_picker: bool,
     pub subcommand_tree: bool,
     pub history_search: bool,
     pub history_picker: bool,
@@ -37,7 +38,7 @@ impl Default for FeaturesConfig {
             suggest: true,
             fuzzy_suggest: true,
             frecency: true,
-            fzf_tab: true,
+            tab_picker: true,
             subcommand_tree: true,
             history_search: true,
             history_picker: true,
@@ -140,7 +141,8 @@ where
     apply("LUMEN_GHOST", &mut cfg.features.suggest);
     apply("LUMEN_FUZZY_SUGGEST", &mut cfg.features.fuzzy_suggest);
     apply("LUMEN_FRECENCY", &mut cfg.features.frecency);
-    apply("LUMEN_FZF_TAB", &mut cfg.features.fzf_tab);
+    apply("LUMEN_FZF_TAB", &mut cfg.features.tab_picker);
+    apply("LUMEN_TAB_PICKER", &mut cfg.features.tab_picker);
     apply("LUMEN_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
     apply("LUMEN_HISTORY_SEARCH", &mut cfg.features.history_search);
     apply("LUMEN_HISTORY_PICKER", &mut cfg.features.history_picker);
