@@ -16,18 +16,18 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 
 ## Keybindings
 
-| Key | Action |
-|---|---|
-| `→` / `End` / `Ctrl+F` | Accept full ghost or fuzzy suggestion (at end of line) |
-| `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of ghost suggestion |
-| `Alt+N` / `Alt+P` | Cycle inline fuzzy suggestions |
-| `Ctrl+R` | Fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` scope, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
-| `Tab` | Complete (opens inline fuzzy picker when multiple candidates match) |
-| `Shift+Tab` | Fuzzy subcommand-tree picker for the current command |
-| `↑` / `↓` | Prefix-filtered history navigation |
-| `Alt+S` | Toggle leading `sudo ` |
-| `Alt+E` | Expand aliases, dot-paths, and abbreviations in place |
-| `Enter` | Expand and execute |
+| Key                          | Action                                                                                                    |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `→` / `End` / `Ctrl+F`       | Accept full ghost or fuzzy suggestion (at end of line)                                                    |
+| `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of ghost suggestion                                                                      |
+| `Alt+N` / `Alt+P`            | Cycle inline fuzzy suggestions                                                                            |
+| `Ctrl+R`                     | Fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` scope, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
+| `Tab`                        | Complete (opens inline fuzzy picker when multiple candidates match)                                       |
+| `Shift+Tab`                  | Fuzzy subcommand-tree picker for the current command                                                      |
+| `↑` / `↓`                    | Prefix-filtered history navigation                                                                        |
+| `Alt+S`                      | Toggle leading `sudo `                                                                                    |
+| `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                     |
+| `Enter`                      | Expand and execute                                                                                        |
 
 ## Installation
 

@@ -7,12 +7,14 @@ All notable changes to Lumos are documented in this file.
 Includes all security hardening and opt-in default changes from `0.3.0` (whose CI run was cancelled before publishing).
 
 ### Changed
+
 - **Release notes sourced from `CHANGELOG.md`**: the release workflow now extracts the matching version section directly from `CHANGELOG.md` into the GitHub Release body, and `just release` verifies the section exists before tagging.
 - **Consolidated macOS release builds**: both `aarch64-apple-darwin` and `x86_64-apple-darwin` release archives now build on a single macOS runner to reduce queue contention.
 
 ## [0.3.0] - 2026-12-09
 
 ### Security
+
 - **Terminal & highlight sanitization**: stripped unsafe terminal control sequences (including C1 controls and bidirectional overrides) from rendered ghost text, picker rows, `LS_COLORS`, and parsed `--help` output; fixed UTF-8 backslash span slicing in the lexer.
 - **Shell-quoted path completions & ghost suggestions**: shell-quote filename completions and path suggestions so filenames containing spaces or shell metacharacters cannot inject unintended shell syntax.
 - **Primary-prompt & FFI hardening**: restricted hooks to the primary `PS1` prompt (skipping `PS2`, heredocs, and `read` prompts), masked async signals in background worker threads, freed Readline-allocated buffers with `xfree`, and ensured clean hook detachment.
@@ -21,17 +23,20 @@ Includes all security hardening and opt-in default changes from `0.3.0` (whose C
 - **Supply-chain & installer hardening**: hardened `share/lumos.bash` and `install.sh`, SHA-pinned GitHub Actions with build provenance attestations, added Dependabot config, and updated `SECURITY.md`.
 
 ### Changed
+
 - **`features.auto_probe` now defaults to `false`**: background `--help` probing of typed commands is now opt-in (`features.auto_probe = true` in `~/.config/lumos/config.toml` or `LUMOS_AUTO_PROBE=1`). On-demand `Shift+Tab` subcommand discovery remains enabled by default.
 - **`history.dedup_bash_histfile` now defaults to `false`**: automatic rewriting of `~/.bash_history` is now opt-in (`history.dedup_bash_histfile = true` or `LUMOS_HISTORY_DEDUP_BASH_HISTFILE=1`). `lumos dedup-history` remains available on demand.
 
 ## [0.2.0] - 2026-12-09
 
 ### Performance
+
 - **Async `$PATH` & catalog loading**: moved `$PATH` scanning (with mtime directory caching) and initial catalog loading off the interactive startup path, and switched frecency stats persistence to append-only deltas.
 - **Lower per-keystroke latency**: cached filesystem, config, and history lookups per keystroke, skipped slow-mount probes, and skipped redisplay overlays while keyboard input is pending.
 - **Faster fuzzy matching**: added a zero-allocation pre-filter, reusable scratch buffers, and `O(Q*C)` dynamic-programming scoring.
 
 ### Fixed
+
 - **Terminal resize handling**: delegated `SIGWINCH` redisplay to Readline's native resize handler.
 - **Pending-input & probe safety**: guarded ghost text and finalization while input is pending and moved probe checks off the main thread.
 - **Cached tree headers**: preserved underscores and dots in cached command tree headers.
@@ -41,6 +46,7 @@ Includes all security hardening and opt-in default changes from `0.3.0` (whose C
 Initial public release of **Lumos** — a native Bash 5+ line-editor plugin (`enable -f`) written in Rust.
 
 ### Highlights
+
 - **Ghost & inline fuzzy autosuggestions** ranked by directory-scoped frecency across history, aliases, `$PATH` commands, dynamically discovered `--help` subcommand trees, local `justfile`/`Makefile` recipes, and filesystem paths.
 - **Live syntax highlighting & Omarchy theme sync** (`theme = "auto" | "omarchy" | "ansi"`, `LUMOS_THEME`) following `~/.local/state/omarchy/current/theme/colors.toml` live across dark and light themes, with per-token overrides in `~/.config/lumos/config.toml`.
 - **Native inline fuzzy pickers** (zero subprocesses) for `Ctrl+R` history search, multi-candidate `Tab` completion, and `Shift+Tab` subcommand-tree discovery.

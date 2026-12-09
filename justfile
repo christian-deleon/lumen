@@ -1,19 +1,52 @@
 set quiet
 set shell := ["bash", "-cu"]
 
+prettier_version := "3.10.2"
+
 [private]
 default:
     @just --list --unsorted
 
-# Format all Rust source files
+# Format Rust, Markdown, and YAML files
 [group('dev')]
 fmt:
     cargo fmt --all
+    just fmt-docs
 
-# Run formatting, clippy, and all tests
+# Format Markdown and YAML files with Prettier
+[group('dev')]
+fmt-docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v prettier >/dev/null 2>&1; then
+        prettier --write --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    elif command -v npx >/dev/null 2>&1; then
+        npx --yes "prettier@{{ prettier_version }}" --write --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    else
+        echo "Install prettier or Node.js (npx) to format Markdown and YAML files." >&2
+        exit 1
+    fi
+
+# Check Markdown and YAML formatting with Prettier
+[group('dev')]
+check-docs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v prettier >/dev/null 2>&1; then
+        prettier --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    elif command -v npx >/dev/null 2>&1; then
+        npx --yes "prettier@{{ prettier_version }}" --check --no-error-on-unmatched-pattern "**/*.md" "**/*.{yml,yaml}"
+    else
+        echo "Install prettier or Node.js (npx) to check Markdown and YAML files." >&2
+        exit 1
+    fi
+
+# Run formatting, linting, shellcheck, and all tests
 [group('dev')]
 check:
     cargo fmt --all --check
+    just check-docs
+    shellcheck install.sh share/lumos.bash
     cargo clippy --all-targets --all-features -- -D warnings
     cargo nextest run --all-features
     cargo test --doc
@@ -47,9 +80,9 @@ install-local:
     chmod 644 -- "$share_dir/lumos.bash"
     echo "Installed $lib_dir/lumos.so and $share_dir/lumos.bash"
 
-# Bump version (patch | minor | major | X.Y.Z), run checks, commit, and tag
+# Bump version (patch | minor | major | X.Y.Z), run checks, and commit for a release PR
 [group('release')]
-release bump:
+release-prep bump:
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -88,7 +121,7 @@ release bump:
     fi
 
     if [[ -f CHANGELOG.md ]] && ! grep -qE "^## \[${next}\]" CHANGELOG.md; then
-        echo "CHANGELOG.md is missing a '## [${next}]' section; add release notes before running just release." >&2
+        echo "CHANGELOG.md is missing a '## [${next}]' section; add release notes before running just release-prep." >&2
         exit 1
     fi
 
@@ -102,12 +135,40 @@ release bump:
 
     git add Cargo.toml Cargo.lock README.md CHANGELOG.md
     git commit -m "chore(release): bump version to ${next}"
-    if git config --get user.signingkey >/dev/null 2>&1; then
-        git tag -s "${tag}" -m "${tag}"
-    else
-        git tag -a "${tag}" -m "${tag}"
+    echo "Committed release prep for ${tag}. Push your branch, merge the PR into main, then run: just release-tag"
+
+# Create signed release tag on target ref (default: origin/main) after the release PR merges
+[group('release')]
+release-tag target='origin/main':
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    git fetch origin --tags
+    commit="$(git rev-parse --verify "{{ target }}^{commit}")"
+
+    version="$(git show "${commit}:Cargo.toml" | sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' | head -n1)"
+    if [[ -z "$version" ]]; then
+        echo "Could not read version from {{ target }}:Cargo.toml" >&2
+        exit 1
     fi
-    echo "Created commit and tag ${tag}. Push with: git push --follow-tags, then run: just sync-packaging ${tag}"
+
+    tag="v${version}"
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+        echo "Tag ${tag} already exists." >&2
+        exit 1
+    fi
+
+    if ! git show "${commit}:CHANGELOG.md" | grep -qE "^## \[${version}\]"; then
+        echo "{{ target }}:CHANGELOG.md is missing a '## [${version}]' section." >&2
+        exit 1
+    fi
+
+    if git config --get user.signingkey >/dev/null 2>&1; then
+        git tag -s "${tag}" "${commit}" -m "${tag}"
+    else
+        git tag -a "${tag}" "${commit}" -m "${tag}"
+    fi
+    echo "Created tag ${tag} on {{ target }} (${commit:0:7}). Push with: git push origin ${tag}"
 
 # Sync AUR PKGBUILD and Homebrew formula versions + SHA-256 digests from a published release
 [group('release')]
