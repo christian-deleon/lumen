@@ -105,6 +105,14 @@ pub fn fuzzy_match_inline(query: &str, candidate: &str) -> Option<FuzzyMatch> {
             return None;
         }
 
+        // Reject wild jumps across separators into the middle of another word or skipping
+        // an entire whitespace-separated word inside a single query token.
+        for pair in m.positions.windows(2) {
+            if !gap_is_clean(&cand_chars, &bonuses, pair[0], pair[1]) {
+                return None;
+            }
+        }
+
         total_score += m.score;
         positions.extend(m.positions);
         start_idx = last_pos + 1;
@@ -128,6 +136,29 @@ pub fn fuzzy_match_inline(query: &str, candidate: &str) -> Option<FuzzyMatch> {
         score: total_score,
         positions,
     })
+}
+
+fn gap_is_clean(cand_chars: &[char], bonuses: &[i32], prev: usize, curr: usize) -> bool {
+    if curr <= prev + 1 {
+        return true;
+    }
+    let gap = &cand_chars[prev + 1..curr];
+    if gap.iter().any(|&c| is_separator(c)) && bonuses[curr] < BONUS_CAMEL_CASE {
+        return false;
+    }
+    let mut saw_ws = false;
+    let mut saw_word_after_ws = false;
+    for &ch in gap {
+        if ch.is_whitespace() {
+            if saw_word_after_ws {
+                return false;
+            }
+            saw_ws = true;
+        } else if saw_ws && !is_separator(ch) {
+            saw_word_after_ws = true;
+        }
+    }
+    true
 }
 
 fn count_strong_hits(positions: &[usize], bonuses: &[i32]) -> usize {
@@ -397,5 +428,22 @@ mod tests {
     fn inline_fuzzy_enforces_token_order_for_spaced_queries() {
         assert!(fuzzy_match_inline("ku g sec", "kubectl get secrets").is_some());
         assert!(fuzzy_match_inline("sec ku", "kubectl get secrets").is_none());
+    }
+
+    #[test]
+    fn inline_fuzzy_rejects_mid_word_jumps_across_separators_and_skipped_words() {
+        assert!(
+            fuzzy_match_inline("clocg", "cld mcp remove claude.ai Gmail").is_none(),
+            "must not jump across 'mcp' into mid-word 'o' of 'remove'"
+        );
+        assert!(
+            fuzzy_match_inline("man nice", "mv github/christian-deleon/neofin codecommit/")
+                .is_none(),
+            "must not match 'man' across 'mv github/christian'"
+        );
+        assert!(
+            fuzzy_match_inline("clocg", "cld mcp open claude gmail").is_none(),
+            "single-token query must not skip an entire word ('mcp') in the middle"
+        );
     }
 }

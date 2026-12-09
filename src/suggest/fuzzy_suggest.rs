@@ -1,11 +1,14 @@
 //! Inline fuzzy replacement suggestions across history, persisted stats, catalog, and commands.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::fuzzy::{FuzzyMatch, fuzzy_match_inline};
 use crate::stats::StatsStore;
+use crate::subcommands::{builtin_subcommands, dynamic_local_subcommands};
 
 use super::expand_leading_alias_prefix;
+use super::tiers::resolve_alias_cmd;
 
 /// Inputs for computing ranked inline fuzzy replacement suggestions (e.g. `kugesec` -> `kubectl get secrets`).
 pub struct FuzzySuggestContext<'a> {
@@ -17,6 +20,8 @@ pub struct FuzzySuggestContext<'a> {
     pub commands: &'a HashSet<String>,
     pub aliases: &'a HashMap<String, String>,
     pub catalog: &'a [String],
+    pub cwd: Option<&'a Path>,
+    pub first_word_valid: bool,
     pub limit: usize,
 }
 
@@ -29,11 +34,12 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         return Vec::new();
     }
     let trimmed = ctx.line.trim();
-    if !is_eligible_fuzzy_query(trimmed, ctx.commands) {
+    if !is_eligible_fuzzy_query(trimmed, ctx) {
         return Vec::new();
     }
 
     let expanded_query = expand_leading_alias_prefix(trimmed, ctx.aliases);
+    let required_heads = required_leading_commands(trimmed, expanded_query.as_deref(), ctx);
     let mut seen: HashSet<&str> = HashSet::new();
     let mut scored: Vec<ScoredCandidate<'_>> = Vec::new();
 
@@ -41,6 +47,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         ctx,
         trimmed,
         expanded_query.as_deref(),
+        required_heads,
         &mut seen,
         &mut scored,
     );
@@ -48,6 +55,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         ctx,
         trimmed,
         expanded_query.as_deref(),
+        required_heads,
         &mut seen,
         &mut scored,
     );
@@ -55,6 +63,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         ctx,
         trimmed,
         expanded_query.as_deref(),
+        required_heads,
         &mut seen,
         &mut scored,
     );
@@ -77,7 +86,7 @@ pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
         .collect()
 }
 
-fn is_eligible_fuzzy_query(trimmed: &str, commands: &HashSet<String>) -> bool {
+fn is_eligible_fuzzy_query(trimmed: &str, ctx: &FuzzySuggestContext<'_>) -> bool {
     if trimmed.chars().filter(|c| !c.is_whitespace()).count() < 3 {
         return false;
     }
@@ -88,8 +97,74 @@ fn is_eligible_fuzzy_query(trimmed: &str, commands: &HashSet<String>) -> bool {
     {
         return false;
     }
-    // Don't fuzzy-replace a valid standalone command name the user just finished typing.
-    trimmed.contains(char::is_whitespace) || !commands.contains(trimmed)
+    if is_exact_known_history(trimmed, ctx) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let first_is_valid =
+        ctx.first_word_valid || ctx.commands.contains(first) || ctx.aliases.contains_key(first);
+    match (parts.next(), parts.next()) {
+        // Don't fuzzy-replace a valid standalone command name (including shell functions/builtins).
+        (None, _) => !first_is_valid,
+        // Don't fuzzy-replace a valid `<cmd> <subcommand>` (e.g. `just release` in a repo with `release`).
+        (Some(sub), None) if first_is_valid => !is_valid_subcommand(first, sub, ctx),
+        _ => true,
+    }
+}
+
+fn is_exact_known_history(trimmed: &str, ctx: &FuzzySuggestContext<'_>) -> bool {
+    ctx.history.iter().any(|h| h.trim() == trimmed)
+        || ctx
+            .stats
+            .is_some_and(|s| s.line_score(trimmed, ctx.now).is_some())
+}
+
+fn is_valid_subcommand(cmd: &str, sub: &str, ctx: &FuzzySuggestContext<'_>) -> bool {
+    let resolved = resolve_alias_cmd(cmd, ctx.aliases);
+    if builtin_subcommands(resolved).contains(&sub) {
+        return true;
+    }
+    if let Some(dir) = ctx.cwd
+        && matches!(resolved, "just" | "make")
+        && dynamic_local_subcommands(resolved, dir)
+            .iter()
+            .any(|s| s == sub)
+    {
+        return true;
+    }
+    false
+}
+
+/// When the user typed a multi-word line whose first word is already a valid command (e.g. `man nice`),
+/// require fuzzy candidates to keep that command (or its alias expansion) rather than replacing `man` with `mv`.
+fn required_leading_commands<'a>(
+    trimmed: &'a str,
+    expanded: Option<&'a str>,
+    ctx: &FuzzySuggestContext<'_>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let mut parts = trimmed.split_whitespace();
+    let first = parts.next()?;
+    parts.next()?;
+    let first_is_valid =
+        ctx.first_word_valid || ctx.commands.contains(first) || ctx.aliases.contains_key(first);
+    if !first_is_valid {
+        return None;
+    }
+    let expanded_first = expanded.and_then(|e| e.split_whitespace().next());
+    Some((first, expanded_first))
+}
+
+fn matches_required_head(entry: &str, required: Option<(&str, Option<&str>)>) -> bool {
+    let Some((first, expanded_first)) = required else {
+        return true;
+    };
+    let Some(cand_first) = entry.split_whitespace().next() else {
+        return false;
+    };
+    cand_first == first || expanded_first.is_some_and(|ef| cand_first == ef)
 }
 
 fn best_inline_match(query: &str, expanded: Option<&str>, entry: &str) -> Option<FuzzyMatch> {
@@ -112,12 +187,14 @@ fn collect_history_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
     trimmed: &str,
     expanded: Option<&str>,
+    required_heads: Option<(&str, Option<&str>)>,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
     for (rev_idx, &entry) in ctx.history.iter().rev().enumerate() {
         let entry = entry.trim();
-        if entry.is_empty() || !seen.insert(entry) {
+        if entry.is_empty() || !matches_required_head(entry, required_heads) || !seen.insert(entry)
+        {
             continue;
         }
         if let Some(m) = best_inline_match(trimmed, expanded, entry) {
@@ -147,6 +224,7 @@ fn collect_stats_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
     trimmed: &str,
     expanded: Option<&str>,
+    required_heads: Option<(&str, Option<&str>)>,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -154,7 +232,8 @@ fn collect_stats_candidates<'a>(
         return;
     };
     for (entry, stat) in stats.iter_lines() {
-        if entry.is_empty() || !seen.insert(entry) {
+        if entry.is_empty() || !matches_required_head(entry, required_heads) || !seen.insert(entry)
+        {
             continue;
         }
         if let Some(m) = best_inline_match(trimmed, expanded, entry) {
@@ -169,6 +248,7 @@ fn collect_catalog_candidates<'a>(
     ctx: &FuzzySuggestContext<'a>,
     trimmed: &str,
     expanded: Option<&str>,
+    required_heads: Option<(&str, Option<&str>)>,
     seen: &mut HashSet<&'a str>,
     scored: &mut Vec<ScoredCandidate<'a>>,
 ) {
@@ -178,7 +258,7 @@ fn collect_catalog_candidates<'a>(
         if !ctx.commands.is_empty() && !ctx.commands.contains(root_cmd) {
             continue;
         }
-        if !seen.insert(entry) {
+        if !matches_required_head(entry, required_heads) || !seen.insert(entry) {
             continue;
         }
         if let Some(m) = best_inline_match(trimmed, expanded, entry) {
@@ -234,6 +314,8 @@ mod tests {
             commands: &commands,
             aliases: &empty_aliases,
             catalog: &catalog,
+            cwd: None,
+            first_word_valid: false,
             limit: 5,
         });
         assert_eq!(
@@ -259,6 +341,8 @@ mod tests {
             commands: &commands,
             aliases: &empty_aliases,
             catalog: &catalog,
+            cwd: None,
+            first_word_valid: false,
             limit: 5,
         });
         assert_eq!(
@@ -282,6 +366,8 @@ mod tests {
                 commands: &commands,
                 aliases: &empty_aliases,
                 catalog: &catalog,
+                cwd: None,
+                first_word_valid: false,
                 limit: 5,
             });
             assert!(
@@ -289,5 +375,92 @@ mod tests {
                 "expected empty for '{line}', got {results:?}"
             );
         }
+    }
+
+    #[test]
+    fn suggest_fuzzy_skips_valid_local_just_recipe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(tmp.path().join("justfile"), "release bump:\n    echo hi\n")
+            .expect("write justfile");
+        let commands = HashSet::from(["just".to_string()]);
+        let empty_aliases = HashMap::new();
+        let results = suggest_fuzzy(&FuzzySuggestContext {
+            line: "just release",
+            cursor_byte: "just release".len(),
+            history: &["just charts release-all"],
+            stats: None,
+            now: 1_000_000,
+            commands: &commands,
+            aliases: &empty_aliases,
+            catalog: &[],
+            cwd: Some(tmp.path()),
+            first_word_valid: true,
+            limit: 5,
+        });
+        assert!(results.is_empty(), "expected empty, got {results:?}");
+    }
+
+    #[test]
+    fn suggest_fuzzy_skips_shell_function_and_exact_history_commands() {
+        let commands = HashSet::from(["cld".to_string()]);
+        let empty_aliases = HashMap::new();
+        let by_fn = suggest_fuzzy(&FuzzySuggestContext {
+            line: "clocg",
+            cursor_byte: 5,
+            history: &["cld mcp remove claude.ai Gmail", "cloc --git"],
+            stats: None,
+            now: 1_000_000,
+            commands: &commands,
+            aliases: &empty_aliases,
+            catalog: &[],
+            cwd: None,
+            first_word_valid: true,
+            limit: 5,
+        });
+        assert!(
+            by_fn.is_empty(),
+            "expected empty for shell function, got {by_fn:?}"
+        );
+
+        let by_hist = suggest_fuzzy(&FuzzySuggestContext {
+            line: "clocg",
+            cursor_byte: 5,
+            history: &["clocg", "cloc --git"],
+            stats: None,
+            now: 1_000_000,
+            commands: &commands,
+            aliases: &empty_aliases,
+            catalog: &[],
+            cwd: None,
+            first_word_valid: false,
+            limit: 5,
+        });
+        assert!(
+            by_hist.is_empty(),
+            "expected empty for exact history entry, got {by_hist:?}"
+        );
+    }
+
+    #[test]
+    fn suggest_fuzzy_does_not_replace_valid_leading_command_with_another_command() {
+        let commands = HashSet::from(["man".to_string(), "mv".to_string()]);
+        let empty_aliases = HashMap::new();
+        let results = suggest_fuzzy(&FuzzySuggestContext {
+            line: "man nice",
+            cursor_byte: "man nice".len(),
+            history: &[
+                "mv github/christian-deleon/neofin codecommit/",
+                "manage-nice-things",
+            ],
+            stats: None,
+            now: 1_000_000,
+            commands: &commands,
+            aliases: &empty_aliases,
+            catalog: &[],
+            cwd: None,
+            first_word_valid: true,
+            limit: 5,
+        });
+        assert!(results.is_empty(), "expected empty, got {results:?}");
     }
 }

@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::config::LumenConfig;
@@ -175,6 +175,7 @@ fn compute_display_ghost(
             None
         };
 
+    let cwd = std::env::current_dir().ok();
     let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
         let history = merged_history_lines(sym, st, cfg);
         let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
@@ -183,7 +184,6 @@ fn compute_display_ghost(
             st.stats.seed_from_history(&hist_refs, now);
             st.stats_seeded = true;
         }
-        let cwd = std::env::current_dir().ok();
         suggest_ghost(&SuggestContext {
             line,
             cursor_byte,
@@ -200,8 +200,10 @@ fn compute_display_ghost(
     };
     st.last_ghost = ghost_opt.clone().unwrap_or_default();
 
+    let browsing_history = st.prefix_search.is_showing(line);
     let fuzzy_preview = if preview_opt.is_none()
         && ghost_opt.is_none()
+        && !browsing_history
         && want_ghost
         && cfg.features.fuzzy_suggest
         && at_eol
@@ -210,6 +212,7 @@ fn compute_display_ghost(
             let history = merged_history_lines(sym, st, cfg);
             let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
             let now = now_epoch();
+            let first_word_valid = first_word_is_live_command(sym, st, line);
             st.fuzzy_matches = suggest_fuzzy(&FuzzySuggestContext {
                 line,
                 cursor_byte,
@@ -219,6 +222,8 @@ fn compute_display_ghost(
                 commands: &st.all_commands,
                 aliases: &st.aliases_map,
                 catalog: &st.catalog_paths,
+                cwd: cwd.as_deref(),
+                first_word_valid,
                 limit: 8,
             });
             st.fuzzy_query = line.to_string();
@@ -243,6 +248,18 @@ fn compute_display_ghost(
     };
 
     preview_opt.or(ghost_opt).or(fuzzy_preview)
+}
+
+fn first_word_is_live_command(sym: &Symbols, st: &RuntimeState, line: &str) -> bool {
+    let Some(first) = line.split_whitespace().next() else {
+        return false;
+    };
+    if st.all_commands.contains(first) || st.aliases_map.contains_key(first) {
+        return true;
+    }
+    CString::new(first).is_ok_and(|cword| {
+        sym.has_alias(&cword) || sym.has_function(&cword) || sym.has_builtin(&cword)
+    })
 }
 
 fn active_prompt_text(sym: &Symbols) -> String {

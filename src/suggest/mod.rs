@@ -489,6 +489,8 @@ mod tests {
             commands: &commands,
             aliases: &aliases,
             catalog: &[],
+            cwd: None,
+            first_word_valid: false,
             limit: 5,
         });
         assert_eq!(

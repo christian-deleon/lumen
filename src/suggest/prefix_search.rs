@@ -26,6 +26,14 @@ impl PrefixSearch {
         self.active = None;
     }
 
+    /// Returns `true` when `current_line` is the history entry currently shown by `Up`/`Down`.
+    pub fn is_showing(&self, current_line: &str) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|state| state.index.and_then(|i| state.matches.get(i)))
+            .is_some_and(|entry| entry == current_line)
+    }
+
     /// Step backward (older) through history entries starting with the user's initial line
     /// or its leading alias expansion.
     pub fn step_up_with_aliases(
@@ -122,6 +130,8 @@ mod tests {
             nav.step_up("kubectl ", &history).as_deref(),
             Some("kubectl describe node n1")
         );
+        assert!(nav.is_showing("kubectl describe node n1"));
+        assert!(!nav.is_showing("kubectl describe node n1 --extra"));
         assert_eq!(
             nav.step_up("kubectl describe node n1", &history).as_deref(),
             Some("kubectl logs deploy/api")
@@ -144,6 +154,7 @@ mod tests {
             nav.step_down("kubectl describe node n1").as_deref(),
             Some("kubectl ")
         );
+        assert!(!nav.is_showing("kubectl "));
         assert_eq!(nav.step_down("kubectl "), None);
     }
 
