@@ -74,7 +74,7 @@ jobs:
           chmod 755 "$staging/lumos.so"
           chmod 644 "$staging/lumos.bash" "$staging/LICENSE"
           tar -C "$staging" -czf "lumos-${version}-linux_${{ matrix.arch }}.tar.gz" lumos.so lumos.bash LICENSE
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asset-linux-${{ matrix.arch }}
           path: lumos-*-linux_${{ matrix.arch }}.tar.gz
@@ -107,7 +107,7 @@ jobs:
             tar -C "$staging" -czf "lumos-${version}-darwin_${arch}.tar.gz" lumos.so lumos.bash LICENSE
             rm -rf "$staging"
           done
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asset-darwin
           path: lumos-*-darwin_*.tar.gz
