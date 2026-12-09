@@ -91,5 +91,5 @@ release bump:
 
     git add Cargo.toml Cargo.lock README.md
     git commit -m "chore(release): bump version to ${next}"
-    git tag "${tag}"
-    echo "Created commit and tag ${tag}. Push with: git push origin main ${tag}"
+    git tag -a "${tag}" -m "${tag}"
+    echo "Created commit and annotated tag ${tag}. Push with: git push --follow-tags (or git push origin main ${tag})"
