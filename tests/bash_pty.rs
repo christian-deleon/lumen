@@ -474,3 +474,53 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn sigwinch_resize_redraws_multiline_prompt_in_place_without_extra_lines() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rc = tmp.path().join("bashrc_sigwinch");
+    fs::write(
+        &rc,
+        format!(
+            "PS1=$'\\n\\001\\033[1;36m\\002SIGWINCH_PROMPT>\\001\\033[0m\\002 '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc_sigwinch");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "SIGWINCH_PROMPT>");
+
+    transcript.clear();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+    let ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
+    let tiocswinsz = libc::TIOCSWINSZ as _;
+    assert_eq!(unsafe { libc::ioctl(fd, tiocswinsz, &raw const ws) }, 0);
+    let pgid = i32::try_from(child.id()).expect("child pid fits i32");
+    assert_eq!(unsafe { libc::kill(-pgid, libc::SIGWINCH) }, 0);
+
+    expect_out(&mut master, &mut transcript, "SIGWINCH_PROMPT>");
+    assert!(
+        !transcript.contains('\n'),
+        "SIGWINCH redraw must not emit a newline (duplicating the prompt); got: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

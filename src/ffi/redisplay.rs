@@ -4,6 +4,7 @@
 
 use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::LumosConfig;
 use crate::expand::preview_alias_expand;
@@ -18,9 +19,19 @@ use super::state::{
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
-    RL_STATE_SEARCH, RL_STATE_VIMOTION, Symbols, no_color_enabled, shell_var, symbols,
-    term_is_dumb, term_is_linux,
+    RL_STATE_REDISPLAYING, RL_STATE_SEARCH, RL_STATE_SIGHANDLER, RL_STATE_VIMOTION, Symbols,
+    no_color_enabled, shell_var, symbols, term_is_dumb, term_is_linux,
 };
+
+static IN_SIGWINCH_REDISPLAY: AtomicBool = AtomicBool::new(false);
+
+struct SigwinchGuard;
+
+impl Drop for SigwinchGuard {
+    fn drop(&mut self) {
+        IN_SIGWINCH_REDISPLAY.store(false, Ordering::SeqCst);
+    }
+}
 
 pub(super) fn suppress_ghost_and_redisplay() {
     {
@@ -45,19 +56,45 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         }
         let use_sync = !term_is_linux();
         let outstream = *sym.rl_outstream;
-        if use_sync && !outstream.is_null() {
+        let in_sigwinch = IN_SIGWINCH_REDISPLAY.load(Ordering::SeqCst);
+
+        // Readline's `rl_resize_terminal` skips `_rl_redisplay_after_sigwinch` whenever
+        // `rl_redisplay_function != rl_redisplay`, jumping straight to
+        // `rl_forced_update_display`. Without `_rl_redisplay_after_sigwinch`, Readline
+        // neither clears the current line nor strips multi-line prompt prefixes (such as
+        // Starship's leading newline), duplicating the prompt on every SIGWINCH.
+        if !in_sigwinch
+            && is_sigwinch_redisplay(sym)
+            && let Some(after_sigwinch) = sym.rl_redisplay_after_sigwinch
+        {
+            IN_SIGWINCH_REDISPLAY.store(true, Ordering::SeqCst);
+            let _guard = SigwinchGuard;
+            if use_sync && !outstream.is_null() {
+                let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
+            }
+            after_sigwinch();
+            if !outstream.is_null() {
+                if use_sync {
+                    let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
+                }
+                let _ = libc::fflush(outstream);
+            }
+            return;
+        }
+
+        if use_sync && !in_sigwinch && !outstream.is_null() {
             let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
         }
 
         (sym.rl_redisplay)();
 
-        if should_overpaint(sym)
+        if should_overpaint(sym, in_sigwinch)
             && let Some((line, cursor_byte)) = sym.current_buffer()
         {
             paint_overlay(sym, outstream, &line, cursor_byte);
         }
 
-        if !outstream.is_null() {
+        if !outstream.is_null() && !in_sigwinch {
             if use_sync {
                 let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
             }
@@ -66,7 +103,16 @@ pub(super) unsafe extern "C" fn on_redisplay() {
     }));
 }
 
-unsafe fn should_overpaint(sym: &Symbols) -> bool {
+unsafe fn is_sigwinch_redisplay(sym: &Symbols) -> bool {
+    let rl_state = unsafe { *sym.rl_readline_state };
+    if (rl_state & RL_STATE_SIGHANDLER) == 0 || (rl_state & RL_STATE_REDISPLAYING) != 0 {
+        return false;
+    }
+    sym.rl_handling_signal
+        .is_none_or(|ptr| unsafe { *ptr } == libc::SIGWINCH)
+}
+
+unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
     let special_mask = RL_STATE_ISEARCH
         | RL_STATE_NSEARCH
         | RL_STATE_SEARCH
@@ -82,7 +128,15 @@ unsafe fn should_overpaint(sym: &Symbols) -> bool {
     let disp_ptr = unsafe { *sym.rl_display_prompt };
     let custom_prompt = !prompt_ptr.is_null()
         && !disp_ptr.is_null()
-        && unsafe { CStr::from_ptr(prompt_ptr) != CStr::from_ptr(disp_ptr) };
+        && unsafe {
+            let prompt = CStr::from_ptr(prompt_ptr).to_bytes();
+            let disp = CStr::from_ptr(disp_ptr).to_bytes();
+            if in_sigwinch {
+                prompt != disp && !prompt.ends_with(disp)
+            } else {
+                prompt != disp
+            }
+        };
     !custom_prompt
 }
 

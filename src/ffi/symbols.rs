@@ -15,7 +15,9 @@ pub(super) const RL_STATE_ISEARCH: libc::c_ulong = 0x0000_0080;
 pub(super) const RL_STATE_NSEARCH: libc::c_ulong = 0x0000_0100;
 pub(super) const RL_STATE_SEARCH: libc::c_ulong = 0x0000_0200;
 pub(super) const RL_STATE_NUMERICARG: libc::c_ulong = 0x0000_0400;
+pub(super) const RL_STATE_SIGHANDLER: libc::c_ulong = 0x0000_8000;
 pub(super) const RL_STATE_VIMOTION: libc::c_ulong = 0x0010_0000;
+pub(super) const RL_STATE_REDISPLAYING: libc::c_ulong = 0x0100_0000;
 pub(super) const RL_STATE_READSTR: libc::c_ulong = 0x1000_0000;
 
 #[repr(C)]
@@ -40,6 +42,8 @@ pub(super) type DisplayMatchesFn = unsafe extern "C" fn(*mut *mut c_char, c_int,
 pub(super) struct Symbols {
     pub(super) rl_redisplay_function: *mut Option<VoidFn>,
     pub(super) rl_redisplay: VoidFn,
+    pub(super) rl_redisplay_after_sigwinch: Option<VoidFn>,
+    pub(super) rl_handling_signal: Option<*mut c_int>,
     pub(super) rl_library_version: Option<*mut *const c_char>,
     pub(super) rl_forced_update_display: unsafe extern "C" fn() -> c_int,
     pub(super) rl_line_buffer: *mut *mut c_char,
@@ -125,6 +129,10 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
     Some(Symbols {
         rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
         rl_redisplay: sym_fn!(c"rl_redisplay", VoidFn),
+        rl_redisplay_after_sigwinch: opt_sym_fn!(c"_rl_redisplay_after_sigwinch", VoidFn),
+        rl_handling_signal: unsafe {
+            lookup(c"_rl_handling_signal").map(<*mut c_void>::cast::<c_int>)
+        },
         rl_library_version: unsafe {
             lookup(c"rl_library_version").map(<*mut c_void>::cast::<*const c_char>)
         },
