@@ -53,8 +53,10 @@ release bump:
     #!/usr/bin/env bash
     set -euo pipefail
 
-    if ! git diff --quiet || ! git diff --cached --quiet; then
-        echo "Working tree has uncommitted changes; commit or stash first." >&2
+    dirty="$(git diff --name-only | grep -vx 'CHANGELOG.md' || true)"
+    staged="$(git diff --cached --name-only | grep -vx 'CHANGELOG.md' || true)"
+    if [[ -n "$dirty" || -n "$staged" ]]; then
+        echo "Working tree has uncommitted changes outside CHANGELOG.md; commit or stash first." >&2
         exit 1
     fi
 
@@ -85,6 +87,11 @@ release bump:
         exit 1
     fi
 
+    if [[ -f CHANGELOG.md ]] && ! grep -qE "^## \[${next}\]" CHANGELOG.md; then
+        echo "CHANGELOG.md is missing a '## [${next}]' section; add release notes before running just release." >&2
+        exit 1
+    fi
+
     echo "Bumping ${current} -> ${next}"
     sed -i.bak -E "s/^version = \"${current}\"/version = \"${next}\"/" Cargo.toml
     rm -f Cargo.toml.bak
@@ -93,7 +100,7 @@ release bump:
 
     just check
 
-    git add Cargo.toml Cargo.lock README.md
+    git add Cargo.toml Cargo.lock README.md CHANGELOG.md
     git commit -m "chore(release): bump version to ${next}"
     if git config --get user.signingkey >/dev/null 2>&1; then
         git tag -s "${tag}" -m "${tag}"
