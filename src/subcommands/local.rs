@@ -1,7 +1,10 @@
 //! Fast filesystem-only discovery of local `justfile` recipes and `Makefile` targets.
 
-use std::fs;
 use std::path::Path;
+
+use crate::config::read_bounded_regular_file;
+
+const MAX_LOCAL_BUILD_FILE_BYTES: u64 = 512 * 1024;
 
 /// Discover dynamic local targets for `just` (from `justfile`/`Justfile`) or `make`
 /// (from `Makefile`/`makefile`) in `cwd`. Fast filesystem-only read, no subprocesses.
@@ -17,7 +20,7 @@ fn discover_just_recipes(cwd: &Path) -> Vec<String> {
     const NAMES: [&str; 4] = ["justfile", "Justfile", ".justfile", ".Justfile"];
     let Some(content) = NAMES
         .iter()
-        .find_map(|name| fs::read_to_string(cwd.join(name)).ok())
+        .find_map(|name| read_bounded_regular_file(&cwd.join(name), MAX_LOCAL_BUILD_FILE_BYTES))
     else {
         return Vec::new();
     };
@@ -66,7 +69,7 @@ fn discover_make_targets(cwd: &Path) -> Vec<String> {
     const NAMES: [&str; 3] = ["Makefile", "makefile", "GNUmakefile"];
     let Some(content) = NAMES
         .iter()
-        .find_map(|name| fs::read_to_string(cwd.join(name)).ok())
+        .find_map(|name| read_bounded_regular_file(&cwd.join(name), MAX_LOCAL_BUILD_FILE_BYTES))
     else {
         return Vec::new();
     };
@@ -143,5 +146,28 @@ test: build
 	$(CC) -c $<
 ";
         assert_eq!(parse_make_targets(makefile), vec!["build", "test"]);
+    }
+
+    #[test]
+    fn dynamic_local_subcommands_skips_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("Makefile");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        let dir_path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let targets = dynamic_local_subcommands("make", &dir_path);
+            let _ = tx.send(targets);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_millis(500));
+        assert_eq!(
+            result.expect("must not block on FIFO Makefile"),
+            Vec::<String>::new()
+        );
     }
 }

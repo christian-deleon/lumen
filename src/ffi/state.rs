@@ -12,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::{
     ColorsConfig, LumosConfig, ThemeMode, apply_env_overrides, default_config_path,
     default_omarchy_theme_path, load_config_file, parse_omarchy_colors_with_mode,
+    read_bounded_regular_file,
 };
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
 use crate::history::HistoryStore;
@@ -235,7 +236,7 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
     if force || theme_path != st.omarchy_theme_path || theme_mtime != st.omarchy_theme_mtime {
         let parsed = theme_path
             .as_deref()
-            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|p| read_bounded_regular_file(p, 1024 * 1024))
             .and_then(|raw| parse_omarchy_colors_with_mode(&raw));
         if let Some((palette, mode)) = parsed {
             st.omarchy_palette = Some(palette);

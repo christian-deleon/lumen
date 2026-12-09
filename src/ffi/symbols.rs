@@ -273,12 +273,10 @@ pub(super) fn pin_self_dso() {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-#[allow(dead_code)]
 pub(super) fn is_effective_root() -> bool {
     effective_uid() == 0
 }
@@ -332,7 +330,6 @@ where
 
 /// Configure a probe child process to run with an unblocked signal mask in its own detached
 /// session/process group (no `/dev/tty` access, killable as a group).
-#[allow(dead_code)]
 pub(super) fn configure_isolated_probe_command(cmd: &mut Command) {
     unsafe {
         cmd.pre_exec(|| {
@@ -345,7 +342,6 @@ pub(super) fn configure_isolated_probe_command(cmd: &mut Command) {
     }
 }
 
-#[allow(dead_code)]
 pub(super) fn kill_process_group(pgid: u32) {
     if let Ok(pid) = libc::pid_t::try_from(pgid)
         && pid > 0

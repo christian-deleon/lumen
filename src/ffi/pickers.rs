@@ -22,14 +22,14 @@ use crate::tree::{
 };
 
 use super::help_probe::{
-    is_windows_interop_binary, resolve_binary_meta, stream_and_cache_tree,
+    is_windows_interop_binary, resolve_path_binary, stream_and_cache_tree,
     tree_entry_to_picker_item,
 };
 use super::state::{
     LiveEnv, RuntimeState, current_effective_config, is_attached, lock_state, refresh_caches,
     refresh_catalog_cache,
 };
-use super::symbols::{Symbols, shell_var, symbols, with_blocked_async_signals};
+use super::symbols::{Symbols, is_effective_root, shell_var, symbols, with_blocked_async_signals};
 use super::tty::{run_native_picker, with_cooked_tty};
 
 pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
@@ -304,11 +304,18 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
             )
         };
         let cwd = std::env::current_dir().ok();
-        let bin_meta = resolve_binary_meta(&initial_query.resolved_cmd);
+        let resolved_bin = if is_effective_root() {
+            None
+        } else {
+            resolve_path_binary(&initial_query.resolved_cmd)
+        };
+        let bin_meta = resolved_bin
+            .as_ref()
+            .map(|(_, mtime, size)| (*mtime, *size));
         let (query, cache_path, cached_entries) =
             resolve_scoped_tree_cache(initial_query, state_dir.as_deref(), bin_meta);
 
-        if bin_meta.is_none()
+        if resolved_bin.is_none()
             && merge_tree_entries(
                 Vec::new(),
                 &query.resolved_cmd,
@@ -337,7 +344,7 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
             pick_subcommand_tree(
                 &query,
                 cached_entries,
-                bin_meta,
+                resolved_bin.as_ref(),
                 cache_path.as_deref(),
                 cwd.as_deref(),
                 cfg.features.highlight.then_some(&env),
@@ -394,7 +401,7 @@ fn resolve_scoped_tree_cache(
 fn pick_subcommand_tree(
     query: &TreeQuery,
     cached_entries: Option<Vec<TreeEntry>>,
-    bin_meta: Option<(u64, u64)>,
+    resolved_bin: Option<&(PathBuf, u64, u64)>,
     cache_path: Option<&Path>,
     cwd: Option<&Path>,
     env: Option<&dyn HighlightEnv>,
@@ -419,7 +426,7 @@ fn pick_subcommand_tree(
     std::thread::scope(|scope| {
         with_blocked_async_signals(|| {
             scope.spawn(move || {
-                stream_and_cache_tree(query, bin_meta, cache_path, cwd, &tx);
+                stream_and_cache_tree(query, resolved_bin, cache_path, cwd, &tx);
             });
         });
         run_native_picker(&mut picker, env, colors, Some(&rx), |_| {})

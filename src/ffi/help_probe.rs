@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +18,12 @@ use crate::tree::{
     serialize_tree_cache_with_cmd, walk_command_tree_batched,
 };
 
-use super::symbols::shell_var;
+use super::symbols::{
+    configure_isolated_probe_command, effective_uid, kill_process_group, shell_var,
+    spawn_masked_thread, with_blocked_async_signals,
+};
+
+const MAX_HELP_OUTPUT_BYTES: u64 = 256 * 1024;
 
 static BACKGROUND_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TREE_CACHE_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -66,11 +72,17 @@ fn resolve_path_binary_in(cmd: &str, path_var: &str) -> Option<(PathBuf, u64, u6
     if cmd.is_empty() || cmd.contains('/') || is_windows_interop_binary(cmd) {
         return None;
     }
-    let candidate = std::env::split_paths(path_var)
-        .filter(|dir| !is_slow_path_dir(dir))
-        .map(|dir| dir.join(cmd))
-        .find(|p| p.is_file())?;
-    let meta = fs::metadata(&candidate).ok()?;
+    let (candidate, meta) = std::env::split_paths(path_var)
+        .filter(|dir| dir.is_absolute() && !is_slow_path_dir(dir))
+        .filter(|dir| {
+            fs::metadata(dir).is_ok_and(|m| m.is_dir() && (m.permissions().mode() & 0o002) == 0)
+        })
+        .find_map(|dir| {
+            let p = dir.join(cmd);
+            let meta = fs::metadata(&p).ok()?;
+            let mode = meta.permissions().mode();
+            (meta.is_file() && (mode & 0o111) != 0 && (mode & 0o002) == 0).then_some((p, meta))
+        })?;
     let mtime = meta
         .modified()
         .ok()
@@ -79,32 +91,22 @@ fn resolve_path_binary_in(cmd: &str, path_var: &str) -> Option<(PathBuf, u64, u6
     Some((candidate, mtime, meta.len()))
 }
 
-fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
+pub(super) fn resolve_path_binary(cmd: &str) -> Option<(PathBuf, u64, u64)> {
     let path_var = shell_var(c"PATH")?;
     resolve_path_binary_in(cmd, &path_var)
 }
 
-pub(super) fn resolve_binary_meta(cmd: &str) -> Option<(u64, u64)> {
-    let (_, mtime, size) = resolve_path_binary(cmd)?;
-    Some((mtime, size))
-}
-
-/// Only background-probe compiled binaries (ELF/Mach-O) or executables in system-managed
-/// directories so custom user scripts in `~/bin` or `~/.local/bin` are never auto-executed.
+/// Only background-probe compiled binaries (ELF/Mach-O) owned by root or the current user and
+/// not world-writable, so custom shell scripts or untrusted files are never auto-executed.
 fn is_safe_background_probe_binary(path: &Path) -> bool {
-    if let Some(parent) = path.parent().and_then(Path::to_str)
-        && matches!(
-            parent,
-            "/usr/bin"
-                | "/bin"
-                | "/usr/sbin"
-                | "/sbin"
-                | "/usr/local/bin"
-                | "/opt/homebrew/bin"
-                | "/usr/share/omarchy/bin"
-        )
-    {
-        return true;
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let mode = meta.permissions().mode();
+    let uid = meta.uid();
+    let euid = effective_uid();
+    if !meta.is_file() || (mode & 0o111) == 0 || (mode & 0o002) != 0 || (uid != 0 && uid != euid) {
+        return false;
     }
     let Ok(mut file) = fs::File::open(path) else {
         return false;
@@ -144,50 +146,47 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, path_raw: &str, state_dir:
     let cmd_owned = cmd.to_string();
     let path_owned = path_raw.to_string();
     let cache_path = cache_file_path(state_dir, cmd, &[]);
-    let spawned = std::thread::Builder::new()
-        .name("lumos-probe".to_string())
-        .spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
-                }
+    let spawned = spawn_masked_thread("lumos-probe", move || {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
             }
-            let _guard = ActiveGuard;
+        }
+        let _guard = ActiveGuard;
 
-            let Some((bin_path, mtime, size)) = resolve_path_binary_in(&cmd_owned, &path_owned)
-            else {
-                return;
-            };
-            if !is_safe_background_probe_binary(&bin_path) {
-                return;
-            }
-            if let Ok(raw) = fs::read_to_string(&cache_path)
-                && deserialize_tree_cache(&raw, mtime, size).is_some()
-            {
-                return;
-            }
+        let Some((bin_path, mtime, size)) = resolve_path_binary_in(&cmd_owned, &path_owned) else {
+            return;
+        };
+        if !is_safe_background_probe_binary(&bin_path) {
+            return;
+        }
+        if let Ok(raw) = fs::read_to_string(&cache_path)
+            && deserialize_tree_cache(&raw, mtime, size).is_some()
+        {
+            return;
+        }
 
-            let deadline = Instant::now() + Duration::from_millis(1200);
-            let discovered = walk_command_tree_batched(
-                &[cmd_owned.as_str()],
-                2,
-                16,
-                |batch| run_help_batch_parallel(batch, deadline),
-                |_| true,
-            );
-            if let Some(parent) = cache_path.parent()
-                && fs::create_dir_all(parent).is_ok()
-            {
-                let payload = serialize_tree_cache_with_cmd(&cmd_owned, mtime, size, &discovered);
-                let tmp = unique_tmp_cache_path(&cache_path);
-                if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
-                    TREE_CACHE_DIRTY.store(true, Ordering::Release);
-                } else {
-                    let _ = fs::remove_file(&tmp);
-                }
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let discovered = walk_command_tree_batched(
+            &[cmd_owned.as_str()],
+            2,
+            16,
+            |batch| run_help_batch_parallel(&bin_path, batch, deadline),
+            |_| true,
+        );
+        if let Some(parent) = cache_path.parent()
+            && fs::create_dir_all(parent).is_ok()
+        {
+            let payload = serialize_tree_cache_with_cmd(&cmd_owned, mtime, size, &discovered);
+            let tmp = unique_tmp_cache_path(&cache_path);
+            if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
+                TREE_CACHE_DIRTY.store(true, Ordering::Release);
+            } else {
+                let _ = fs::remove_file(&tmp);
             }
-        });
+        }
+    });
     if spawned.is_err() {
         BACKGROUND_PROBE_ACTIVE.store(false, Ordering::Release);
         return false;
@@ -197,7 +196,7 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, path_raw: &str, state_dir:
 
 pub(super) fn stream_and_cache_tree(
     query: &TreeQuery,
-    bin_meta: Option<(u64, u64)>,
+    resolved_bin: Option<&(PathBuf, u64, u64)>,
     cache_path: Option<&Path>,
     cwd: Option<&Path>,
     tx: &mpsc::Sender<PickerItem>,
@@ -206,7 +205,7 @@ pub(super) fn stream_and_cache_tree(
     let mut disconnected = false;
     let mut next_rank = 0usize;
 
-    let discovered = if bin_meta.is_some() {
+    let discovered = if let Some((bin_path, _, _)) = resolved_bin {
         let mut root_args: Vec<&str> = Vec::with_capacity(1 + query.alias_args.len());
         root_args.push(query.resolved_cmd.as_str());
         for arg in &query.alias_args {
@@ -217,7 +216,7 @@ pub(super) fn stream_and_cache_tree(
             &root_args,
             3,
             45,
-            |batch| run_help_batch_parallel(batch, deadline),
+            |batch| run_help_batch_parallel(bin_path, batch, deadline),
             |entry| {
                 streamed_paths.insert(entry.path.clone());
                 let item = tree_entry_to_picker_item(&query.display_cmd, entry, next_rank);
@@ -248,7 +247,7 @@ pub(super) fn stream_and_cache_tree(
 
     // Only persist the cache if the walk completed without early user interruption.
     if !disconnected
-        && let Some((mtime, size)) = bin_meta
+        && let Some((_, mtime, size)) = resolved_bin
         && let Some(path) = cache_path
         && let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_ok()
@@ -258,7 +257,7 @@ pub(super) fn stream_and_cache_tree(
             root_cmd.push(' ');
             root_cmd.push_str(arg);
         }
-        let payload = serialize_tree_cache_with_cmd(&root_cmd, mtime, size, &discovered);
+        let payload = serialize_tree_cache_with_cmd(&root_cmd, *mtime, *size, &discovered);
         let tmp = unique_tmp_cache_path(path);
         if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, path).is_ok() {
             TREE_CACHE_DIRTY.store(true, Ordering::Release);
@@ -268,14 +267,18 @@ pub(super) fn stream_and_cache_tree(
     }
 }
 
-fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Option<String>> {
+fn run_help_batch_parallel(
+    bin_path: &Path,
+    batch: &[Vec<String>],
+    deadline: Instant,
+) -> Vec<Option<String>> {
     const MAX_WORKERS: usize = 6;
     if batch.is_empty() || Instant::now() >= deadline {
         return vec![None; batch.len()];
     }
     if batch.len() == 1 {
         let refs: Vec<&str> = batch[0].iter().map(String::as_str).collect();
-        return vec![run_help_probe(&refs, deadline)];
+        return vec![run_help_probe(bin_path, &refs, deadline)];
     }
 
     let mut results = Vec::with_capacity(batch.len());
@@ -285,15 +288,17 @@ fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Opti
             break;
         }
         let chunk_out: Vec<Option<String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|args| {
-                    scope.spawn(move || {
-                        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                        run_help_probe(&refs, deadline)
+            let handles: Vec<_> = with_blocked_async_signals(|| {
+                chunk
+                    .iter()
+                    .map(|args| {
+                        scope.spawn(move || {
+                            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                            run_help_probe(bin_path, &refs, deadline)
+                        })
                     })
-                })
-                .collect();
+                    .collect()
+            });
             handles
                 .into_iter()
                 .map(|h| h.join().ok().flatten())
@@ -304,8 +309,8 @@ fn run_help_batch_parallel(batch: &[Vec<String>], deadline: Instant) -> Vec<Opti
     results
 }
 
-fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
-    let first = run_help_once(args, "--help", overall_deadline);
+fn run_help_probe(bin_path: &Path, args: &[&str], overall_deadline: Instant) -> Option<String> {
+    let first = run_help_once(bin_path, args, "--help", overall_deadline);
     if let Some(ref text) = first
         && !parse_help_subcommands(text).is_empty()
     {
@@ -317,7 +322,7 @@ fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
         && let Some(ref text) = first
         && help_output_advertises_help_subcommand(cmd, text)
     {
-        let fallback = run_help_once(args, "help", overall_deadline);
+        let fallback = run_help_once(bin_path, args, "help", overall_deadline);
         if fallback
             .as_deref()
             .is_some_and(|t| !parse_help_subcommands(t).is_empty())
@@ -328,11 +333,27 @@ fn run_help_probe(args: &[&str], overall_deadline: Instant) -> Option<String> {
     first
 }
 
-fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Option<String> {
-    let (cmd, rest) = args.split_first()?;
-    let mut child = Command::new(cmd)
-        .args(rest)
+fn spawn_bounded_pipe_reader<R: Read + Send + 'static>(pipe: R) -> mpsc::Receiver<String> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _ = spawn_masked_thread("lumos-probe-io", move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.take(MAX_HELP_OUTPUT_BYTES).read_to_end(&mut bytes);
+        let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    rx
+}
+
+fn run_help_once(
+    bin_path: &Path,
+    args: &[&str],
+    help_arg: &str,
+    overall_deadline: Instant,
+) -> Option<String> {
+    let (_, rest) = args.split_first()?;
+    let mut cmd = Command::new(bin_path);
+    cmd.args(rest)
         .arg(help_arg)
+        .current_dir("/")
         .env("NO_COLOR", "1")
         .env("CLICOLOR", "0")
         .env("PAGER", "cat")
@@ -341,51 +362,35 @@ fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Op
         .env("GIT_PAGER", "cat")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    configure_isolated_probe_command(&mut cmd);
 
+    let mut child = cmd.spawn().ok()?;
+    let pgid = child.id();
     let per_call_deadline = (Instant::now() + Duration::from_millis(800)).min(overall_deadline);
-    let mut stdout_buf = String::new();
-    let mut stderr_buf = String::new();
 
-    std::thread::scope(|scope| {
-        let out_handle = child.stdout.take().map(|mut s| {
-            scope.spawn(move || {
-                let mut buf = String::new();
-                let _ = s.read_to_string(&mut buf);
-                buf
-            })
-        });
-        let err_handle = child.stderr.take().map(|mut s| {
-            scope.spawn(move || {
-                let mut buf = String::new();
-                let _ = s.read_to_string(&mut buf);
-                buf
-            })
-        });
+    let out_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
+    let err_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
 
-        // Exited, reaped by Bash's SIGCHLD handler (ECHILD), or wait error all exit the loop.
-        while let Ok(None) = child.try_wait() {
-            if Instant::now() >= per_call_deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    // Exited, reaped by Bash's SIGCHLD handler (ECHILD), or wait error all exit the loop.
+    while let Ok(None) = child.try_wait() {
+        if Instant::now() >= per_call_deadline {
+            kill_process_group(pgid);
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
         }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Always terminate any lingering grandchildren in the probe's detached session/process group.
+    kill_process_group(pgid);
 
-        if let Some(h) = out_handle
-            && let Ok(s) = h.join()
-        {
-            stdout_buf = s;
-        }
-        if let Some(h) = err_handle
-            && let Ok(s) = h.join()
-        {
-            stderr_buf = s;
-        }
-    });
+    let stdout_buf = out_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(100)).ok())
+        .unwrap_or_default();
+    let stderr_buf = err_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(100)).ok())
+        .unwrap_or_default();
 
     if !stdout_buf.trim().is_empty() {
         Some(stdout_buf)
@@ -393,5 +398,63 @@ fn run_help_once(args: &[&str], help_arg: &str, overall_deadline: Instant) -> Op
         Some(stderr_buf)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn resolve_path_binary_rejects_relative_world_writable_and_non_executable_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let safe_dir = dir.path().join("safe_bin");
+        let ww_dir = dir.path().join("ww_bin");
+        fs::create_dir_all(&safe_dir).expect("mkdir safe");
+        fs::create_dir_all(&ww_dir).expect("mkdir ww");
+        fs::set_permissions(&safe_dir, fs::Permissions::from_mode(0o755)).expect("chmod safe");
+        fs::set_permissions(&ww_dir, fs::Permissions::from_mode(0o777)).expect("chmod ww");
+
+        let non_exec = safe_dir.join("decoy_elf");
+        fs::write(&non_exec, b"\x7fELF0000").expect("write non_exec");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let ww_exec = ww_dir.join("ww_tool");
+        fs::write(&ww_exec, b"\x7fELF0000").expect("write ww_exec");
+        fs::set_permissions(&ww_exec, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let good_exec = safe_dir.join("good_tool");
+        fs::write(&good_exec, b"\x7fELF0000").expect("write good_exec");
+        fs::set_permissions(&good_exec, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+
+        let path_var = format!(".:{}:{}", ww_dir.display(), safe_dir.display());
+        assert!(resolve_path_binary_in("decoy_elf", &path_var).is_none());
+        assert!(resolve_path_binary_in("ww_tool", &path_var).is_none());
+        assert_eq!(
+            resolve_path_binary_in("good_tool", &path_var).map(|(p, _, _)| p),
+            Some(good_exec)
+        );
+    }
+
+    #[test]
+    fn safe_background_probe_requires_owned_non_world_writable_compiled_binary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let script = dir.path().join("script_tool");
+        fs::write(&script, b"#!/bin/sh\necho hi\n").expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+        assert!(!is_safe_background_probe_binary(&script));
+
+        let ww_elf = dir.path().join("ww_elf");
+        fs::write(&ww_elf, b"\x7fELF0000").expect("write ww_elf");
+        fs::set_permissions(&ww_elf, fs::Permissions::from_mode(0o777)).expect("chmod ww_elf");
+        assert!(!is_safe_background_probe_binary(&ww_elf));
+
+        let good_elf = dir.path().join("good_elf");
+        fs::write(&good_elf, b"\x7fELF0000").expect("write good_elf");
+        fs::set_permissions(&good_elf, fs::Permissions::from_mode(0o755)).expect("chmod good_elf");
+        assert!(is_safe_background_probe_binary(&good_elf));
     }
 }

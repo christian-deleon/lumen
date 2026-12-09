@@ -60,7 +60,7 @@ impl Default for HistoryConfig {
             scrub_secrets: true,
             drop_not_found: true,
             expand_historical: true,
-            dedup_bash_histfile: true,
+            dedup_bash_histfile: false,
             ignore: Vec::new(),
         }
     }
@@ -361,6 +361,7 @@ pub struct FeaturesConfig {
     #[serde(alias = "fzf_tab")]
     pub tab_picker: bool,
     pub subcommand_tree: bool,
+    pub auto_probe: bool,
     pub history_search: bool,
     pub history_picker: bool,
     pub sudo_toggle: bool,
@@ -376,6 +377,7 @@ impl Default for FeaturesConfig {
             frecency: true,
             tab_picker: true,
             subcommand_tree: true,
+            auto_probe: false,
             history_search: true,
             history_picker: true,
             sudo_toggle: true,
@@ -441,12 +443,41 @@ pub fn parse_config(raw: &str) -> LumosConfig {
     toml::from_str(raw).unwrap_or_default()
 }
 
+const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Read a UTF-8 regular file up to `max_bytes` without blocking on FIFOs or device nodes.
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NONBLOCK);
+
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    let read = file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (read as u64) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// Load config from `path` if present and valid; otherwise return defaults.
 pub fn load_config_file(path: Option<&Path>) -> LumosConfig {
     let Some(path) = path else {
         return LumosConfig::default();
     };
-    let Ok(raw) = std::fs::read_to_string(path) else {
+    let Some(raw) = read_bounded_regular_file(path, MAX_CONFIG_FILE_BYTES) else {
         return LumosConfig::default();
     };
     parse_config(&raw)
@@ -660,6 +691,7 @@ where
     apply("LUMOS_FZF_TAB", &mut cfg.features.tab_picker);
     apply("LUMOS_TAB_PICKER", &mut cfg.features.tab_picker);
     apply("LUMOS_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
+    apply("LUMOS_AUTO_PROBE", &mut cfg.features.auto_probe);
     apply("LUMOS_HISTORY_SEARCH", &mut cfg.features.history_search);
     apply("LUMOS_HISTORY_PICKER", &mut cfg.features.history_picker);
     apply("LUMOS_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
@@ -679,6 +711,10 @@ where
     apply(
         "LUMOS_HISTORY_EXPAND_HISTORICAL",
         &mut cfg.history.expand_historical,
+    );
+    apply(
+        "LUMOS_HISTORY_DEDUP_BASH_HISTFILE",
+        &mut cfg.history.dedup_bash_histfile,
     );
 }
 
@@ -878,5 +914,32 @@ bright_magenta = "#bb9af7"
             cfg.colors.picker_selection_bg.as_deref(),
             Some("48;2;41;46;66")
         );
+    }
+
+    #[test]
+    fn dedup_bash_histfile_defaults_off_and_env_override_enables_it() {
+        let mut cfg = LumosConfig::default();
+        assert!(!cfg.history.dedup_bash_histfile);
+        assert!(!cfg.features.auto_probe);
+
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LUMOS_HISTORY_DEDUP_BASH_HISTFILE", "1"),
+            ("LUMOS_AUTO_PROBE", "1"),
+        ]);
+        apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.history.dedup_bash_histfile);
+        assert!(cfg.features.auto_probe);
+    }
+
+    #[test]
+    fn load_config_file_rejects_oversized_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("huge.toml");
+        let huge = format!(
+            "[features]\nhighlight = false\n# {}\n",
+            "a".repeat(1024 * 1024 + 64)
+        );
+        std::fs::write(&path, huge).expect("write huge");
+        assert_eq!(load_config_file(Some(&path)), LumosConfig::default());
     }
 }

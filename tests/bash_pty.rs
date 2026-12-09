@@ -733,3 +733,102 @@ fn read_e_heredocs_multiline_strings_and_unload_are_isolated_from_lumos() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn auto_probe_is_disabled_by_default_and_shift_tab_survives_flood_and_grandchild() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+
+    let true_bin = Path::new("/usr/bin/true");
+    let canary_cmd = if true_bin.exists() {
+        let dst = bin_dir.join("lumos_probe_canary");
+        fs::copy(true_bin, &dst).expect("copy true");
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod canary");
+        Some("lumos_probe_canary")
+    } else {
+        None
+    };
+
+    let flood_cli = bin_dir.join("lumos_flood_cli");
+    fs::write(
+        &flood_cli,
+        "#!/bin/sh\n(sleep 30) &\nhead -c 1048576 /dev/zero | tr '\\0' 'A'\n",
+    )
+    .expect("write flood_cli");
+    fs::set_permissions(&flood_cli, fs::Permissions::from_mode(0o755)).expect("chmod flood_cli");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "export PATH=\"{}:$PATH\"\nexport PS1='LUMOS_PROMPT$ '\nenable -f '{}' lumos\nlumos init\n",
+            bin_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, &home);
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT$ ");
+    // Allow initial background PATH scan to populate `path_bins`.
+    std::thread::sleep(Duration::from_millis(250));
+    master.write_all(b"\r").expect("refresh prompt");
+    expect_out(&mut master, &mut transcript, "LUMOS_PROMPT$ ");
+
+    // 1. Typing `<cmd> ` with default config must NOT background-probe or write a tree cache file.
+    if let Some(cmd) = canary_cmd {
+        master
+            .write_all(format!("{cmd} ").as_bytes())
+            .expect("type canary");
+        std::thread::sleep(Duration::from_millis(500));
+        master.write_all(b"\x15").expect("ctrl-u");
+        std::thread::sleep(Duration::from_millis(100));
+        let tree_cache = home
+            .join(".local")
+            .join("state")
+            .join("lumos")
+            .join("trees")
+            .join(format!("{cmd}.tsv"));
+        assert!(
+            !tree_cache.exists(),
+            "auto_probe must be off by default; unexpected cache file at {}",
+            tree_cache.display()
+        );
+    }
+
+    // 2. Shift+Tab on a hostile CLI that floods stdout and spawns a grandchild holding stdout open
+    // must terminate promptly without hanging the shell.
+    let start = Instant::now();
+    master.write_all(b"lumos_flood_cli ").expect("type flood");
+    std::thread::sleep(Duration::from_millis(100));
+    master.write_all(b"\x1b[Z").expect("shift-tab");
+    std::thread::sleep(Duration::from_millis(1200));
+    master.write_all(b"\x1b").expect("esc");
+    std::thread::sleep(Duration::from_millis(150));
+    master
+        .write_all(b"\x15echo ALIVE_AFTER_FLOOD\r")
+        .expect("echo alive");
+    expect_out(&mut master, &mut transcript, "ALIVE_AFTER_FLOOD");
+    assert!(
+        start.elapsed() < Duration::from_secs(6),
+        "Shift+Tab flood + grandchild hung too long: {:?}",
+        start.elapsed()
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
