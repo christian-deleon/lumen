@@ -99,6 +99,7 @@ lumos init                    # Attach Readline hooks and keybindings (idempoten
 lumos reload                  # Reload config.toml and active theme immediately
 lumos status                  # Print version, config path, and active feature state
 lumos doctor                  # Print Bash/Readline/TERM/theme/hook diagnostics
+lumos config <default|diff|sync>  # Inspect defaults, see unset options, or sync commented keys
 lumos import-history [PATH]   # Import & expand entries from HISTFILE (or PATH)
 lumos dedup-history [PATH]    # Deduplicate HISTFILE (defaults to $HISTFILE or ~/.bash_history)
 ```

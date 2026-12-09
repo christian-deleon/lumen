@@ -934,3 +934,107 @@ fn lumos_bash_loader_refuses_world_writable_shared_object() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn lumos_config_default_diff_sync_and_doctor_hint() {
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let dotfiles = tmp.path().join("dotfiles");
+    let cfg_dir = home.join(".config").join("lumos");
+    fs::create_dir_all(&dotfiles).expect("mkdir dotfiles");
+    fs::create_dir_all(&cfg_dir).expect("mkdir cfg_dir");
+
+    let real_cfg = dotfiles.join("config.toml");
+    fs::write(&real_cfg, "[features]\nhighlight = true\n").expect("write real config");
+    let link_cfg = cfg_dir.join("config.toml");
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).expect("symlink config");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "export PS1='CFG_PROMPT$ '\nenable -f '{}' lumos\nlumos init\n",
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, &home);
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    // 1. `lumos doctor` should report missing config options.
+    transcript.clear();
+    master.write_all(b"lumos doctor\r").expect("doctor");
+    expect_out(&mut master, &mut transcript, "config_updates:");
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    // 2. `lumos config default` should print commented reference options.
+    transcript.clear();
+    master
+        .write_all(b"lumos config default\r")
+        .expect("config default");
+    expect_out(&mut master, &mut transcript, "# auto_probe = false");
+    expect_out(
+        &mut master,
+        &mut transcript,
+        "# dedup_bash_histfile = false",
+    );
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    // 3. `lumos config diff` should list missing options.
+    transcript.clear();
+    master
+        .write_all(b"lumos config diff\r")
+        .expect("config diff");
+    expect_out(&mut master, &mut transcript, "auto_probe = false");
+    expect_out(&mut master, &mut transcript, "dedup_bash_histfile = false");
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    // 4. `lumos config sync` should update the symlink target while keeping the symlink intact.
+    transcript.clear();
+    master
+        .write_all(b"lumos config sync\r")
+        .expect("config sync");
+    expect_out(&mut master, &mut transcript, "added ");
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    assert!(
+        fs::symlink_metadata(&link_cfg)
+            .expect("lstat")
+            .file_type()
+            .is_symlink(),
+        "config symlink must stay a symlink after `lumos config sync`"
+    );
+    let synced_disk = fs::read_to_string(&real_cfg).expect("read real config");
+    assert!(synced_disk.contains("highlight = true"));
+    assert!(synced_disk.contains("# auto_probe = false"));
+    assert!(synced_disk.contains("# dedup_bash_histfile = false"));
+
+    // 5. Re-running `diff`, `sync`, and `doctor` should report up-to-date with no hint.
+    transcript.clear();
+    master
+        .write_all(b"lumos config diff && lumos config sync\r")
+        .expect("re-run diff/sync");
+    expect_out(&mut master, &mut transcript, "config is up to date");
+    expect_out(&mut master, &mut transcript, "config is already up to date");
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+
+    transcript.clear();
+    master.write_all(b"lumos doctor\r").expect("doctor after");
+    expect_out(&mut master, &mut transcript, "stats_store:");
+    expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
+    assert!(
+        !transcript.contains("config_updates:"),
+        "doctor should not warn about missing config options after sync: {transcript:?}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

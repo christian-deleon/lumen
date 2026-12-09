@@ -1,5 +1,7 @@
 //! TOML configuration file loader with environment-variable overrides.
 
+pub mod schema;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
