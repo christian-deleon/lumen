@@ -1,12 +1,9 @@
-<p align="center">
+<div align="center">
   <img src="assets/logo.svg" alt="Lumos" width="320">
-</p>
+  <p><strong>Native autosuggestions, live syntax highlighting, and fuzzy pickers for Bash</strong></p>
+</div>
 
-# Lumos
-
-A native Bash 5+ line-editor plugin (`enable -f`) written in Rust that brings Fish/Zsh ergonomics to stock GNU Readline—sub-0.05 ms redraws, zero external dependencies, and zero terminal probing.
-
-Because Lumos runs in-process alongside GNU Readline instead of replacing it, your existing `inputrc`, Emacs/Vi bindings, bracketed paste, prompt, and `complete` functions keep working unchanged.
+Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fast redraws, zero external dependencies, and zero terminal probing. Because it runs in-process alongside GNU Readline instead of replacing it, your existing `inputrc`, Emacs/Vi bindings, bracketed paste, prompt, and `complete` functions keep working unchanged.
 
 ## Features
 
