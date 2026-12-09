@@ -1,0 +1,25 @@
+name: Feature Request
+description: Propose a new feature, environment integration, or workflow improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What shell workflow feels rough or missing today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should it work? Include keybindings, config keys, or examples if relevant.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment context (optional)
+      placeholder: "e.g. Omarchy / Ubuntu / macOS, terminal emulator, prompt, etc."

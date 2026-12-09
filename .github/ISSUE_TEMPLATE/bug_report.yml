@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a crash, rendering glitch, keybinding issue, or unexpected behavior in Lumen.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly, including what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Ideally using a minimal shell (`bash --noprofile --norc`) or exact keystrokes.
+      placeholder: |
+        1. Type `...`
+        2. Press `Tab` / `Ctrl+R` / `Enter`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `lumen doctor` and `lumen status`
+      description: Paste the output of `lumen doctor` and `lumen status` from the affected shell.
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: os_terminal
+    attributes:
+      label: OS, distro, and terminal emulator
+      placeholder: "e.g. Omarchy (Arch Linux), foot / Ghostty, tmux 3.5a, Starship"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: editing_mode
+    attributes:
+      label: Readline editing mode
+      options:
+        - Emacs (default)
+        - Vi (`set -o vi` / `editing-mode vi`)
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant `~/.config/lumen/config.toml` or `~/.inputrc` (optional)
+      description: Redact any private aliases or paths.
+      render: toml
