@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
+use crate::config::ColorsConfig;
 use crate::fuzzy::fuzzy_match;
 use crate::highlight::{HighlightEnv, highlight_line};
 
@@ -653,6 +654,7 @@ pub fn render_picker_frame(
     cols: usize,
     drawer_height: usize,
     env: Option<&dyn HighlightEnv>,
+    colors: Option<&ColorsConfig>,
 ) -> String {
     let width = cols.max(20);
     let height = drawer_height.max(5);
@@ -783,7 +785,7 @@ pub fn render_picker_frame(
         if !item.description.is_empty() && avail > 20 {
             let cmd_budget = (avail / 2).max(16).min(avail);
             let rendered_cmd =
-                render_styled_command(&single_line, &pos_set, cmd_budget, is_sel, env);
+                render_styled_command(&single_line, &pos_set, cmd_budget, is_sel, env, colors);
             out.push_str(&rendered_cmd.0);
             let cmd_w = rendered_cmd.1;
             let desc_budget = avail.saturating_sub(cmd_w + 2);
@@ -792,7 +794,8 @@ pub fn render_picker_frame(
                 out.push_str(&truncate_plain(&item.description, desc_budget));
             }
         } else {
-            let rendered_cmd = render_styled_command(&single_line, &pos_set, avail, is_sel, env);
+            let rendered_cmd =
+                render_styled_command(&single_line, &pos_set, avail, is_sel, env, colors);
             out.push_str(&rendered_cmd.0);
         }
 
@@ -833,6 +836,7 @@ fn render_styled_command(
     max_cols: usize,
     selected: bool,
     env: Option<&dyn HighlightEnv>,
+    colors: Option<&ColorsConfig>,
 ) -> (String, usize) {
     if max_cols == 0 {
         return (String::new(), 0);
@@ -863,7 +867,7 @@ fn render_styled_command(
         let sgr = spans
             .get(span_idx)
             .filter(|s| s.range.start <= byte_idx && byte_idx < s.range.end)
-            .and_then(|s| s.style.sgr());
+            .and_then(|s| s.style.sgr_with(colors));
 
         if match_positions.contains(&char_idx) {
             if selected {
@@ -1090,7 +1094,7 @@ mod tests {
             "lumen".to_string(),
             1_000_010,
         );
-        let frame = render_picker_frame(&mut st, 80, 10, None);
+        let frame = render_picker_frame(&mut st, 80, 10, None, None);
         assert!(frame.starts_with("\x1b[?2026h"));
         assert!(frame.ends_with("\x1b[?2026l"));
         assert!(!frame.contains("\x1b[6n")); // zero CPR queries

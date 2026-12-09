@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
+use crate::config::ColorsConfig;
 use crate::highlight::Span;
 
 pub struct FrameParams<'a> {
@@ -12,6 +13,7 @@ pub struct FrameParams<'a> {
     pub cursor_byte: usize,
     pub spans: &'a [Span],
     pub ghost: Option<&'a str>,
+    pub colors: Option<&'a ColorsConfig>,
 }
 
 /// Visible column width of the last line of a Readline prompt (skipping `\x01..\x02`
@@ -120,7 +122,7 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
         out.push_str(params.line);
     } else {
         for span in params.spans {
-            let want = span.style.sgr();
+            let want = span.style.sgr_with(params.colors);
             if want != active_sgr {
                 match want {
                     Some(code) => {
@@ -140,9 +142,13 @@ pub fn compose_frame(params: &FrameParams<'_>) -> Option<String> {
     }
 
     if !ghost_rendered.is_empty() {
-        out.push_str("\x1b[0;38;5;242m");
+        let ghost_sgr = params
+            .colors
+            .and_then(|c| c.ghost.as_deref())
+            .unwrap_or("38;5;242");
+        let _ = write!(out, "\x1b[0;{ghost_sgr}m");
         out.push_str(&ghost_rendered);
-        active_sgr = Some("38;5;242");
+        active_sgr = Some(ghost_sgr);
     }
 
     if active_sgr.is_some() {
@@ -230,6 +236,7 @@ mod tests {
             cursor_byte: line.len(),
             spans: &spans,
             ghost: Some("nodes -o wide"),
+            colors: None,
         })
         .expect("frame");
 
@@ -259,6 +266,7 @@ mod tests {
             cursor_byte: 5,
             spans: &spans,
             ghost: None,
+            colors: None,
         })
         .expect("frame");
 
@@ -281,8 +289,35 @@ mod tests {
                 cursor_byte: 8,
                 spans: &spans,
                 ghost: None,
+                colors: None,
             }),
             None
         );
+    }
+
+    #[test]
+    fn compose_frame_applies_custom_color_palette_overrides() {
+        let colors = ColorsConfig {
+            command: Some("38;2;137;180;250".to_string()),
+            ghost: Some("38;5;245".to_string()),
+            ..ColorsConfig::default()
+        };
+        let line = "git";
+        let spans = [Span {
+            range: 0..3,
+            style: Style::ValidCommand,
+        }];
+        let frame = compose_frame(&FrameParams {
+            prompt_cols: 2,
+            screen_width: 40,
+            line,
+            cursor_byte: 3,
+            spans: &spans,
+            ghost: Some(" status"),
+            colors: Some(&colors),
+        })
+        .expect("frame");
+        assert!(frame.contains("\x1b[0;38;2;137;180;250mgit"));
+        assert!(frame.contains("\x1b[0;38;5;245m status"));
     }
 }

@@ -20,17 +20,22 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::{LumenConfig, apply_env_overrides, default_config_path, load_config_file};
+use crate::config::{
+    ColorsConfig, LumenConfig, apply_env_overrides, default_config_path, load_config_file,
+};
 use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::expand::{expand_line, preview_alias_expand};
-use crate::highlight::{HighlightEnv, LsColors, highlight_line};
+use crate::highlight::{CommandKind, HighlightEnv, LsColors, highlight_line};
 use crate::history::{dedup_history_file, delete_history_entry_file};
 use crate::picker::{
     ItemSource, PickerAction, PickerItem, PickerState, parse_key, render_picker_frame,
 };
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
 use crate::stats::{StatsStore, default_stats_path, now_epoch, resolve_scope, scope_label};
-use crate::subcommands::builtin_command_paths;
+use crate::subcommands::{
+    builtin_command_paths, builtin_nested_subcommands, builtin_subcommands,
+    dynamic_local_subcommands,
+};
 use crate::suggest::{
     FuzzySuggestContext, PrefixSearch, SuggestContext, next_suggestion_word, suggest_fuzzy,
     suggest_ghost,
@@ -653,14 +658,21 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
 struct LiveEnv<'a> {
     sym: &'a Symbols,
     path_bins: &'a HashSet<String>,
+    aliases: &'a HashMap<String, String>,
     ls_colors: &'a LsColors,
+    stats: Option<&'a StatsStore>,
+    cwd: Option<&'a Path>,
     home: Option<String>,
 }
 
 impl HighlightEnv for LiveEnv<'_> {
     fn is_valid_command(&self, word: &str) -> bool {
+        self.classify_command(word) != CommandKind::Invalid
+    }
+
+    fn classify_command(&self, word: &str) -> CommandKind {
         if word.is_empty() {
-            return false;
+            return CommandKind::Invalid;
         }
         if word.contains('/') {
             let expanded = if let Some(rest) = word.strip_prefix("~/")
@@ -672,21 +684,70 @@ impl HighlightEnv for LiveEnv<'_> {
             };
             if let Ok(meta) = fs::metadata(&expanded) {
                 use std::os::unix::fs::PermissionsExt;
-                return meta.is_file() && (meta.permissions().mode() & 0o111 != 0);
+                if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                    return CommandKind::External;
+                }
             }
-            return false;
+            return CommandKind::Invalid;
+        }
+        if self.aliases.contains_key(word) {
+            return CommandKind::Alias;
+        }
+        if let Ok(cword) = CString::new(word) {
+            unsafe {
+                if !(self.sym.find_alias)(cword.as_ptr()).is_null() {
+                    return CommandKind::Alias;
+                }
+                if !(self.sym.find_function)(cword.as_ptr()).is_null() {
+                    return CommandKind::Function;
+                }
+                if !(self.sym.find_shell_builtin)(cword.as_ptr()).is_null() {
+                    return CommandKind::Builtin;
+                }
+            }
         }
         if self.path_bins.contains(word) {
+            return CommandKind::External;
+        }
+        CommandKind::Invalid
+    }
+
+    fn resolve_alias(&self, word: &str) -> Option<&str> {
+        self.aliases.get(word).map(String::as_str)
+    }
+
+    fn is_subcommand(&self, resolved_cmd: &str, word: &str) -> bool {
+        if builtin_subcommands(resolved_cmd).contains(&word) {
             return true;
         }
-        let Ok(cword) = CString::new(word) else {
-            return false;
-        };
-        unsafe {
-            !(self.sym.find_shell_builtin)(cword.as_ptr()).is_null()
-                || !(self.sym.find_function)(cword.as_ptr()).is_null()
-                || !(self.sym.find_alias)(cword.as_ptr()).is_null()
+        if let Some(dir) = self.cwd
+            && matches!(resolved_cmd, "just" | "make")
+            && dynamic_local_subcommands(resolved_cmd, dir)
+                .iter()
+                .any(|s| s == word)
+        {
+            return true;
         }
+        if let Some(stats) = self.stats
+            && stats.learned_subcommands(resolved_cmd).contains(&word)
+        {
+            return true;
+        }
+        false
+    }
+
+    fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
+        if builtin_nested_subcommands(resolved_cmd, sub).contains(&word) {
+            return true;
+        }
+        if let Some(stats) = self.stats
+            && stats
+                .learned_nested_subcommands(resolved_cmd, sub)
+                .contains(&word)
+        {
+            return true;
+        }
+        false
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {
@@ -885,11 +946,15 @@ unsafe extern "C" fn on_redisplay() {
             let prev_had_ghost = st.last_had_display_ghost;
             st.last_had_display_ghost = display_ghost.is_some();
 
+            let cwd = std::env::current_dir().ok();
             let spans = if want_hl {
                 let env = LiveEnv {
                     sym,
                     path_bins: &st.path_bins,
+                    aliases: &st.aliases_map,
                     ls_colors: &st.ls_colors,
+                    stats: want_frecency.then_some(&st.stats),
+                    cwd: cwd.as_deref(),
                     home,
                 };
                 highlight_line(&line, Some(cursor_byte), &env)
@@ -920,6 +985,7 @@ unsafe extern "C" fn on_redisplay() {
                     cursor_byte,
                     spans: &spans,
                     ghost: display_ghost.as_deref(),
+                    colors: Some(&cfg.colors),
                 })
                 && !outstream.is_null()
             {
@@ -1198,7 +1264,7 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
         let label = scope_label(&scope).to_string();
 
         let raw_history = collect_history_with_timestamps(sym);
-        let (history_items, catalog_items, path_bins, ls_colors) = {
+        let (history_items, catalog_items, path_bins, aliases_map, ls_colors) = {
             let mut st = state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1290,6 +1356,7 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
                 hist_items,
                 cat_items,
                 st.path_bins.clone(),
+                st.aliases_map.clone(),
                 st.ls_colors.clone(),
             )
         };
@@ -1316,13 +1383,17 @@ unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
         let env = LiveEnv {
             sym,
             path_bins: &path_bins,
+            aliases: &aliases_map,
             ls_colors: &ls_colors,
+            stats: None,
+            cwd: cwd.as_deref(),
             home,
         };
         let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now);
         let chosen = run_native_picker(
             &mut picker,
             cfg.features.highlight.then_some(&env),
+            Some(&cfg.colors),
             None,
             |cmd| {
                 delete_history_everywhere(sym, cmd);
@@ -1477,6 +1548,7 @@ fn tty_winsize(fd: c_int) -> (usize, usize) {
 fn run_native_picker<F>(
     picker: &mut PickerState,
     env: Option<&dyn HighlightEnv>,
+    colors: Option<&ColorsConfig>,
     incoming: Option<&Receiver<PickerItem>>,
     mut on_delete: F,
 ) -> Option<String>
@@ -1546,7 +1618,7 @@ where
 
         let (cols, rows) = tty_winsize(fd);
         let cur_height = drawer_height.min(rows.saturating_sub(2).max(5));
-        let frame = render_picker_frame(picker, cols, cur_height, env);
+        let frame = render_picker_frame(picker, cols, cur_height, env, colors);
         if tty.write_all(frame.as_bytes()).is_err() || tty.flush().is_err() {
             break;
         }
@@ -1709,7 +1781,10 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
         let env = LiveEnv {
             sym,
             path_bins: &path_bins,
+            aliases: &live_aliases,
             ls_colors: &ls_colors,
+            stats: None,
+            cwd: cwd.as_deref(),
             home,
         };
         let chosen = pick_subcommand_tree(
@@ -1719,6 +1794,7 @@ unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
             cache_path.as_deref(),
             cwd.as_deref(),
             cfg.features.highlight.then_some(&env),
+            Some(&cfg.colors),
         );
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
@@ -1766,6 +1842,7 @@ fn pick_subcommand_tree(
     cache_path: Option<&Path>,
     cwd: Option<&Path>,
     env: Option<&dyn HighlightEnv>,
+    colors: Option<&ColorsConfig>,
 ) -> Option<String> {
     if let Some(cached) = cached_entries {
         let entries = merge_tree_entries(cached, &query.resolved_cmd, &query.alias_args, cwd);
@@ -1778,7 +1855,7 @@ fn pick_subcommand_tree(
             .map(|(idx, e)| tree_entry_to_picker_item(&query.display_cmd, e, idx))
             .collect();
         let mut picker = PickerState::new_subcommand_tree(items, &query.initial_query, false);
-        return run_native_picker(&mut picker, env, None, |_| {});
+        return run_native_picker(&mut picker, env, colors, None, |_| {});
     }
 
     let (tx, rx) = mpsc::channel::<PickerItem>();
@@ -1787,7 +1864,7 @@ fn pick_subcommand_tree(
         scope.spawn(move || {
             stream_and_cache_tree(query, bin_meta, cache_path, cwd, &tx);
         });
-        run_native_picker(&mut picker, env, Some(&rx), |_| {})
+        run_native_picker(&mut picker, env, colors, Some(&rx), |_| {})
     })
 }
 
@@ -2179,7 +2256,7 @@ unsafe extern "C" fn on_display_matches(
         deprep();
 
         let mut picker = PickerState::new_completions(candidates);
-        let chosen = run_native_picker(&mut picker, None, None, |_| {});
+        let chosen = run_native_picker(&mut picker, None, None, None, |_| {});
 
         let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
         prep(1);
