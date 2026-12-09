@@ -106,6 +106,73 @@ pub fn dedup_history_file(path: &Path, histignore: &str, force: bool) -> io::Res
     Ok(true)
 }
 
+/// Remove every occurrence of `target` (ignoring trailing spaces/tabs) and its preceding
+/// `#<epoch>` timestamp line from raw `.bash_history` text.
+pub fn delete_history_entry_text(content: &str, target: &str) -> String {
+    let needle = target.trim_end_matches([' ', '\t']);
+    if needle.is_empty() {
+        return content.to_string();
+    }
+    let mut entries: Vec<(Option<&str>, &str)> = Vec::new();
+    let mut pending_ts: Option<&str> = None;
+
+    for line in content.lines() {
+        if is_timestamp_line(line) {
+            pending_ts = Some(line);
+        } else {
+            entries.push((pending_ts.take(), line));
+        }
+    }
+
+    let mut out = String::with_capacity(content.len());
+    for (ts, cmd) in entries {
+        if cmd.trim_end_matches([' ', '\t']) == needle {
+            continue;
+        }
+        if let Some(t) = ts {
+            out.push_str(t);
+            out.push('\n');
+        }
+        out.push_str(cmd);
+        out.push('\n');
+    }
+    out
+}
+
+/// Atomically remove all occurrences of `target_cmd` from `path` (preserving symlinks and
+/// updating the `.mtime` stamp). Returns `Ok(true)` if the file was modified.
+pub fn delete_history_entry_file(path: &Path, target_cmd: &str) -> io::Result<bool> {
+    if !path.exists() || target_cmd.trim().is_empty() {
+        return Ok(false);
+    }
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&target)?;
+    let bytes = fs::read(&target)?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let updated = delete_history_entry_text(&raw, target_cmd);
+    if updated == raw.as_ref() {
+        return Ok(false);
+    }
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".bash_history");
+    let tmp = parent.join(format!(".{file_name}.lumen.del.{}", std::process::id()));
+    fs::write(&tmp, updated.as_bytes())?;
+    let _ = fs::set_permissions(&tmp, meta.permissions());
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Ok(new_meta) = fs::metadata(&target) {
+        let stamp = stamp_path(&target);
+        let _ = fs::write(&stamp, format!("{}\n", format_mtime(&new_meta)));
+    }
+    Ok(true)
+}
+
 fn stamp_path(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
     os.push(".mtime");
@@ -259,5 +326,27 @@ git diff
 
         let second = dedup_history_file(&hist, "ls", false).expect("cached dedup");
         assert!(!second);
+    }
+
+    #[test]
+    fn delete_history_entry_removes_command_and_timestamp() {
+        let raw = "#100\ngit status\n#200\nkubectl get podz\n#300\ncargo check\n";
+        let got = delete_history_entry_text(raw, "kubectl get podz");
+        assert_eq!(got, "#100\ngit status\n#300\ncargo check\n");
+    }
+
+    #[test]
+    fn delete_history_entry_file_rewrites_atomically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hist = dir.path().join(".bash_history");
+        std::fs::write(&hist, "#100\necho keep\n#200\necho typo\n").expect("write");
+
+        let changed = delete_history_entry_file(&hist, "echo typo").expect("delete");
+        assert!(changed);
+        assert_eq!(
+            std::fs::read_to_string(&hist).expect("read"),
+            "#100\necho keep\n"
+        );
+        assert!(!delete_history_entry_file(&hist, "echo typo").expect("second delete"));
     }
 }

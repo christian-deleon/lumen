@@ -4,7 +4,7 @@
 //! (or `$XDG_STATE_HOME/lumen/stats.tsv`). Concurrent shells merge pending increments on save
 //! so multiple open tmux panes never clobber each other's counts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEADER: &str = "# lumen stats v1";
 const MAX_LINES: usize = 4000;
+const MAX_DIR_LINES: usize = 6000;
 const MAX_COMMANDS: usize = 1000;
 const MAX_SUBCOMMANDS: usize = 2000;
 
@@ -47,11 +48,14 @@ impl StatEntry {
 #[derive(Debug, Default, Clone)]
 pub struct StatsStore {
     lines: HashMap<String, StatEntry>,
+    dir_lines: HashMap<String, StatEntry>,
     commands: HashMap<String, StatEntry>,
     subcommands: HashMap<String, StatEntry>,
     pending_lines: HashMap<String, StatEntry>,
+    pending_dir_lines: HashMap<String, StatEntry>,
     pending_commands: HashMap<String, StatEntry>,
     pending_subcommands: HashMap<String, StatEntry>,
+    deleted_lines: HashSet<String>,
 }
 
 impl StatsStore {
@@ -84,6 +88,11 @@ impl StatsStore {
                 "L" => {
                     store.lines.insert(key.to_string(), entry);
                 }
+                "D" => {
+                    if key.contains('\t') {
+                        store.dir_lines.insert(key.to_string(), entry);
+                    }
+                }
                 "C" => {
                     store.commands.insert(key.to_string(), entry);
                 }
@@ -114,16 +123,27 @@ impl StatsStore {
             // Spread synthetic timestamps gently backward so newer history entries score higher.
             let offset = u64::try_from(total.saturating_sub(idx)).unwrap_or(0) * 60;
             let ts = now.saturating_sub(offset);
-            self.record_internal(raw, ts, false);
+            self.record_internal(raw, None, ts, false);
         }
     }
 
     /// Record an executed command line at `now` (Unix epoch seconds).
     pub fn record(&mut self, raw_line: &str, now: u64) {
-        self.record_internal(raw_line, now, true);
+        self.record_internal(raw_line, None, now, true);
     }
 
-    fn record_internal(&mut self, raw_line: &str, now: u64, track_pending: bool) {
+    /// Record an executed command line along with its repository/directory scope.
+    pub fn record_with_scope(&mut self, raw_line: &str, scope: Option<&str>, now: u64) {
+        self.record_internal(raw_line, scope, now, true);
+    }
+
+    fn record_internal(
+        &mut self,
+        raw_line: &str,
+        scope: Option<&str>,
+        now: u64,
+        track_pending: bool,
+    ) {
         // Respect ignorespace convention and skip multiline/control-containing entries.
         if raw_line.is_empty()
             || raw_line.starts_with(char::is_whitespace)
@@ -136,9 +156,21 @@ impl StatsStore {
             return;
         }
 
+        self.deleted_lines.remove(trimmed);
         bump(&mut self.lines, trimmed, now);
         if track_pending {
             bump(&mut self.pending_lines, trimmed, now);
+        }
+
+        if let Some(sc) = scope
+            && !sc.is_empty()
+            && !sc.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            let scoped_key = format!("{sc}\t{trimmed}");
+            bump(&mut self.dir_lines, &scoped_key, now);
+            if track_pending {
+                bump(&mut self.pending_dir_lines, &scoped_key, now);
+            }
         }
 
         if let Some((cmd, sub, sub2)) = extract_cmd_and_subs(trimmed) {
@@ -163,17 +195,34 @@ impl StatsStore {
         }
     }
 
+    /// Remove a command line from global and directory-scoped stats (and mark for deletion on flush).
+    pub fn remove_line(&mut self, raw_line: &str) {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.lines.remove(trimmed);
+        self.pending_lines.remove(trimmed);
+        let suffix = format!("\t{trimmed}");
+        self.dir_lines.retain(|k, _| !k.ends_with(&suffix));
+        self.pending_dir_lines.retain(|k, _| !k.ends_with(&suffix));
+        self.deleted_lines.insert(trimmed.to_string());
+    }
+
     /// Merge pending increments into the on-disk file and persist atomically.
     pub fn flush_to_file(&mut self, path: &Path, now: u64) -> io::Result<()> {
         if self.pending_lines.is_empty()
+            && self.pending_dir_lines.is_empty()
             && self.pending_commands.is_empty()
             && self.pending_subcommands.is_empty()
+            && self.deleted_lines.is_empty()
         {
             return Ok(());
         }
 
         let mut merged = Self::load_file(path);
         merge_deltas(&mut merged.lines, &self.pending_lines);
+        merge_deltas(&mut merged.dir_lines, &self.pending_dir_lines);
         merge_deltas(&mut merged.commands, &self.pending_commands);
         merge_deltas(&mut merged.subcommands, &self.pending_subcommands);
 
@@ -181,6 +230,9 @@ impl StatsStore {
         if merged.lines.len() < self.lines.len() {
             for (k, v) in &self.lines {
                 merged.lines.entry(k.clone()).or_insert(*v);
+            }
+            for (k, v) in &self.dir_lines {
+                merged.dir_lines.entry(k.clone()).or_insert(*v);
             }
             for (k, v) in &self.commands {
                 merged.commands.entry(k.clone()).or_insert(*v);
@@ -190,7 +242,14 @@ impl StatsStore {
             }
         }
 
+        for del in &self.deleted_lines {
+            merged.lines.remove(del);
+            let suffix = format!("\t{del}");
+            merged.dir_lines.retain(|k, _| !k.ends_with(&suffix));
+        }
+
         prune(&mut merged.lines, MAX_LINES, now);
+        prune(&mut merged.dir_lines, MAX_DIR_LINES, now);
         prune(&mut merged.commands, MAX_COMMANDS, now);
         prune(&mut merged.subcommands, MAX_SUBCOMMANDS, now);
 
@@ -209,11 +268,14 @@ impl StatsStore {
         fs::rename(&tmp_path, path)?;
 
         self.lines = merged.lines;
+        self.dir_lines = merged.dir_lines;
         self.commands = merged.commands;
         self.subcommands = merged.subcommands;
         self.pending_lines.clear();
+        self.pending_dir_lines.clear();
         self.pending_commands.clear();
         self.pending_subcommands.clear();
+        self.deleted_lines.clear();
         Ok(())
     }
 
@@ -224,11 +286,30 @@ impl StatsStore {
         write_section(&mut out, "C", &self.commands);
         write_section(&mut out, "S", &self.subcommands);
         write_section(&mut out, "L", &self.lines);
+        write_section(&mut out, "D", &self.dir_lines);
         out
     }
 
     pub fn line_score(&self, line: &str, now: u64) -> Option<(f64, u64)> {
         self.lines.get(line).map(|e| (e.frecency(now), e.last_seen))
+    }
+
+    pub fn dir_line_score(&self, scope: &str, line: &str, now: u64) -> Option<(f64, u64)> {
+        let key = format!("{scope}\t{line}");
+        self.dir_lines
+            .get(&key)
+            .map(|e| (e.frecency(now), e.last_seen))
+    }
+
+    /// Iterate over all command lines recorded under a specific repository/directory `scope`.
+    pub fn iter_scope_lines<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> impl Iterator<Item = (&'a str, StatEntry)> {
+        let prefix = format!("{scope}\t");
+        self.dir_lines
+            .iter()
+            .filter_map(move |(k, v)| k.strip_prefix(&prefix).map(|line| (line, *v)))
     }
 
     pub fn command_score(&self, cmd: &str, now: u64) -> Option<(f64, u64)> {
@@ -312,6 +393,28 @@ pub fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Resolve the repository/directory scope for `cwd`: walks up looking for `.git` (file or dir)
+/// so subdirectories inside a git repository share one scope; falls back to `cwd` itself.
+pub fn resolve_scope(cwd: &Path) -> String {
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            return dir.to_string_lossy().into_owned();
+        }
+        cur = dir.parent();
+    }
+    cwd.to_string_lossy().into_owned()
+}
+
+/// Short display label for a scope path (basename, or `/` for filesystem root).
+pub fn scope_label(scope: &str) -> &str {
+    Path::new(scope)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(scope)
 }
 
 /// Extract `(command, optional_subcommand, optional_nested_subcommand)` from a command line,
@@ -523,5 +626,58 @@ mod tests {
             default_stats_path(None, None, Some("/home/u")),
             Some(PathBuf::from("/home/u/.local/state/lumen/stats.tsv"))
         );
+    }
+
+    #[test]
+    fn scoped_stats_persist_merge_and_remove_line_cleans_on_disk() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("stats.tsv");
+        let now = 1_700_000_000;
+
+        let mut store = StatsStore::new();
+        store.record_with_scope("cargo nextest run", Some("/repos/lumen"), now);
+        store.record_with_scope("kubectl get pods", Some("/repos/infra"), now + 1);
+        store.flush_to_file(&path, now + 2).expect("flush");
+
+        let reloaded = StatsStore::load_file(&path);
+        assert!(
+            reloaded
+                .dir_line_score("/repos/lumen", "cargo nextest run", now + 2)
+                .is_some()
+        );
+        assert!(
+            reloaded
+                .dir_line_score("/repos/infra", "cargo nextest run", now + 2)
+                .is_none()
+        );
+
+        let mut deleter = StatsStore::load_file(&path);
+        deleter.remove_line("cargo nextest run");
+        deleter.flush_to_file(&path, now + 3).expect("flush delete");
+
+        let after = StatsStore::load_file(&path);
+        assert!(after.line_score("cargo nextest run", now + 3).is_none());
+        assert!(
+            after
+                .dir_line_score("/repos/lumen", "cargo nextest run", now + 3)
+                .is_none()
+        );
+        assert!(after.line_score("kubectl get pods", now + 3).is_some());
+    }
+
+    #[test]
+    fn resolve_scope_finds_git_root_and_falls_back_to_cwd() {
+        let dir = tempdir().expect("tempdir");
+        let repo = dir.path().join("myrepo");
+        let nested = repo.join("src").join("sub");
+        fs::create_dir_all(&nested).expect("mkdir");
+        fs::create_dir(repo.join(".git")).expect("mkdir .git");
+
+        assert_eq!(resolve_scope(&nested), repo.to_string_lossy());
+        assert_eq!(scope_label(&resolve_scope(&nested)), "myrepo");
+
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).expect("mkdir plain");
+        assert_eq!(resolve_scope(&plain), plain.to_string_lossy());
     }
 }

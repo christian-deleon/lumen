@@ -449,6 +449,44 @@ pub fn cache_file_path(state_dir: &Path, resolved_cmd: &str, alias_args: &[Strin
     state_dir.join("trees").join(format!("{safe}.tsv"))
 }
 
+/// Load all cached `<cmd> <subcommand>` pairs and descriptions from `<state_dir>/trees/*.tsv`
+/// without invoking any subprocesses. Used by inline fuzzy suggestions and `Ctrl+R` Catalog mode.
+pub fn load_all_cached_tree_commands(state_dir: &Path) -> Vec<(String, String)> {
+    let trees_dir = state_dir.join("trees");
+    let Ok(read_dir) = std::fs::read_dir(&trees_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("tsv") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let root = stem.replace('_', " ");
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (sub_path, desc) = line.split_once('\t').unwrap_or((line, ""));
+            if sub_path.is_empty() {
+                continue;
+            }
+            let full = format!("{root} {sub_path}");
+            if seen.insert(full.clone()) {
+                out.push((full, desc.to_string()));
+            }
+        }
+    }
+    out
+}
+
 /// Extract the root command, alias resolution, leading prefix (`sudo `), and initial query from `line`.
 pub fn parse_tree_line<S: std::hash::BuildHasher>(
     line: &str,

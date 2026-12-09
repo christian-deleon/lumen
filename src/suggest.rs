@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::fuzzy::fuzzy_match_inline;
 use crate::stats::StatsStore;
 use crate::subcommands::{
     builtin_nested_subcommands, builtin_subcommands, dynamic_local_subcommands,
@@ -673,6 +674,144 @@ impl PrefixSearch {
     }
 }
 
+/// Inputs for computing ranked inline fuzzy replacement suggestions (e.g. `kugesec` -> `kubectl get secrets`).
+pub struct FuzzySuggestContext<'a> {
+    pub line: &'a str,
+    pub cursor_byte: usize,
+    pub history: &'a [&'a str],
+    pub stats: Option<&'a StatsStore>,
+    pub now: u64,
+    pub commands: &'a HashSet<String>,
+    pub catalog: &'a [String],
+    pub limit: usize,
+}
+
+/// Compute top-`limit` fuzzy replacement candidates across history, persisted stats,
+/// subcommand catalog/cached trees, and installed commands.
+#[allow(clippy::too_many_lines)]
+pub fn suggest_fuzzy(ctx: &FuzzySuggestContext<'_>) -> Vec<String> {
+    if ctx.limit == 0 || ctx.cursor_byte != ctx.line.len() {
+        return Vec::new();
+    }
+    let trimmed = ctx.line.trim();
+    if trimmed.chars().filter(|c| !c.is_whitespace()).count() < 3 {
+        return Vec::new();
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('.')
+        || trimmed.starts_with('~')
+        || trimmed.contains(['|', ';', '&', '>', '<', '$', '`', '\'', '"'])
+    {
+        return Vec::new();
+    }
+    // Don't fuzzy-replace a valid standalone command name the user just finished typing.
+    if !trimmed.contains(char::is_whitespace) && ctx.commands.contains(trimmed) {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    // (candidate, combined_score, is_history, frecency_bits)
+    let mut scored: Vec<(&str, i32, bool, u64)> = Vec::new();
+
+    // 1. Live Bash history (newest first).
+    for (rev_idx, &entry) in ctx.history.iter().rev().enumerate() {
+        let entry = entry.trim();
+        if entry.is_empty() || !seen.insert(entry) {
+            continue;
+        }
+        if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+            let frec = ctx
+                .stats
+                .and_then(|s| s.line_score(entry, ctx.now))
+                .map_or(0.0, |(sc, _)| sc);
+            #[allow(clippy::cast_possible_truncation)]
+            let frec_bonus = (frec.ln_1p() * 14.0).min(45.0) as i32;
+            let recency_bonus = if rev_idx < 25 {
+                12
+            } else if rev_idx < 100 {
+                6
+            } else {
+                0
+            };
+            scored.push((
+                entry,
+                m.score + 20 + frec_bonus + recency_bonus,
+                true,
+                frec.to_bits(),
+            ));
+        }
+    }
+
+    // 2. Persisted stats lines (covers commands from other tmux panes).
+    if let Some(stats) = ctx.stats {
+        for (entry, stat) in stats.iter_lines() {
+            if entry.is_empty() || !seen.insert(entry) {
+                continue;
+            }
+            if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+                let frec = stat.frecency(ctx.now);
+                #[allow(clippy::cast_possible_truncation)]
+                let frec_bonus = (frec.ln_1p() * 14.0).min(45.0) as i32;
+                scored.push((entry, m.score + 18 + frec_bonus, true, frec.to_bits()));
+            }
+        }
+    }
+
+    // 3. Built-in subcommand catalog + cached CLI help trees (unseen commands).
+    for entry in ctx.catalog {
+        let entry = entry.as_str();
+        let root_cmd = entry.split_whitespace().next().unwrap_or("");
+        if !ctx.commands.is_empty() && !ctx.commands.contains(root_cmd) {
+            continue;
+        }
+        if !seen.insert(entry) {
+            continue;
+        }
+        if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+            let cmd_frec = ctx
+                .stats
+                .and_then(|s| s.command_score(root_cmd, ctx.now))
+                .map_or(0.0, |(sc, _)| sc);
+            #[allow(clippy::cast_possible_truncation)]
+            let cmd_bonus = (cmd_frec.ln_1p() * 6.0).min(20.0) as i32;
+            scored.push((entry, m.score + cmd_bonus, false, cmd_frec.to_bits()));
+        }
+    }
+
+    // 4. Installed single-word commands (only when query has no spaces).
+    if !trimmed.contains(char::is_whitespace) {
+        for cmd in ctx.commands {
+            let entry = cmd.as_str();
+            if !seen.insert(entry) {
+                continue;
+            }
+            if let Some(m) = fuzzy_match_inline(trimmed, entry) {
+                let cmd_frec = ctx
+                    .stats
+                    .and_then(|s| s.command_score(entry, ctx.now))
+                    .map_or(0.0, |(sc, _)| sc);
+                #[allow(clippy::cast_possible_truncation)]
+                let cmd_bonus = (cmd_frec.ln_1p() * 8.0).min(24.0) as i32;
+                scored.push((entry, m.score - 4 + cmd_bonus, false, cmd_frec.to_bits()));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.len().cmp(&b.0.len()))
+            .then_with(|| a.0.cmp(b.0))
+    });
+
+    scored
+        .into_iter()
+        .take(ctx.limit)
+        .map(|(s, _, _, _)| s.to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -984,5 +1123,70 @@ mod tests {
             nav.step_up("cargo ", &history).as_deref(),
             Some("cargo test")
         );
+    }
+
+    #[test]
+    fn suggest_fuzzy_matches_unseen_catalog_command_for_kugesec() {
+        let commands = HashSet::from(["kubectl".to_string(), "git".to_string()]);
+        let catalog = crate::subcommands::builtin_command_paths();
+        let results = suggest_fuzzy(&FuzzySuggestContext {
+            line: "kugesec",
+            cursor_byte: 7,
+            history: &["git status", "cargo check"],
+            stats: None,
+            now: 1_000_000,
+            commands: &commands,
+            catalog: &catalog,
+            limit: 5,
+        });
+        assert_eq!(
+            results.first().map(String::as_str),
+            Some("kubectl get secrets")
+        );
+    }
+
+    #[test]
+    fn suggest_fuzzy_matches_spaced_fragments_and_prefers_history_with_frecency() {
+        let mut stats = StatsStore::new();
+        stats.record("kubectl get secrets -n prod", 1_000_000);
+        stats.record("kubectl get secrets -n prod", 1_000_010);
+        let commands = HashSet::from(["kubectl".to_string()]);
+        let catalog = crate::subcommands::builtin_command_paths();
+        let results = suggest_fuzzy(&FuzzySuggestContext {
+            line: "ku g sec",
+            cursor_byte: 8,
+            history: &["kubectl get secrets -n prod", "kubectl get services"],
+            stats: Some(&stats),
+            now: 1_000_020,
+            commands: &commands,
+            catalog: &catalog,
+            limit: 5,
+        });
+        assert_eq!(
+            results.first().map(String::as_str),
+            Some("kubectl get secrets -n prod")
+        );
+    }
+
+    #[test]
+    fn suggest_fuzzy_skips_paths_pipes_and_exact_single_commands() {
+        let commands = HashSet::from(["kubectl".to_string(), "echo".to_string()]);
+        let catalog = crate::subcommands::builtin_command_paths();
+        for line in ["./script", "/usr/bin/env", "echo hi | grep h", "kubectl"] {
+            let results = suggest_fuzzy(&FuzzySuggestContext {
+                line,
+                cursor_byte: line.len(),
+                history: &["kubectl get secrets"],
+                stats: None,
+                now: 1_000_000,
+                commands: &commands,
+                catalog: &catalog,
+                limit: 5,
+            });
+            assert!(
+                results.is_empty(),
+                "expected empty for '{line}', got {results:?}"
+            );
+        }
     }
 }

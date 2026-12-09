@@ -8,8 +8,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,15 +23,22 @@ use crate::config::{LumenConfig, apply_env_overrides, default_config_path, load_
 use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::expand::{expand_line, preview_alias_expand};
 use crate::highlight::{HighlightEnv, LsColors, highlight_line};
-use crate::history::dedup_history_file;
+use crate::history::{dedup_history_file, delete_history_entry_file};
+use crate::picker::{
+    ItemSource, PickerAction, PickerItem, PickerState, parse_key, render_picker_frame,
+};
 use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
-use crate::stats::{StatsStore, default_stats_path, now_epoch};
-use crate::suggest::{PrefixSearch, SuggestContext, next_suggestion_word, suggest_ghost};
+use crate::stats::{StatsStore, default_stats_path, now_epoch, resolve_scope, scope_label};
+use crate::subcommands::builtin_command_paths;
+use crate::suggest::{
+    FuzzySuggestContext, PrefixSearch, SuggestContext, next_suggestion_word, suggest_fuzzy,
+    suggest_ghost,
+};
 use crate::tree::{
     MAX_FANOUT_FOR_DEEP_CRAWL, TreeQuery, cache_file_path, deserialize_tree_cache,
-    extract_picked_command, format_fzf_line, format_fzf_lines, merge_tree_entries,
-    parse_help_subcommands, parse_tree_line, scope_tree_query, serialize_tree_cache,
-    walk_command_tree_batched,
+    extract_picked_command, format_fzf_line, format_fzf_lines, load_all_cached_tree_commands,
+    merge_tree_entries, parse_help_subcommands, parse_tree_line, scope_tree_query,
+    serialize_tree_cache, walk_command_tree_batched,
 };
 
 const BUILTIN_ENABLED: c_int = 0x01;
@@ -132,6 +141,7 @@ struct Symbols {
     rl_newline: RlCommandFn,
     rl_get_previous_history: RlCommandFn,
     rl_get_next_history: RlCommandFn,
+    rl_reverse_search_history: Option<RlCommandFn>,
     rl_complete: RlCommandFn,
     rl_last_func: Option<*mut Option<RlCommandFn>>,
     rl_completion_display_matches_hook: *mut Option<DisplayMatchesFn>,
@@ -142,6 +152,8 @@ struct Symbols {
     rl_prep_term_function: *mut Option<VIntFn>,
     rl_prep_terminal: VIntFn,
     history_list: unsafe extern "C" fn() -> *const *const HistEntry,
+    remove_history: Option<unsafe extern "C" fn(c_int) -> *mut HistEntry>,
+    free_history_entry: Option<unsafe extern "C" fn(*mut HistEntry) -> *mut c_void>,
     bash_readline_initialized: *mut c_int,
     initialize_readline: VoidFn,
     find_shell_builtin: unsafe extern "C" fn(*const c_char) -> *const c_void,
@@ -166,6 +178,9 @@ struct RuntimeState {
     attached: bool,
     suppress_ghost: bool,
     last_ghost: String,
+    fuzzy_query: String,
+    fuzzy_matches: Vec<String>,
+    fuzzy_index: usize,
     last_had_display_ghost: bool,
     prefix_search: PrefixSearch,
     cached_path_raw: String,
@@ -173,6 +188,8 @@ struct RuntimeState {
     path_bins: HashSet<String>,
     all_commands: HashSet<String>,
     aliases_map: HashMap<String, String>,
+    catalog_cache: Vec<(String, String)>,
+    catalog_paths: Vec<String>,
     cached_ls_raw: String,
     ls_colors: LsColors,
     stats: StatsStore,
@@ -190,6 +207,9 @@ impl Default for RuntimeState {
             attached: false,
             suppress_ghost: false,
             last_ghost: String::new(),
+            fuzzy_query: String::new(),
+            fuzzy_matches: Vec::new(),
+            fuzzy_index: 0,
             last_had_display_ghost: false,
             prefix_search: PrefixSearch::new(),
             cached_path_raw: String::new(),
@@ -197,6 +217,8 @@ impl Default for RuntimeState {
             path_bins: HashSet::new(),
             all_commands: HashSet::new(),
             aliases_map: HashMap::new(),
+            catalog_cache: Vec::new(),
+            catalog_paths: Vec::new(),
             cached_ls_raw: String::new(),
             ls_colors: LsColors::default(),
             stats: StatsStore::new(),
@@ -228,6 +250,7 @@ unsafe fn lookup(name: &CStr) -> Option<*mut c_void> {
     (!ptr.is_null()).then_some(ptr)
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe fn resolve_symbols() -> Option<Symbols> {
     macro_rules! sym_ptr {
         ($cstr:literal, $ty:ty) => {
@@ -247,6 +270,22 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
     };
     let rl_last_func =
         unsafe { lookup(c"rl_last_func").map(<*mut c_void>::cast::<Option<RlCommandFn>>) };
+    let rl_reverse_search_history = unsafe {
+        lookup(c"rl_reverse_search_history")
+            .map(|p| std::mem::transmute::<*mut c_void, RlCommandFn>(p))
+    };
+    let remove_history = unsafe {
+        lookup(c"remove_history").map(|p| {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(c_int) -> *mut HistEntry>(p)
+        })
+    };
+    let free_history_entry = unsafe {
+        lookup(c"free_history_entry").map(|p| {
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut HistEntry) -> *mut c_void>(
+                p,
+            )
+        })
+    };
 
     Some(Symbols {
         rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
@@ -286,6 +325,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
         rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
         rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
         rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
+        rl_reverse_search_history,
         rl_complete: sym_fn!(c"rl_complete", RlCommandFn),
         rl_last_func,
         rl_completion_display_matches_hook: sym_ptr!(
@@ -302,6 +342,8 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"history_list",
             unsafe extern "C" fn() -> *const *const HistEntry
         ),
+        remove_history,
+        free_history_entry,
         bash_readline_initialized: sym_ptr!(c"bash_readline_initialized", c_int),
         initialize_readline: sym_fn!(c"initialize_readline", VoidFn),
         find_shell_builtin: sym_fn!(
@@ -401,6 +443,13 @@ fn cmd_init() -> c_int {
         // Alt+S quick sudo toggle; Alt+E in-place alias/dot-path/abbreviation expansion.
         (sym.rl_bind_keyseq)(c"\x1bs".as_ptr(), on_toggle_sudo);
         (sym.rl_bind_keyseq)(c"\x1be".as_ptr(), on_expand_line);
+        // Alt+N / Alt+P cycle inline fuzzy replacement suggestions.
+        (sym.rl_bind_keyseq)(c"\x1bn".as_ptr(), on_fuzzy_next);
+        (sym.rl_bind_keyseq)(c"\x1bp".as_ptr(), on_fuzzy_prev);
+        // Ctrl+R opens Lumen's native inline fuzzy history & catalog picker.
+        if cfg.features.history_picker {
+            (sym.rl_bind_keyseq)(c"\x12".as_ptr(), on_history_picker);
+        }
         // Shift+Tab fuzzy-searches the full multi-level subcommand tree for the current command.
         (sym.rl_bind_keyseq)(c"\x1b[Z".as_ptr(), on_subcommand_tree);
         // Ensure Tab uses standard `complete` (not `menu-complete`, which caches cycle state
@@ -461,12 +510,14 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumen {} (symbols={}, attached={}, config={}, ghost={}, frecency={}, stats={}, highlight={}, fzf_tab={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, frecency={}, stats={}, highlight={}, fzf_tab={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
         cfg_path,
         cfg.features.suggest,
+        cfg.features.fuzzy_suggest,
+        cfg.features.history_picker,
         cfg.features.frecency,
         stats_count,
         cfg.features.highlight,
@@ -583,6 +634,7 @@ fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
         }
         st.aliases_map = aliases_map;
         st.all_commands = all_commands;
+        refresh_catalog_cache(st);
         reload_config(st, false);
     }
 
@@ -659,6 +711,26 @@ unsafe fn current_buffer(sym: &Symbols) -> Option<(String, usize)> {
         return None;
     }
     Some((line, point))
+}
+
+fn refresh_catalog_cache(st: &mut RuntimeState) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
+
+    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
+        for (cmd, desc) in load_all_cached_tree_commands(state_dir) {
+            if seen.insert(cmd.clone()) {
+                entries.push((cmd, desc));
+            }
+        }
+    }
+    for cmd in builtin_command_paths() {
+        if seen.insert(cmd.clone()) {
+            entries.push((cmd, String::new()));
+        }
+    }
+    st.catalog_paths = entries.iter().map(|(c, _)| c.clone()).collect();
+    st.catalog_cache = entries;
 }
 
 unsafe fn collect_history(sym: &Symbols) -> Vec<String> {
@@ -769,7 +841,49 @@ unsafe extern "C" fn on_redisplay() {
             };
             st.last_ghost = ghost_opt.clone().unwrap_or_default();
 
-            let display_ghost = preview_opt.or(ghost_opt);
+            let fuzzy_preview = if preview_opt.is_none()
+                && ghost_opt.is_none()
+                && want_ghost
+                && cfg.features.fuzzy_suggest
+                && !line.is_empty()
+                && cursor_byte == line.len()
+            {
+                if st.fuzzy_query != line {
+                    let history = collect_history(sym);
+                    let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+                    let now = now_epoch();
+                    st.fuzzy_matches = suggest_fuzzy(&FuzzySuggestContext {
+                        line: &line,
+                        cursor_byte,
+                        history: &hist_refs,
+                        stats: want_frecency.then_some(&st.stats),
+                        now,
+                        commands: &st.all_commands,
+                        catalog: &st.catalog_paths,
+                        limit: 8,
+                    });
+                    st.fuzzy_query.clone_from(&line);
+                    st.fuzzy_index = 0;
+                }
+                st.fuzzy_matches.get(st.fuzzy_index).map(|cand| {
+                    if st.fuzzy_matches.len() > 1 && st.fuzzy_index > 0 {
+                        format!(
+                            " → {cand} [{}/{}]",
+                            st.fuzzy_index + 1,
+                            st.fuzzy_matches.len()
+                        )
+                    } else {
+                        format!(" → {cand}")
+                    }
+                })
+            } else {
+                st.fuzzy_query.clear();
+                st.fuzzy_matches.clear();
+                st.fuzzy_index = 0;
+                None
+            };
+
+            let display_ghost = preview_opt.or(ghost_opt).or(fuzzy_preview);
             let prev_had_ghost = st.last_had_display_ghost;
             st.last_had_display_ghost = display_ghost.is_some();
 
@@ -871,24 +985,41 @@ unsafe fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
     if line.is_empty() || point != line.len() || !current_effective_config().features.suggest {
         return false;
     }
-    let ghost = {
+    let (ghost_suffix, fuzzy_replacement) = {
         let mut st = state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if st.last_ghost.is_empty() {
+        if !st.last_ghost.is_empty() {
+            let chunk = if word_only {
+                next_suggestion_word(&st.last_ghost).to_string()
+            } else {
+                std::mem::take(&mut st.last_ghost)
+            };
+            st.prefix_search.reset();
+            (Some(chunk), None)
+        } else if !word_only && let Some(cand) = st.fuzzy_matches.get(st.fuzzy_index).cloned() {
+            st.fuzzy_query.clear();
+            st.fuzzy_matches.clear();
+            st.fuzzy_index = 0;
+            st.prefix_search.reset();
+            (None, Some(cand))
+        } else {
             return false;
         }
-        let chunk = if word_only {
-            next_suggestion_word(&st.last_ghost).to_string()
-        } else {
-            std::mem::take(&mut st.last_ghost)
-        };
-        st.prefix_search.reset();
-        chunk
     };
-    if ghost.is_empty() {
-        return false;
+    if let Some(replacement) = fuzzy_replacement {
+        let Ok(c_line) = CString::new(replacement) else {
+            return false;
+        };
+        unsafe {
+            (sym.rl_replace_line)(c_line.as_ptr(), 0);
+            *sym.rl_point = *sym.rl_end;
+        }
+        return true;
     }
+    let Some(ghost) = ghost_suffix.filter(|g| !g.is_empty()) else {
+        return false;
+    };
     let Ok(c_ghost) = CString::new(ghost) else {
         return false;
     };
@@ -896,6 +1027,45 @@ unsafe fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
         (sym.rl_insert_text)(c_ghost.as_ptr());
     }
     true
+}
+
+unsafe extern "C" fn on_fuzzy_next(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        cycle_fuzzy(1);
+        0
+    }))
+    .unwrap_or(0)
+}
+
+unsafe extern "C" fn on_fuzzy_prev(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        cycle_fuzzy(-1);
+        0
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn cycle_fuzzy(delta: isize) {
+    let changed = {
+        let mut st = state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let len = st.fuzzy_matches.len();
+        if len > 1 {
+            let cur = isize::try_from(st.fuzzy_index).unwrap_or(0);
+            let n = isize::try_from(len).unwrap_or(1);
+            let next = (cur + delta).rem_euclid(n);
+            st.fuzzy_index = usize::try_from(next).unwrap_or(0);
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        unsafe {
+            on_redisplay();
+        }
+    }
 }
 
 unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int {
@@ -1007,6 +1177,397 @@ unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_int {
         0
     }))
     .unwrap_or(0)
+}
+
+#[allow(clippy::too_many_lines)]
+unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let cfg = current_effective_config();
+        if !cfg.features.history_picker {
+            if let Some(fallback) = sym.rl_reverse_search_history {
+                return fallback(count, key);
+            }
+            return 0;
+        }
+
+        let initial_query = current_buffer(sym).map(|(l, _)| l).unwrap_or_default();
+        let now = now_epoch();
+        let cwd = std::env::current_dir().ok();
+        let scope = cwd.as_deref().map(resolve_scope).unwrap_or_default();
+        let label = scope_label(&scope).to_string();
+
+        let raw_history = collect_history_with_timestamps(sym);
+        let (history_items, catalog_items, path_bins, ls_colors) = {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            refresh_caches(sym, &mut st, false);
+            if st.catalog_cache.is_empty() {
+                refresh_catalog_cache(&mut st);
+            }
+
+            let mut seen = HashSet::with_capacity(raw_history.len());
+            let mut hist_items = Vec::with_capacity(raw_history.len());
+            let mut rank = 0usize;
+
+            // Live Bash history newest-first.
+            for (line, ts_opt) in raw_history.into_iter().rev() {
+                let trimmed = line.trim_end();
+                if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+                    continue;
+                }
+                let (frec, stat_ts) = st.stats.line_score(trimmed, now).unwrap_or((0.0, 0));
+                let dir_opt = if scope.is_empty() {
+                    None
+                } else {
+                    st.stats.dir_line_score(&scope, trimmed, now)
+                };
+                let timestamp = ts_opt.or((stat_ts > 0).then_some(stat_ts));
+                hist_items.push(PickerItem {
+                    text: trimmed.to_string(),
+                    description: String::new(),
+                    recency_rank: rank,
+                    timestamp,
+                    frecency: frec,
+                    dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+                    in_current_scope: dir_opt.is_some(),
+                    source: ItemSource::History,
+                });
+                rank += 1;
+            }
+
+            // Persisted stats lines not already in this shell's live history (e.g. from other panes).
+            let mut extra_stats: Vec<(&str, crate::stats::StatEntry)> = st
+                .stats
+                .iter_lines()
+                .filter(|(line, _)| !line.is_empty() && !seen.contains(*line))
+                .collect();
+            extra_stats.sort_by_key(|a| std::cmp::Reverse(a.1.last_seen));
+            for (line, stat) in extra_stats {
+                if !seen.insert(line.to_string()) {
+                    continue;
+                }
+                let dir_opt = if scope.is_empty() {
+                    None
+                } else {
+                    st.stats.dir_line_score(&scope, line, now)
+                };
+                hist_items.push(PickerItem {
+                    text: line.to_string(),
+                    description: String::new(),
+                    recency_rank: rank,
+                    timestamp: (stat.last_seen > 0).then_some(stat.last_seen),
+                    frecency: stat.frecency(now),
+                    dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+                    in_current_scope: dir_opt.is_some(),
+                    source: ItemSource::History,
+                });
+                rank += 1;
+            }
+
+            let cat_items: Vec<PickerItem> = st
+                .catalog_cache
+                .iter()
+                .filter(|(cmd, _)| {
+                    let root = cmd.split_whitespace().next().unwrap_or("");
+                    st.all_commands.contains(root)
+                })
+                .enumerate()
+                .map(|(idx, (cmd, desc))| PickerItem {
+                    text: cmd.clone(),
+                    description: desc.clone(),
+                    recency_rank: idx,
+                    timestamp: None,
+                    frecency: 0.0,
+                    dir_frecency: 0.0,
+                    in_current_scope: false,
+                    source: ItemSource::Catalog,
+                })
+                .collect();
+
+            (
+                hist_items,
+                cat_items,
+                st.path_bins.clone(),
+                st.ls_colors.clone(),
+            )
+        };
+
+        // Suppress ghost and repaint cleanly before taking over /dev/tty.
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = true;
+        }
+        on_redisplay();
+        {
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.suppress_ghost = false;
+        }
+
+        let deprep = (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal);
+        deprep();
+
+        let home = shell_var(c"HOME");
+        let env = LiveEnv {
+            sym,
+            path_bins: &path_bins,
+            ls_colors: &ls_colors,
+            home,
+        };
+        let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now);
+        let chosen =
+            run_native_picker(&mut picker, cfg.features.highlight.then_some(&env), |cmd| {
+                delete_history_everywhere(sym, cmd);
+            });
+
+        let prep = (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal);
+        prep(1);
+
+        if let Some(choice) = chosen
+            && let Ok(c_line) = CString::new(choice.as_str())
+        {
+            (sym.rl_replace_line)(c_line.as_ptr(), 0);
+            *sym.rl_point = *sym.rl_end;
+            let mut st = state()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.last_ghost.clear();
+            st.fuzzy_query.clear();
+            st.fuzzy_matches.clear();
+            st.fuzzy_index = 0;
+            st.prefix_search.reset();
+        }
+
+        let _ = (sym.rl_forced_update_display)();
+        0
+    }))
+    .unwrap_or(0)
+}
+
+unsafe fn collect_history_with_timestamps(sym: &Symbols) -> Vec<(String, Option<u64>)> {
+    let list_ptr = unsafe { (sym.history_list)() };
+    if list_ptr.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    loop {
+        let entry_ptr = unsafe { *list_ptr.add(idx) };
+        if entry_ptr.is_null() {
+            break;
+        }
+        let line_ptr = unsafe { (*entry_ptr).line };
+        if !line_ptr.is_null()
+            && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+        {
+            let ts_ptr = unsafe { (*entry_ptr).timestamp };
+            let ts = if ts_ptr.is_null() {
+                None
+            } else {
+                unsafe { CStr::from_ptr(ts_ptr) }
+                    .to_str()
+                    .ok()
+                    .and_then(|raw| {
+                        raw.strip_prefix('#')
+                            .unwrap_or(raw)
+                            .trim()
+                            .parse::<u64>()
+                            .ok()
+                    })
+            };
+            out.push((s.to_string(), ts));
+        }
+        idx += 1;
+    }
+    out
+}
+
+unsafe fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
+    let needle = target_cmd.trim_end_matches([' ', '\t']);
+    if needle.is_empty() {
+        return;
+    }
+    // 1. Remove all matching entries from live in-memory Readline history (back-to-front so indices stay valid).
+    if let Some(remove_fn) = sym.remove_history {
+        let list_ptr = unsafe { (sym.history_list)() };
+        if !list_ptr.is_null() {
+            let mut indices = Vec::new();
+            let mut idx = 0usize;
+            loop {
+                let entry_ptr = unsafe { *list_ptr.add(idx) };
+                if entry_ptr.is_null() {
+                    break;
+                }
+                let line_ptr = unsafe { (*entry_ptr).line };
+                if !line_ptr.is_null()
+                    && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+                    && s.trim_end_matches([' ', '\t']) == needle
+                {
+                    indices.push(idx);
+                }
+                idx += 1;
+            }
+            for del_idx in indices.into_iter().rev() {
+                if let Ok(pos) = c_int::try_from(del_idx) {
+                    let removed = unsafe { remove_fn(pos) };
+                    if !removed.is_null()
+                        && let Some(free_fn) = sym.free_history_entry
+                    {
+                        unsafe {
+                            let _ = free_fn(removed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Remove from HISTFILE on disk.
+    let hist_path = shell_var(c"HISTFILE")
+        .map(PathBuf::from)
+        .or_else(|| shell_var(c"HOME").map(|h| PathBuf::from(h).join(".bash_history")));
+    if let Some(path) = hist_path {
+        let _ = delete_history_entry_file(&path, needle);
+    }
+
+    // 3. Remove from Lumen's stats store and flush.
+    let now = now_epoch();
+    let mut st = state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    st.stats.remove_line(needle);
+    if let Some(path) = st.stats_path.clone() {
+        let _ = st.stats.flush_to_file(&path, now);
+    }
+}
+
+struct RawModeGuard {
+    fd: c_int,
+    orig: libc::termios,
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw const self.orig);
+        }
+    }
+}
+
+fn tty_winsize(fd: c_int) -> (usize, usize) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col >= 20 && ws.ws_row >= 6 {
+        (usize::from(ws.ws_col), usize::from(ws.ws_row))
+    } else {
+        (80, 24)
+    }
+}
+
+fn run_native_picker<F>(
+    picker: &mut PickerState,
+    env: Option<&dyn HighlightEnv>,
+    mut on_delete: F,
+) -> Option<String>
+where
+    F: FnMut(&str),
+{
+    let mut tty = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    let fd = tty.as_raw_fd();
+
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &raw mut orig) } != 0 {
+        return None;
+    }
+    let mut raw = orig;
+    unsafe {
+        libc::cfmakeraw(&raw mut raw);
+    }
+    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const raw) } != 0 {
+        return None;
+    }
+    let _guard = RawModeGuard { fd, orig };
+
+    let (_, init_rows) = tty_winsize(fd);
+    let drawer_height = init_rows.saturating_sub(3).clamp(6, 16);
+
+    // Reserve `drawer_height` rows directly below the current prompt using pure relative moves.
+    let mut reserve = String::with_capacity(drawer_height * 2 + 16);
+    for _ in 0..drawer_height {
+        reserve.push_str("\r\n");
+    }
+    if drawer_height > 1 {
+        let up = drawer_height - 1;
+        let _ = write!(reserve, "\x1b[{up}A\r");
+    } else {
+        reserve.push('\r');
+    }
+    let _ = tty.write_all(reserve.as_bytes());
+    let _ = tty.flush();
+
+    let mut result = None;
+    let mut read_buf = [0u8; 64];
+
+    'event_loop: loop {
+        let (cols, rows) = tty_winsize(fd);
+        let cur_height = drawer_height.min(rows.saturating_sub(2).max(5));
+        let frame = render_picker_frame(picker, cols, cur_height, env);
+        if tty.write_all(frame.as_bytes()).is_err() || tty.flush().is_err() {
+            break;
+        }
+
+        let n = loop {
+            let r = unsafe { libc::read(fd, read_buf.as_mut_ptr().cast(), read_buf.len()) };
+            if r < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break 'event_loop;
+            }
+            break usize::try_from(r).unwrap_or(0);
+        };
+        if n == 0 {
+            break;
+        }
+
+        let page_size = cur_height.saturating_sub(4).max(1);
+        let mut offset = 0usize;
+        while offset < n {
+            let Some((key, consumed)) = parse_key(&read_buf[offset..n]) else {
+                break;
+            };
+            offset += consumed.max(1);
+            match picker.handle_key(key, page_size) {
+                PickerAction::Continue => {}
+                PickerAction::Delete(cmd) => on_delete(&cmd),
+                PickerAction::Accept(cmd) => {
+                    result = Some(cmd);
+                    break 'event_loop;
+                }
+                PickerAction::Cancel => {
+                    result = None;
+                    break 'event_loop;
+                }
+            }
+        }
+    }
+
+    // Erase the inline drawer and return cursor to the prompt line directly above row 0.
+    let _ = tty.write_all(b"\r\x1b[J\x1b[1A\r");
+    let _ = tty.flush();
+    result
 }
 
 unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
@@ -1445,6 +2006,9 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.suppress_ghost = true;
             st.last_ghost.clear();
+            st.fuzzy_query.clear();
+            st.fuzzy_matches.clear();
+            st.fuzzy_index = 0;
             st.prefix_search.reset();
             st.last_expanded_prefix.take()
         };
@@ -1482,10 +2046,11 @@ unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
             && !line.is_empty()
         {
             let now = now_epoch();
+            let scope = std::env::current_dir().ok().map(|d| resolve_scope(&d));
             let mut st = state()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.stats.record(line, now);
+            st.stats.record_with_scope(line, scope.as_deref(), now);
             st.stats_seeded = true;
             if let Some(path) = st.stats_path.clone() {
                 let _ = st.stats.flush_to_file(&path, now);

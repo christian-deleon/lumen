@@ -20,10 +20,12 @@ pub struct LumenConfig {
 pub struct FeaturesConfig {
     pub highlight: bool,
     pub suggest: bool,
+    pub fuzzy_suggest: bool,
     pub frecency: bool,
     pub fzf_tab: bool,
     pub subcommand_tree: bool,
     pub history_search: bool,
+    pub history_picker: bool,
     pub sudo_toggle: bool,
     pub alias_remind: bool,
 }
@@ -33,10 +35,12 @@ impl Default for FeaturesConfig {
         Self {
             highlight: true,
             suggest: true,
+            fuzzy_suggest: true,
             frecency: true,
             fzf_tab: true,
             subcommand_tree: true,
             history_search: true,
+            history_picker: true,
             sudo_toggle: true,
             alias_remind: true,
         }
@@ -134,10 +138,12 @@ where
 
     apply("LUMEN_HIGHLIGHT", &mut cfg.features.highlight);
     apply("LUMEN_GHOST", &mut cfg.features.suggest);
+    apply("LUMEN_FUZZY_SUGGEST", &mut cfg.features.fuzzy_suggest);
     apply("LUMEN_FRECENCY", &mut cfg.features.frecency);
     apply("LUMEN_FZF_TAB", &mut cfg.features.fzf_tab);
     apply("LUMEN_SUBCOMMAND_TREE", &mut cfg.features.subcommand_tree);
     apply("LUMEN_HISTORY_SEARCH", &mut cfg.features.history_search);
+    apply("LUMEN_HISTORY_PICKER", &mut cfg.features.history_picker);
     apply("LUMEN_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
     apply("LUMEN_ALIAS_TIP", &mut cfg.features.alias_remind);
     apply("LUMEN_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);

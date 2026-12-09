@@ -7,6 +7,8 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 ## Features
 
 - **Multi-tier inline ghost autosuggestions** ranked by **frecency** (frequency + recency): checks history and persisted usage stats first, then falls back to installed commands/aliases/builtins, subcommands (built-in CLI catalog, learned subcommands, and local `justfile`/`Makefile` targets), and local file/directory paths (`→`, `End`, or `Ctrl+F` accepts the full suggestion; `Alt+→`, `Ctrl+→`, or `Alt+F` accepts the next word).
+- **Inline fuzzy command suggestions** (`kugesec` or `ku g sec` → `→ kubectl get secrets`) across history, persisted stats, the built-in CLI catalog, and cached `--help` trees when no exact prefix matches (`→`, `End`, or `Ctrl+F` replaces the typed fragment; `Alt+N` / `Alt+P` cycles runner-up matches; never auto-runs on `Enter`).
+- **Native inline `Ctrl+R` fuzzy history & catalog picker** written in pure Rust with zero subprocess overhead: pre-fills from the current prompt line, syntax-highlights entries, shows relative timestamps and repository/directory scope badges, and supports live toggles (`Ctrl+S` sort Recent/Frecency/Dir-first, `Ctrl+D` filter to current repo/dir, `Ctrl+T` flip between History and Subcommand Catalog, `Ctrl+X` / `Alt+D` delete bad entries from live history, `HISTFILE`, and `stats.tsv`).
 - **Live syntax highlighting** for valid vs. unknown commands (builtins, functions, aliases, keywords, and `$PATH` executables), quoted strings, flags, operators, variables, `LS_COLORS` file paths, and matching brackets under the cursor.
 - **`fzf`-powered `Tab` completion** when multiple candidates match (single matches still complete inline with zero subprocess overhead; automatically falls back to standard Readline columns when `fzf` is absent).
 - **Subcommand-tree fuzzy finder (`Shift+Tab`)** that discovers and caches multi-level subcommand combinations (plus their `--help` descriptions) for the command on your line, lets you fuzzy-search across commands and descriptions in any order via `fzf`, and pastes the chosen command cleanly onto your prompt.
@@ -21,8 +23,10 @@ Unlike shell-script line editors that replace Readline and reimplement terminal 
 
 | Keybinding | Action |
 |---|---|
-| `→` / `End` / `Ctrl+F` | Accept full inline ghost autosuggestion (at end of line) |
+| `→` / `End` / `Ctrl+F` | Accept full inline ghost autosuggestion or inline fuzzy replacement (at end of line) |
 | `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of inline ghost autosuggestion (at end of line) |
+| `Alt+N` / `Alt+P` | Cycle next / previous inline fuzzy suggestion |
+| `Ctrl+R` | Native inline fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` repo/dir scope, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
 | `Tab` | Single-step completion (`fzf` picker when multiple candidates match) |
 | `Shift+Tab` | Fuzzy-search all multi-level subcommand combinations for the current command (`fzf`, cached `--help` discovery + built-in catalog) |
 | `↑` / `↓` | Prefix-filtered history navigation |
@@ -77,10 +81,12 @@ Lumen reads `~/.config/lumen/config.toml` (or `$XDG_CONFIG_HOME/lumen/config.tom
 [features]
 highlight = true
 suggest = true
+fuzzy_suggest = true
 frecency = true
 fzf_tab = true
 subcommand_tree = true
 history_search = true
+history_picker = true
 sudo_toggle = true
 alias_remind = true
 
@@ -100,7 +106,7 @@ enabled = true
 # G = "| grep"
 ```
 
-Environment variables (`LUMEN_GHOST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_SUBCOMMAND_TREE`, `LUMEN_HISTORY_SEARCH`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
+Environment variables (`LUMEN_GHOST`, `LUMEN_FUZZY_SUGGEST`, `LUMEN_FRECENCY`, `LUMEN_HIGHLIGHT`, `LUMEN_FZF_TAB`, `LUMEN_SUBCOMMAND_TREE`, `LUMEN_HISTORY_SEARCH`, `LUMEN_HISTORY_PICKER`, `LUMEN_SUDO_TOGGLE`, `LUMEN_ALIAS_TIP`, `LUMEN_ALIAS_EXPAND`, `LUMEN_ALIAS_PREVIEW`, `LUMEN_DOT_EXPAND`, `LUMEN_CONFIG`, `LUMEN_STATE_DIR`) still override individual settings dynamically when set.
 
 ## License
 

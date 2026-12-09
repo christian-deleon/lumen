@@ -426,6 +426,57 @@ pub fn builtin_nested_subcommands(cmd: &str, sub: &str) -> &'static [&'static st
     }
 }
 
+/// Known root commands in the built-in subcommand catalog.
+pub const BUILTIN_CATALOG_COMMANDS: &[&str] = &[
+    "kubectl",
+    "git",
+    "docker",
+    "cargo",
+    "gh",
+    "helm",
+    "flux",
+    "tofu",
+    "terraform",
+    "aws",
+    "go",
+    "rustup",
+    "uv",
+    "npm",
+    "pnpm",
+    "yarn",
+    "brew",
+    "apt",
+    "apt-get",
+    "systemctl",
+    "tmux",
+    "skaffold",
+    "dot",
+    "wto",
+    "gt",
+    "td",
+    "lumen",
+    "tailscale",
+    "netbird",
+    "ip",
+    "nmcli",
+    "omarchy",
+];
+
+/// Enumerate all built-in `<cmd> <sub>` and `<cmd> <sub> <sub2>` command paths for fuzzy search
+/// and catalog browsing (zero subprocesses).
+pub fn builtin_command_paths() -> Vec<String> {
+    let mut out = Vec::with_capacity(512);
+    for &cmd in BUILTIN_CATALOG_COMMANDS {
+        for &sub in builtin_subcommands(cmd) {
+            out.push(format!("{cmd} {sub}"));
+            for &sub2 in builtin_nested_subcommands(cmd, sub) {
+                out.push(format!("{cmd} {sub} {sub2}"));
+            }
+        }
+    }
+    out
+}
+
 /// Discover dynamic local targets for `just` (from `justfile`/`Justfile`) or `make`
 /// (from `Makefile`/`makefile`) in `cwd`. Fast filesystem-only read, no subprocesses.
 pub fn dynamic_local_subcommands(cmd: &str, cwd: &Path) -> Vec<String> {
