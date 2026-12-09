@@ -112,7 +112,7 @@ static LONG_DOC: NullTermDocs = NullTermDocs([
     c"Attach native ghost autosuggestions, inline fuzzy suggestions, syntax".as_ptr(),
     c"highlighting, and native fuzzy pickers (Ctrl+R, Tab, Shift+Tab) to Readline.".as_ptr(),
     c"".as_ptr(),
-    c"Subcommands: init | reload | status | dedup-history [PATH]".as_ptr(),
+    c"Subcommands: init | reload | status | import-history [PATH] | dedup-history [PATH]".as_ptr(),
     ptr::null(),
 ]);
 
@@ -122,7 +122,8 @@ pub static mut lumen_struct: BashBuiltin = BashBuiltin {
     function: lumen_builtin,
     flags: BUILTIN_ENABLED,
     long_doc: LONG_DOC.0.as_ptr(),
-    short_doc: c"lumen [init | reload | status | dedup-history [PATH]]".as_ptr(),
+    short_doc: c"lumen [init | reload | status | import-history [PATH] | dedup-history [PATH]]"
+        .as_ptr(),
     handle: ptr::null(),
 };
 
@@ -409,10 +410,11 @@ unsafe fn run_builtin(mut list: *mut WordList) -> c_int {
         None | Some("init") => cmd_init(),
         Some("reload") => cmd_reload(),
         Some("status") => cmd_status(),
+        Some("import-history") => cmd_import_history(args.get(1).map(String::as_str)),
         Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
         Some(other) => {
             eprintln!(
-                "lumen: unknown subcommand '{other}' (expected: init, reload, status, dedup-history)"
+                "lumen: unknown subcommand '{other}' (expected: init, reload, status, import-history, dedup-history)"
             );
             EXECUTION_FAILURE
         }
@@ -614,6 +616,69 @@ fn cmd_status() -> c_int {
         cfg.alias_expand.preview,
         cfg.dot_expand.enabled,
         cfg.abbreviations.len(),
+    );
+    EXECUTION_SUCCESS
+}
+
+fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
+    let Some(sym) = symbols() else {
+        return EXECUTION_FAILURE;
+    };
+    let home = shell_var(c"HOME");
+    let source_path = explicit_path
+        .map(PathBuf::from)
+        .or_else(|| shell_var(c"HISTFILE").map(PathBuf::from))
+        .or_else(|| {
+            home.as_deref()
+                .map(|h| PathBuf::from(h).join(".bash_history"))
+        });
+    let Some(src) = source_path else {
+        eprintln!("lumen: could not resolve source history path");
+        return EXECUTION_FAILURE;
+    };
+    let Ok(bytes) = fs::read(&src) else {
+        eprintln!("lumen: could not read {}", src.display());
+        return EXECUTION_FAILURE;
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+    let live_aliases = unsafe { collect_aliases_map(sym) };
+
+    let (added, total) = {
+        let mut st = state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reload_config(&mut st, false);
+        let cfg = effective_config(&st);
+        if st.history_path.is_none() {
+            let lumen_state_dir = shell_var(c"LUMEN_STATE_DIR");
+            let xdg_state_home = shell_var(c"XDG_STATE_HOME");
+            st.history_path = default_history_path(
+                lumen_state_dir.as_deref(),
+                xdg_state_home.as_deref(),
+                home.as_deref(),
+            );
+        }
+        let Some(hpath) = st.history_path.clone() else {
+            eprintln!("lumen: could not resolve Lumen history store path");
+            return EXECUTION_FAILURE;
+        };
+        let _ = st.history.sync_from_disk(&hpath);
+        let added = st
+            .history
+            .import_bash_history(&raw, &live_aliases, &cfg, &histignore);
+        if cfg.history.expand_historical {
+            let _ = st.history.expand_all(None, &live_aliases, &cfg);
+        }
+        if let Err(err) = st.history.compact_to_file(&hpath, cfg.history.max_entries) {
+            eprintln!("lumen: failed to write {}: {err}", hpath.display());
+            return EXECUTION_FAILURE;
+        }
+        (added, st.history.len())
+    };
+    println!(
+        "lumen: imported {added} new entries from {} ({total} total in history store)",
+        src.display()
     );
     EXECUTION_SUCCESS
 }

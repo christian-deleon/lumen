@@ -311,7 +311,13 @@ pub fn builtin_subcommands(cmd: &str) -> &'static [&'static str] {
         "td" => &[
             "today", "inbox", "upcoming", "add", "done", "list", "projects", "labels", "filters",
         ],
-        "lumen" => &["status", "init", "dedup-history"],
+        "lumen" => &[
+            "status",
+            "init",
+            "reload",
+            "import-history",
+            "dedup-history",
+        ],
         "tailscale" => &[
             "status", "up", "down", "ip", "ping", "netcheck", "ssh", "funnel", "serve", "logout",
         ],

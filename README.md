@@ -64,10 +64,11 @@ just install-local
 ## Subcommands & Configuration
 
 ```bash
-lumen init                   # Attach Readline hooks and keybindings (idempotent)
-lumen reload                 # Reload ~/.config/lumen/config.toml immediately
-lumen status                 # Print version, config path, and active feature state
-lumen dedup-history [PATH]   # Deduplicate HISTFILE (defaults to $HISTFILE or ~/.bash_history)
+lumen init                    # Attach Readline hooks and keybindings (idempotent)
+lumen reload                  # Reload ~/.config/lumen/config.toml immediately
+lumen status                  # Print version, config path, and active feature state
+lumen import-history [PATH]   # Import & expand entries from HISTFILE (or PATH) into Lumen's history store
+lumen dedup-history [PATH]    # Deduplicate HISTFILE (defaults to $HISTFILE or ~/.bash_history)
 ```
 
 ### Configuration file
