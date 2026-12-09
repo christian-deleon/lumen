@@ -50,7 +50,8 @@ Because GitHub tag protection and immutable releases are enabled on `v*` tags, c
 Read the commits (and diffs where needed) since `$last_tag` and prepend a new `## [X.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md` in [Keep a Changelog](https://keepachangelog.com/) format:
 
 - Group under only the headings that apply: `Breaking Changes`, `Security`, `Added`, `Changed`, `Fixed`, `Performance`.
-- Write for users upgrading Lumos: clearly call out config default changes, new opt-in flags, and security/behavior fixes; skip internal chores or test-only noise.
+- Write strictly for users upgrading Lumos: clearly call out user-facing features, config default changes, opt-in flags, and security/behavior fixes.
+- Exclude CI/workflow plumbing, runner changes, agent skills, refactors, and test-only commits unless they change user-visible artifacts or installation behavior.
 - Keep all text strictly generic (public repo hygiene).
 
 ### 4. Bump, check, commit, and tag
