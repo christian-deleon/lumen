@@ -18,7 +18,7 @@ use super::keys::{
 use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
 use super::state::{
-    RuntimeState, effective_config, lock_state, refresh_caches, reload_config,
+    RuntimeState, effective_config, lock_state, refresh_caches, reload_config, set_attached,
     spawn_catalog_cache_load,
 };
 use super::symbols::{
@@ -65,10 +65,12 @@ fn cmd_init() -> c_int {
     spawn_catalog_cache_load(&st);
 
     st.attached = true;
+    set_attached(true);
     EXECUTION_SUCCESS
 }
 
 pub(super) fn unload_lumos() {
+    set_attached(false);
     let Some(sym) = symbols() else {
         return;
     };

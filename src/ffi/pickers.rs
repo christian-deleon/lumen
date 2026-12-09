@@ -26,10 +26,10 @@ use super::help_probe::{
     tree_entry_to_picker_item,
 };
 use super::state::{
-    LiveEnv, RuntimeState, current_effective_config, lock_state, refresh_caches,
+    LiveEnv, RuntimeState, current_effective_config, is_attached, lock_state, refresh_caches,
     refresh_catalog_cache,
 };
-use super::symbols::{Symbols, shell_var, symbols};
+use super::symbols::{Symbols, shell_var, symbols, with_blocked_async_signals};
 use super::tty::{run_native_picker, with_cooked_tty};
 
 pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c_int {
@@ -38,7 +38,7 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             return 0;
         };
         let cfg = current_effective_config();
-        if !cfg.features.history_picker {
+        if !is_attached() || !sym.is_primary_prompt() || !cfg.features.history_picker {
             if let Some(fallback) = sym.rl_reverse_search_history {
                 return fallback(count, key);
             }
@@ -278,7 +278,7 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
             return 0;
         };
         let cfg = current_effective_config();
-        if !cfg.features.subcommand_tree {
+        if !is_attached() || !sym.is_primary_prompt() || !cfg.features.subcommand_tree {
             return 0;
         }
         let Some((line, _)) = sym.current_buffer() else {
@@ -417,8 +417,10 @@ fn pick_subcommand_tree(
     let (tx, rx) = mpsc::channel::<PickerItem>();
     let mut picker = PickerState::new_subcommand_tree(Vec::new(), &query.initial_query, true);
     std::thread::scope(|scope| {
-        scope.spawn(move || {
-            stream_and_cache_tree(query, bin_meta, cache_path, cwd, &tx);
+        with_blocked_async_signals(|| {
+            scope.spawn(move || {
+                stream_and_cache_tree(query, bin_meta, cache_path, cwd, &tx);
+            });
         });
         run_native_picker(&mut picker, env, colors, Some(&rx), |_| {})
     })
@@ -434,7 +436,7 @@ pub(super) unsafe extern "C" fn on_display_matches(
             return;
         };
         let cfg = current_effective_config();
-        if num_matches < 2 || matches.is_null() || !cfg.features.tab_picker {
+        if !is_attached() || num_matches < 2 || matches.is_null() || !cfg.features.tab_picker {
             (sym.rl_display_match_list)(matches, num_matches, max_length);
             let _ = (sym.rl_forced_update_display)();
             return;

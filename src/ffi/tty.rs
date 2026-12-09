@@ -39,15 +39,22 @@ fn tty_winsize(fd: c_int) -> (usize, usize) {
     }
 }
 
-/// Wipe ghost text, hand the terminal back to cooked mode, run `f`, and re-prep Readline.
+/// Wipe ghost text, hand the terminal back to cooked mode, run `f`, and re-prep Readline even on unwind.
 pub(super) fn with_cooked_tty<T>(sym: &Symbols, f: impl FnOnce() -> T) -> T {
+    struct TermPrepGuard<'a>(&'a Symbols);
+    impl Drop for TermPrepGuard<'_> {
+        fn drop(&mut self) {
+            let prep =
+                unsafe { (*self.0.rl_prep_term_function).unwrap_or(self.0.rl_prep_terminal) };
+            unsafe { prep(1) };
+        }
+    }
+
     suppress_ghost_and_redisplay();
     let deprep = unsafe { (*sym.rl_deprep_term_function).unwrap_or(sym.rl_deprep_terminal) };
     unsafe { deprep() };
-    let out = f();
-    let prep = unsafe { (*sym.rl_prep_term_function).unwrap_or(sym.rl_prep_terminal) };
-    unsafe { prep(1) };
-    out
+    let _prep_guard = TermPrepGuard(sym);
+    f()
 }
 
 pub(super) fn run_native_picker<F>(

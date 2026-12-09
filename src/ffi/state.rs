@@ -21,7 +21,7 @@ use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
 use super::help_probe::{maybe_spawn_background_probe, take_tree_cache_dirty};
-use super::symbols::{Symbols, shell_var};
+use super::symbols::{Symbols, shell_var, spawn_masked_thread};
 
 const PATH_REFRESH_TTL: Duration = Duration::from_secs(300);
 const FS_MEMO_TTL: Duration = Duration::from_secs(2);
@@ -171,12 +171,32 @@ impl RuntimeState {
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();
+static ATTACHED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn set_attached(attached: bool) {
+    ATTACHED.store(attached, Ordering::Release);
+}
+
+pub(super) fn is_attached() -> bool {
+    ATTACHED.load(Ordering::Acquire)
+}
 
 pub(super) fn lock_state() -> MutexGuard<'static, RuntimeState> {
     STATE
         .get_or_init(|| Mutex::new(RuntimeState::default()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(super) fn try_lock_state() -> Option<MutexGuard<'static, RuntimeState>> {
+    match STATE
+        .get_or_init(|| Mutex::new(RuntimeState::default()))
+        .try_lock()
+    {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
@@ -340,56 +360,54 @@ fn maybe_spawn_path_scan(st: &mut RuntimeState, path_raw: String, force: bool) {
     PATH_SCAN_RESCAN_REQUESTED.store(false, Ordering::Release);
     st.path_scan_requested_raw.clone_from(&path_raw);
 
-    let spawned = std::thread::Builder::new()
-        .name("lumos-path-scan".to_string())
-        .spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    PATH_SCAN_ACTIVE.store(false, Ordering::Release);
-                }
+    let spawned = spawn_masked_thread("lumos-path-scan", move || {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                PATH_SCAN_ACTIVE.store(false, Ordering::Release);
             }
-            let _guard = ActiveGuard;
+        }
+        let _guard = ActiveGuard;
 
-            let (fast_dirs, slow_dirs) = split_unique_path_dirs(&path_raw);
-            let cache_mutex = PATH_DIR_CACHE.get_or_init(|| Mutex::new(PathDirCache::new()));
-            let mut cache = cache_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (fast_dirs, slow_dirs) = split_unique_path_dirs(&path_raw);
+        let cache_mutex = PATH_DIR_CACHE.get_or_init(|| Mutex::new(PathDirCache::new()));
+        let mut cache = cache_mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-            let fast_bins = cache.scan_dirs(&fast_dirs);
-            if slow_dirs.is_empty() {
-                cache.retain_dirs(&fast_dirs);
-                publish_path_snapshot(PathScanSnapshot {
-                    path_raw,
-                    bins: fast_bins,
-                    is_final: true,
-                });
-                return;
-            }
-
-            // Publish native Linux commands right away so highlighting and suggestions work
-            // immediately while slow cross-boundary mounts (e.g. WSL `/mnt/c`) scan.
-            publish_path_snapshot(PathScanSnapshot {
-                path_raw: path_raw.clone(),
-                bins: fast_bins.clone(),
-                is_final: false,
-            });
-
-            let slow_bins = cache.scan_dirs(&slow_dirs);
-            let mut all_bins = fast_bins;
-            all_bins.extend(slow_bins);
-
-            let mut active_dirs = fast_dirs;
-            active_dirs.extend(slow_dirs);
-            cache.retain_dirs(&active_dirs);
-
+        let fast_bins = cache.scan_dirs(&fast_dirs);
+        if slow_dirs.is_empty() {
+            cache.retain_dirs(&fast_dirs);
             publish_path_snapshot(PathScanSnapshot {
                 path_raw,
-                bins: all_bins,
+                bins: fast_bins,
                 is_final: true,
             });
+            return;
+        }
+
+        // Publish native Linux commands right away so highlighting and suggestions work
+        // immediately while slow cross-boundary mounts (e.g. WSL `/mnt/c`) scan.
+        publish_path_snapshot(PathScanSnapshot {
+            path_raw: path_raw.clone(),
+            bins: fast_bins.clone(),
+            is_final: false,
         });
+
+        let slow_bins = cache.scan_dirs(&slow_dirs);
+        let mut all_bins = fast_bins;
+        all_bins.extend(slow_bins);
+
+        let mut active_dirs = fast_dirs;
+        active_dirs.extend(slow_dirs);
+        cache.retain_dirs(&active_dirs);
+
+        publish_path_snapshot(PathScanSnapshot {
+            path_raw,
+            bins: all_bins,
+            is_final: true,
+        });
+    });
 
     if spawned.is_err() {
         PATH_SCAN_ACTIVE.store(false, Ordering::Release);
@@ -469,23 +487,21 @@ pub(super) fn spawn_catalog_cache_load(st: &RuntimeState) {
     {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("lumos-catalog".to_string())
-        .spawn(move || {
-            struct ActiveGuard;
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    CATALOG_LOAD_ACTIVE.store(false, Ordering::Release);
-                }
+    let spawned = spawn_masked_thread("lumos-catalog", move || {
+        struct ActiveGuard;
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                CATALOG_LOAD_ACTIVE.store(false, Ordering::Release);
             }
-            let _guard = ActiveGuard;
-            let snap = build_catalog_snapshot(&state_dir);
-            let slot = CATALOG_LOAD_RESULT.get_or_init(|| Mutex::new(None));
-            let mut guard = slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *guard = Some(snap);
-        });
+        }
+        let _guard = ActiveGuard;
+        let snap = build_catalog_snapshot(&state_dir);
+        let slot = CATALOG_LOAD_RESULT.get_or_init(|| Mutex::new(None));
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(snap);
+    });
     if spawned.is_err() {
         CATALOG_LOAD_ACTIVE.store(false, Ordering::Release);
     }

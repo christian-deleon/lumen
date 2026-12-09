@@ -19,7 +19,8 @@ use crate::suggest::next_suggestion_word;
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{
-    current_effective_config, effective_config, ensure_history_lines_cache, lock_state,
+    current_effective_config, effective_config, ensure_history_lines_cache, is_attached,
+    lock_state, try_lock_state,
 };
 use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
 
@@ -66,6 +67,9 @@ pub(super) unsafe extern "C" fn on_forward_word_or_accept(count: c_int, key: c_i
 }
 
 fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
+    if !is_attached() || !sym.is_primary_prompt() {
+        return false;
+    }
     let Some((line, point)) = sym.current_buffer() else {
         return false;
     };
@@ -118,7 +122,9 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
 
 pub(super) unsafe extern "C" fn on_fuzzy_next(_count: c_int, _key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        cycle_fuzzy(1);
+        if is_attached() && symbols().is_some_and(Symbols::is_primary_prompt) {
+            cycle_fuzzy(1);
+        }
         0
     }))
     .unwrap_or(0)
@@ -126,7 +132,9 @@ pub(super) unsafe extern "C" fn on_fuzzy_next(_count: c_int, _key: c_int) -> c_i
 
 pub(super) unsafe extern "C" fn on_fuzzy_prev(_count: c_int, _key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
-        cycle_fuzzy(-1);
+        if is_attached() && symbols().is_some_and(Symbols::is_primary_prompt) {
+            cycle_fuzzy(-1);
+        }
         0
     }))
     .unwrap_or(0)
@@ -156,8 +164,14 @@ pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !current_effective_config().features.history_search {
+        if !is_attached()
+            || !sym.is_primary_prompt()
+            || !current_effective_config().features.history_search
+        {
             return (sym.rl_get_previous_history)(count, key);
+        }
+        if !is_attached() || !sym.is_primary_prompt() {
+            return 0;
         }
         let Some((line, _)) = sym.current_buffer() else {
             return (sym.rl_get_previous_history)(count, key);
@@ -186,8 +200,14 @@ pub(super) unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_i
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !current_effective_config().features.history_search {
+        if !is_attached()
+            || !sym.is_primary_prompt()
+            || !current_effective_config().features.history_search
+        {
             return (sym.rl_get_next_history)(count, key);
+        }
+        if !is_attached() || !sym.is_primary_prompt() {
+            return 0;
         }
         let Some((line, _)) = sym.current_buffer() else {
             return (sym.rl_get_next_history)(count, key);
@@ -208,7 +228,10 @@ pub(super) unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !current_effective_config().features.sudo_toggle {
+        if !is_attached()
+            || !sym.is_primary_prompt()
+            || !current_effective_config().features.sudo_toggle
+        {
             return 0;
         }
         let Some((line, point)) = sym.current_buffer() else {
@@ -229,6 +252,9 @@ pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_
         let Some(sym) = symbols() else {
             return 0;
         };
+        if !is_attached() || !sym.is_primary_prompt() {
+            return 0;
+        }
         let Some((line, _)) = sym.current_buffer() else {
             return 0;
         };
@@ -254,6 +280,12 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         let Some(sym) = symbols() else {
             return 0;
         };
+        if !is_attached() || !sym.is_primary_prompt() {
+            if let Some(mut st) = try_lock_state() {
+                st.clear_suggestions();
+            }
+            return (sym.rl_newline)(count, key);
+        }
         let cfg = current_effective_config();
         let raw_line_opt = sym.current_buffer().map(|(l, _)| l);
         let live_aliases = sym.collect_aliases_map();

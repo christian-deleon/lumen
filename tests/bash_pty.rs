@@ -610,3 +610,126 @@ fn tab_picker_and_path_ghosts_shell_quote_hostile_filenames_without_executing() 
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn read_e_heredocs_multiline_strings_and_unload_are_isolated_from_lumos() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let out_read = tmp.path().join("read_val");
+    let out_heredoc = tmp.path().join("heredoc_val");
+    let out_multi = tmp.path().join("multi_val");
+
+    let rc = tmp.path().join("bashrc_primary");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='PRIM_PROMPT> '\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             alias k='kubectl'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+
+    // B: `read -e` must neither expand aliases nor record input to history.tsv/stats.tsv.
+    transcript.clear();
+    master
+        .write_all(
+            format!(
+                "read -e -p 'PW: ' pw && printf '%s' \"$pw\" > '{}'\r",
+                out_read.display()
+            )
+            .as_bytes(),
+        )
+        .expect("start read -e");
+    expect_out(&mut master, &mut transcript, "PW: ");
+    master
+        .write_all(b"k correct horse battery\r")
+        .expect("type read -e input");
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+    assert_eq!(
+        fs::read_to_string(&out_read).expect("read_val"),
+        "k correct horse battery"
+    );
+
+    // C: heredoc body and multi-line double-quoted string must not expand aliases or dot-paths.
+    transcript.clear();
+    master
+        .write_all(
+            format!(
+                "cat <<'EOF' > '{}'\rk is a letter\rsee ... for details\rEOF\r",
+                out_heredoc.display()
+            )
+            .as_bytes(),
+        )
+        .expect("run heredoc");
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+    assert_eq!(
+        fs::read_to_string(&out_heredoc).expect("heredoc_val"),
+        "k is a letter\nsee ... for details\n"
+    );
+
+    transcript.clear();
+    master
+        .write_all(
+            format!(
+                "printf '%s' \"first\rk second\" > '{}'\r",
+                out_multi.display()
+            )
+            .as_bytes(),
+        )
+        .expect("run multiline quote");
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+    assert_eq!(
+        fs::read_to_string(&out_multi).expect("multi_val"),
+        "first\nk second"
+    );
+
+    if let Ok(hist) = fs::read_to_string(state_dir.join("history.tsv")) {
+        assert!(
+            !hist.contains("correct horse battery"),
+            "read -e input leaked into history.tsv: {hist}"
+        );
+        assert!(
+            !hist.contains("k is a letter"),
+            "heredoc body leaked into history.tsv: {hist}"
+        );
+    }
+    if let Ok(stats) = fs::read_to_string(state_dir.join("stats.tsv")) {
+        assert!(
+            !stats.contains("correct horse battery"),
+            "read -e input leaked into stats.tsv: {stats}"
+        );
+    }
+
+    // T3: `enable -d lumos` must disable Alt+S and Shift+Tab callbacks too.
+    transcript.clear();
+    master
+        .write_all(b"enable -d lumos\r")
+        .expect("unload lumos");
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+    transcript.clear();
+    master
+        .write_all(b"echo unloaded_ok\x1bs\r")
+        .expect("Alt+S after unload must not insert sudo");
+    expect_out(&mut master, &mut transcript, "unloaded_ok\r\n");
+    expect_out(&mut master, &mut transcript, "PRIM_PROMPT> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

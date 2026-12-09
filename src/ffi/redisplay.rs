@@ -17,8 +17,9 @@ use crate::stats::now_epoch;
 use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest_ghost};
 
 use super::state::{
-    LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, lock_state,
+    LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
     maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
+    try_lock_state,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -53,7 +54,7 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         let Some(sym) = symbols() else {
             return;
         };
-        if term_is_dumb() {
+        if !is_attached() || term_is_dumb() {
             (sym.rl_redisplay)();
             return;
         }
@@ -107,6 +108,9 @@ pub(super) unsafe extern "C" fn on_redisplay() {
 }
 
 unsafe fn is_sigwinch_redisplay(sym: &Symbols) -> bool {
+    if !sym.is_primary_prompt() {
+        return false;
+    }
     let rl_state = unsafe { *sym.rl_readline_state };
     if (rl_state & RL_STATE_SIGHANDLER) == 0 || (rl_state & RL_STATE_REDISPLAYING) != 0 {
         return false;
@@ -123,6 +127,9 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
         | RL_STATE_MOREINPUT
         | RL_STATE_VIMOTION
         | RL_STATE_READSTR;
+    if !sym.is_primary_prompt() {
+        return false;
+    }
     let rl_state = unsafe { *sym.rl_readline_state };
     if (rl_state & special_mask) != 0 {
         return false;
@@ -144,8 +151,11 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
 }
 
 unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
-    let mut st = lock_state();
-    if !st.suppress_ghost && st.last_submitted_cmd.is_some() {
+    let in_sighandler = (unsafe { *sym.rl_readline_state } & RL_STATE_SIGHANDLER) != 0;
+    let Some(mut st) = try_lock_state() else {
+        return;
+    };
+    if !in_sighandler && !st.suppress_ghost && st.last_submitted_cmd.is_some() {
         let cfg = refresh_effective_config(&mut st);
         finalize_previous_command(sym, &mut st, &cfg);
     }
@@ -157,10 +167,12 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
         st.fuzzy_index = 0;
         return;
     }
-    refresh_caches(sym, &mut st, false);
+    if !in_sighandler {
+        refresh_caches(sym, &mut st, false);
+    }
     let cfg = effective_config(&st);
 
-    if cfg.features.subcommand_tree {
+    if !in_sighandler && cfg.features.subcommand_tree {
         maybe_trigger_background_probe(&mut st, line);
     }
 

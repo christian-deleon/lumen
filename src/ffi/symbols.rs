@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::OnceLock;
 
 pub(super) const EXECUTION_SUCCESS: c_int = 0;
@@ -87,8 +89,15 @@ pub(super) struct Symbols {
     pub(super) find_function: unsafe extern "C" fn(*const c_char) -> *const c_void,
     pub(super) find_alias: unsafe extern "C" fn(*const c_char) -> *const AliasEntry,
     pub(super) all_aliases: Option<unsafe extern "C" fn() -> *mut *const AliasEntry>,
+    pub(super) xfree: Option<unsafe extern "C" fn(*mut c_void)>,
     pub(super) get_string_value: unsafe extern "C" fn(*const c_char) -> *const c_char,
     pub(super) last_command_exit_value: Option<*mut c_int>,
+    pub(super) executing_builtin: Option<*const c_int>,
+    pub(super) need_here_doc: Option<*const c_int>,
+    pub(super) here_doc_first_line: Option<*const c_int>,
+    pub(super) current_prompt_string: Option<*const *const c_char>,
+    pub(super) ps1_prompt: Option<*const *const c_char>,
+    pub(super) ps2_prompt: Option<*const *const c_char>,
 }
 
 unsafe impl Send for Symbols {}
@@ -225,12 +234,29 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"all_aliases",
             unsafe extern "C" fn() -> *mut *const AliasEntry
         ),
+        xfree: opt_sym_fn!(c"xfree", unsafe extern "C" fn(*mut c_void)),
         get_string_value: sym_fn!(
             c"get_string_value",
             unsafe extern "C" fn(*const c_char) -> *const c_char
         ),
         last_command_exit_value: unsafe {
             lookup(c"last_command_exit_value").map(<*mut c_void>::cast::<c_int>)
+        },
+        executing_builtin: unsafe {
+            lookup(c"executing_builtin").map(|p| p.cast_const().cast::<c_int>())
+        },
+        need_here_doc: unsafe { lookup(c"need_here_doc").map(|p| p.cast_const().cast::<c_int>()) },
+        here_doc_first_line: unsafe {
+            lookup(c"here_doc_first_line").map(|p| p.cast_const().cast::<c_int>())
+        },
+        current_prompt_string: unsafe {
+            lookup(c"current_prompt_string").map(|p| p.cast_const().cast::<*const c_char>())
+        },
+        ps1_prompt: unsafe {
+            lookup(c"ps1_prompt").map(|p| p.cast_const().cast::<*const c_char>())
+        },
+        ps2_prompt: unsafe {
+            lookup(c"ps2_prompt").map(|p| p.cast_const().cast::<*const c_char>())
         },
     })
 }
@@ -243,6 +269,89 @@ pub(super) fn pin_self_dso() {
     if unsafe { libc::dladdr(addr, &raw mut info) } != 0 && !info.dli_fname.is_null() {
         unsafe {
             let _ = libc::dlopen(info.dli_fname, libc::RTLD_NOLOAD | libc::RTLD_NODELETE);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[allow(dead_code)]
+pub(super) fn is_effective_root() -> bool {
+    effective_uid() == 0
+}
+
+/// Run `f` while blocking asynchronous process signals on the calling thread so spawned worker
+/// threads inherit a masked signal set and Bash's single-threaded signal handlers only run on the
+/// main thread.
+pub(super) fn with_blocked_async_signals<T>(f: impl FnOnce() -> T) -> T {
+    struct MaskGuard {
+        old: libc::sigset_t,
+        active: bool,
+    }
+    impl Drop for MaskGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    libc::pthread_sigmask(
+                        libc::SIG_SETMASK,
+                        &raw const self.old,
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut block: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+    let active = unsafe {
+        libc::sigfillset(&raw mut block);
+        libc::sigdelset(&raw mut block, libc::SIGBUS);
+        libc::sigdelset(&raw mut block, libc::SIGFPE);
+        libc::sigdelset(&raw mut block, libc::SIGILL);
+        libc::sigdelset(&raw mut block, libc::SIGSEGV);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const block, &raw mut old) == 0
+    };
+    let _guard = MaskGuard { old, active };
+    f()
+}
+
+pub(super) fn spawn_masked_thread<F, T>(
+    name: &str,
+    f: F,
+) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    with_blocked_async_signals(|| std::thread::Builder::new().name(name.to_string()).spawn(f))
+}
+
+/// Configure a probe child process to run with an unblocked signal mask in its own detached
+/// session/process group (no `/dev/tty` access, killable as a group).
+#[allow(dead_code)]
+pub(super) fn configure_isolated_probe_command(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn kill_process_group(pgid: u32) {
+    if let Ok(pid) = libc::pid_t::try_from(pgid)
+        && pid > 0
+    {
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
         }
     }
 }
@@ -295,6 +404,35 @@ pub(super) fn shell_var(name: &CStr) -> Option<String> {
 }
 
 impl Symbols {
+    /// Returns `true` only when Bash is reading a top-level command at the primary `PS1` prompt
+    /// (not `read -e`, heredoc bodies, or `PS2` continuation lines).
+    pub(super) fn is_primary_prompt(&self) -> bool {
+        let rl_state = unsafe { *self.rl_readline_state };
+        if (rl_state & RL_STATE_READSTR) != 0 {
+            return false;
+        }
+        if self.executing_builtin.is_some_and(|p| unsafe { *p != 0 }) {
+            return false;
+        }
+        if self.need_here_doc.is_some_and(|p| unsafe { *p != 0 })
+            || self.here_doc_first_line.is_some_and(|p| unsafe { *p != 0 })
+        {
+            return false;
+        }
+        if let (Some(cur_p), Some(ps1_p), Some(ps2_p)) =
+            (self.current_prompt_string, self.ps1_prompt, self.ps2_prompt)
+        {
+            let (cur, p1, p2) = unsafe { (*cur_p, *ps1_p, *ps2_p) };
+            if !cur.is_null() && !p2.is_null() && cur == p2 && p1 != p2 {
+                return false;
+            }
+            if !p1.is_null() && cur != p1 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn readline_version(&self) -> Option<String> {
         let ptr = unsafe { *self.rl_library_version? };
         if ptr.is_null() {
@@ -532,7 +670,11 @@ impl Symbols {
             i += 1;
         }
         unsafe {
-            libc::free(arr.cast());
+            if let Some(xf) = self.xfree {
+                xf(arr.cast());
+            } else {
+                libc::free(arr.cast());
+            }
         }
         map
     }
