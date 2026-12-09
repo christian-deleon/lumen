@@ -1,14 +1,14 @@
 ---
 name: release
-description: Cut and publish a Lumos release end to end — review commits since the last tag, update CHANGELOG.md, run `just release`, push the signed tag, monitor GitHub Actions, verify published release notes and assets, and run `just sync-packaging`. Use for /release, 'cut a release', 'trigger a new release', or 'publish vX.Y.Z'.
+description: Cut and publish a Lumos release end to end via a release PR — review commits since the last tag, update CHANGELOG.md, run `just release-prep`, open and merge the release PR into `main`, tag `origin/main` with `just release-tag`, monitor GitHub Actions, verify published release notes and assets, and open a packaging PR via `just sync-packaging`. Use for /release, 'cut a release', 'trigger a new release', or 'publish vX.Y.Z'.
 argument-hint: "[patch|minor|major|X.Y.Z]"
 ---
 
 # Lumos Release
 
-Run the complete Lumos release workflow from commit review through published GitHub Release artifacts, curated `CHANGELOG.md` release notes, and packaging SHA-256 sync.
+Run the complete Lumos release workflow from commit review through a merged release PR, signed tag on `main`, published GitHub Release artifacts, and a follow-up packaging SHA-256 PR.
 
-`CHANGELOG.md` is the single source of truth for release notes: `.github/workflows/release.yml` extracts the `## [X.Y.Z]` section from `CHANGELOG.md` as the GitHub Release body, and `just release` refuses to tag if that heading is missing.
+`CHANGELOG.md` is the single source of truth for release notes: `.github/workflows/release.yml` extracts the `## [X.Y.Z]` section from `CHANGELOG.md` as the GitHub Release body, and both `just release-prep` and `just release-tag` refuse to proceed if that heading is missing.
 
 ## Arguments
 
@@ -22,30 +22,39 @@ Run the complete Lumos release workflow from commit review through published Git
 
 ### 1. Pre-flight & commit inventory
 
-Check the branch, working tree, and commits since the last tag:
+Fetch the latest remote refs and inspect the working tree and commits since the last tag on `origin/main`:
 
 ```bash
+git fetch origin --tags
 git status --short
-git branch --show-current
-last_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-git log --oneline ${last_tag:+${last_tag}..}HEAD
+last_tag="$(git describe --tags --abbrev=0 origin/main 2>/dev/null || true)"
+git log --oneline ${last_tag:+${last_tag}..}origin/main
 ```
 
 Stop if:
 - There are uncommitted changes outside `CHANGELOG.md`.
-- There are no commits since `$last_tag`.
-- You are not on `main` (unless explicitly asked).
+- There are no commits since `$last_tag` on `origin/main`.
+
+This workflow does not require checking out `main` locally, so it works cleanly from linked worktrees.
 
 ### 2. Confirm version and publish authorization
 
-If `$ARGUMENTS` does not specify a version, recommend one from the commits:
+If `$ARGUMENTS` does not specify a version, inspect the commit diffs and recommend one:
 - Breaking change or user-visible default change (pre-1.0: `minor`; post-1.0: `major`)
 - New user-facing feature (`minor`)
 - Bug fixes, performance, or security hardening with no default changes (`patch`)
 
-Because GitHub tag protection and immutable releases are enabled on `v*` tags, confirm the target version `vX.Y.Z` and authorization to push `--follow-tags` before tagging or pushing.
+Because `main` enforces required CI checks and `v*` tags have tag protection and immutable releases, confirm with the user before pushing or tagging:
+- Target version `vX.Y.Z`.
+- Authorization to push the release branch, open and merge the release PR into `main`, push the signed `vX.Y.Z` tag, and open the post-release packaging PR.
 
-### 3. Update `CHANGELOG.md`
+### 3. Branch from `origin/main` & update `CHANGELOG.md`
+
+Create a short-lived release branch from `origin/main`:
+
+```bash
+git switch -c chore/release-X.Y.Z origin/main
+```
 
 Read the commits (and diffs where needed) since `$last_tag` and prepend a new `## [X.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md` in [Keep a Changelog](https://keepachangelog.com/) format:
 
@@ -54,21 +63,35 @@ Read the commits (and diffs where needed) since `$last_tag` and prepend a new `#
 - Exclude CI/workflow plumbing, runner changes, agent skills, refactors, and test-only commits unless they change user-visible artifacts or installation behavior.
 - Keep all text strictly generic (public repo hygiene).
 
-### 4. Bump, check, commit, and tag
+### 4. Prep release commit, open PR, and merge into `main`
 
-Run Lumos's release recipe:
-
-```bash
-just release <patch|minor|major|X.Y.Z>
-```
-
-This verifies `CHANGELOG.md` contains `## [X.Y.Z]`, bumps `Cargo.toml`, `Cargo.lock`, and `README.md`, runs `just check` (`fmt`, `clippy -D warnings`, `nextest`, doctests), commits `Cargo.toml`, `Cargo.lock`, `README.md`, and `CHANGELOG.md` as `chore(release): bump version to X.Y.Z`, and creates a signed tag `vX.Y.Z` (when `user.signingkey` is configured).
-
-### 5. Push and monitor GitHub Actions
+Run Lumos's release prep recipe:
 
 ```bash
-git push --follow-tags
+just release-prep <patch|minor|major|X.Y.Z>
 ```
+
+This verifies `CHANGELOG.md` contains `## [X.Y.Z]`, bumps `Cargo.toml`, `Cargo.lock`, and `README.md`, runs `just check` (`fmt`, `clippy -D warnings`, `nextest`, doctests), and commits `Cargo.toml`, `Cargo.lock`, `README.md`, and `CHANGELOG.md` as `chore(release): bump version to X.Y.Z`.
+
+Push the release branch and open a PR into `main`:
+
+```bash
+git push -u origin chore/release-X.Y.Z
+gh pr create --base main --title "chore(release): bump version to X.Y.Z" --body "Prepare Lumos vX.Y.Z release."
+```
+
+Monitor the PR's required checks (`check (ubuntu-latest)`, `check (macos-latest)`, `security`) until all pass. Once green, merge the PR into `main` (`gh pr merge --merge --delete-branch`).
+
+### 5. Tag `origin/main`, push tag, and monitor release workflow
+
+Once the release PR is merged, tag the merged commit on `origin/main` and push only the tag:
+
+```bash
+just release-tag
+git push origin vX.Y.Z
+```
+
+`just release-tag` fetches `origin`, verifies `origin/main` has matching `Cargo.toml` and `CHANGELOG.md` entries, and creates the signed `vX.Y.Z` tag (when `user.signingkey` is configured) on `origin/main`.
 
 List the triggered runs with `gh run list --limit 5` and monitor the `release` workflow (`vX.Y.Z`) until all jobs (`test`, `build-linux`, `build-macos`, `publish`) complete. Report immediately with job status and failure logs if any job fails or is cancelled.
 
@@ -84,19 +107,21 @@ Confirm:
 - `body` matches the `## [X.Y.Z]` section from `CHANGELOG.md`.
 - All four platform tarballs (`linux_x86_64`, `linux_aarch64`, `darwin_aarch64`, `darwin_x86_64`) and `checksums.txt` are attached.
 
-### 7. Sync packaging manifests
+### 7. Sync packaging manifests via PR
 
-Update `packaging/aur/lumos-bin/PKGBUILD` and `packaging/homebrew/lumos.rb` from the published `checksums.txt`:
+Create a follow-up branch from `origin/main` and update `packaging/aur/lumos-bin/PKGBUILD` and `packaging/homebrew/lumos.rb` from the published `checksums.txt`:
 
 ```bash
+git fetch origin
+git switch -c build/packaging-X.Y.Z origin/main
 just sync-packaging vX.Y.Z
 ```
 
-Inspect `git diff packaging/`, then commit locally:
+Inspect `git diff packaging/`, commit locally, and open a PR (asking before pushing/opening if the user has not already authorized post-release updates):
 
 ```bash
 git add packaging/aur/lumos-bin/PKGBUILD packaging/homebrew/lumos.rb
 git commit -m "build(packaging): populate lumos vX.Y.Z SHA-256 checksums"
+git push -u origin build/packaging-X.Y.Z
+gh pr create --base main --title "build(packaging): populate lumos vX.Y.Z SHA-256 checksums" --body "Sync AUR and Homebrew SHA-256 digests from the published vX.Y.Z release."
 ```
-
-Ask before pushing the packaging commit unless the user already authorized pushing post-release updates.

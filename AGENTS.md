@@ -23,7 +23,8 @@ Lumos runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 ```bash
 just check                    # Mandatory before commit: fmt, clippy (-D warnings), nextest, doctests
 just install-local            # Builds release .so and installs ~/.local/lib/lumos/lumos.so + ~/.local/share/lumos/lumos.bash
-just release <patch|minor|major|X.Y.Z>  # Bumps Cargo.toml, Cargo.lock & README.md, runs check, commits & tags
+just release-prep <patch|minor|major|X.Y.Z>  # Bumps Cargo.toml, Cargo.lock & README.md, runs check & commits for a release PR
+just release-tag [ref]                       # Creates signed vX.Y.Z tag on ref (default: origin/main) after PR merge
 ```
 
 Follow strict red/green TDD for all pure logic modules. Because `lumos.so` is loaded in-process via `enable -f`, already-open shells keep the previous build until `exec bash` or a new terminal is opened.
