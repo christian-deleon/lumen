@@ -2,6 +2,14 @@
 
 Lumos reads `~/.config/lumos/config.toml` (or `$XDG_CONFIG_HOME/lumos/config.toml`, overridden by `LUMOS_CONFIG`). Changes reload automatically on save, or immediately with `lumos reload`.
 
+Lumos never modifies `config.toml` automatically at runtime. To inspect or update your file after upgrading:
+
+```bash
+lumos config default   # Print a full commented reference config.toml
+lumos config diff      # List options missing from your config.toml with their active defaults
+lumos config sync      # Insert missing options as commented lines (follows symlinks for dotfiles)
+```
+
 Environment variables always take precedence over `config.toml`.
 
 ## Full `config.toml`

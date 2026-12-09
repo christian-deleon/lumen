@@ -1,4 +1,4 @@
-//! Safe Bash builtin subcommand handlers: `init`, `reload`, `status`, `import-history`, `dedup-history`.
+//! Safe Bash builtin subcommand handlers: `init`, `reload`, `status`, `doctor`, `config`, `import-history`, `dedup-history`.
 
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -6,8 +6,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::config::LumosConfig;
-use crate::fs_util::{atomic_write_private_state, should_persist_state};
+use crate::config::schema::{
+    find_missing_options, format_config_diff, render_default_config, sync_config_toml,
+};
+use crate::config::{LumosConfig, default_config_path, read_bounded_regular_file};
+use crate::fs_util::{
+    atomic_write_config_preserving_symlink, atomic_write_private_state, should_persist_state,
+};
 use crate::history::{HistoryStore, dedup_history_file, default_history_path};
 use crate::stats::{StatsStore, default_stats_path};
 
@@ -33,11 +38,12 @@ pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
         Some("reload") => cmd_reload(),
         Some("status") => cmd_status(),
         Some("doctor") => cmd_doctor(),
+        Some("config") => cmd_config(args.get(1).map(String::as_str)),
         Some("import-history") => cmd_import_history(args.get(1).map(String::as_str)),
         Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
         Some(other) => {
             eprintln!(
-                "lumos: unknown subcommand '{other}' (expected: init, reload, status, doctor, import-history, dedup-history)"
+                "lumos: unknown subcommand '{other}' (expected: init, reload, status, doctor, config, import-history, dedup-history)"
             );
             EXECUTION_FAILURE
         }
@@ -412,7 +418,7 @@ fn cmd_doctor() -> c_int {
         .unwrap_or_else(|| "unknown".to_string());
     let hook_ok = sym_opt.is_some_and(|s| s.is_redisplay_hook_active(on_redisplay));
 
-    let (attached, cfg_path, hist_path, stats_path, theme_info) = {
+    let (attached, cfg_path_opt, hist_path, stats_path, theme_info) = {
         let mut st = lock_state();
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
@@ -423,9 +429,7 @@ fn cmd_doctor() -> c_int {
         };
         (
             st.attached,
-            st.config_path
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+            st.config_path.clone(),
             st.history_path
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
@@ -435,6 +439,9 @@ fn cmd_doctor() -> c_int {
             theme_info,
         )
     };
+    let cfg_path = cfg_path_opt
+        .as_ref()
+        .map_or_else(|| "none".to_string(), |p| p.display().to_string());
 
     println!("lumos doctor ({})", env!("CARGO_PKG_VERSION"));
     println!("  bash:            {bash_ver}");
@@ -444,6 +451,23 @@ fn cmd_doctor() -> c_int {
     println!("  symbols:         {}", sym_opt.is_some());
     println!("  attached:        {attached} (redisplay_hook_intact={hook_ok})");
     println!("  config:          {cfg_path}");
+    if let Some(ref path) = cfg_path_opt
+        && path.exists()
+        && let Some(raw) = read_bounded_regular_file(path, 1024 * 1024)
+    {
+        match find_missing_options(&raw) {
+            Ok(missing) if !missing.is_empty() => {
+                println!(
+                    "  config_updates:  {} option(s) not in config.toml (run 'lumos config diff' or 'lumos config sync')",
+                    missing.len()
+                );
+            }
+            Err(err) => {
+                println!("  config_warning:  {err}");
+            }
+            Ok(_) => {}
+        }
+    }
     println!("  history_store:   {hist_path}");
     println!("  stats_store:     {stats_path}");
     if attached && !hook_ok {
@@ -452,6 +476,133 @@ fn cmd_doctor() -> c_int {
         );
     }
     EXECUTION_SUCCESS
+}
+
+fn resolve_config_path() -> Option<PathBuf> {
+    let lumos_config = shell_var(c"LUMOS_CONFIG");
+    let xdg_config_home = shell_var(c"XDG_CONFIG_HOME");
+    let home = shell_var(c"HOME");
+    default_config_path(
+        lumos_config.as_deref(),
+        xdg_config_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn cmd_config(action: Option<&str>) -> c_int {
+    match action {
+        Some("default") => {
+            print!("{}", render_default_config());
+            EXECUTION_SUCCESS
+        }
+        Some("diff") => cmd_config_diff(),
+        Some("sync") => cmd_config_sync(),
+        None | Some("help" | "-h" | "--help") => {
+            println!("usage: lumos config <default|diff|sync>");
+            EXECUTION_SUCCESS
+        }
+        Some(other) => {
+            eprintln!("lumos: unknown config subcommand '{other}' (expected: default, diff, sync)");
+            EXECUTION_FAILURE
+        }
+    }
+}
+
+fn cmd_config_diff() -> c_int {
+    let Some(path) = resolve_config_path() else {
+        eprintln!("lumos: could not resolve config.toml path");
+        return EXECUTION_FAILURE;
+    };
+    if !path.exists() {
+        println!(
+            "lumos: no config file at {} (using all defaults)",
+            path.display()
+        );
+        println!(
+            "run 'lumos config default' to view defaults or 'lumos config sync' to create one"
+        );
+        return EXECUTION_SUCCESS;
+    }
+    let Some(raw) = read_bounded_regular_file(&path, 1024 * 1024) else {
+        eprintln!("lumos: could not read {}", path.display());
+        return EXECUTION_FAILURE;
+    };
+    match find_missing_options(&raw) {
+        Ok(missing) if missing.is_empty() => {
+            println!("lumos: config is up to date ({})", path.display());
+            EXECUTION_SUCCESS
+        }
+        Ok(missing) => {
+            println!(
+                "lumos: {} option(s) not in {}:",
+                missing.len(),
+                path.display()
+            );
+            print!("{}", format_config_diff(&missing));
+            EXECUTION_SUCCESS
+        }
+        Err(err) => {
+            eprintln!("lumos: {}: {err}", path.display());
+            EXECUTION_FAILURE
+        }
+    }
+}
+
+fn cmd_config_sync() -> c_int {
+    let Some(path) = resolve_config_path() else {
+        eprintln!("lumos: could not resolve config.toml path");
+        return EXECUTION_FAILURE;
+    };
+    if path.exists() {
+        let Some(raw) = read_bounded_regular_file(&path, 1024 * 1024) else {
+            eprintln!("lumos: could not read {}", path.display());
+            return EXECUTION_FAILURE;
+        };
+        let res = match sync_config_toml(&raw) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("lumos: {}: {err}", path.display());
+                return EXECUTION_FAILURE;
+            }
+        };
+        if res.added.is_empty() {
+            println!("lumos: config is already up to date ({})", path.display());
+            return EXECUTION_SUCCESS;
+        }
+        match atomic_write_config_preserving_symlink(&path, res.content.as_bytes(), "config-sync") {
+            Ok(written) => {
+                let mut st = lock_state();
+                reload_config(&mut st, true);
+                println!(
+                    "lumos: added {} commented option(s) to {}",
+                    res.added.len(),
+                    written.display()
+                );
+                EXECUTION_SUCCESS
+            }
+            Err(err) => {
+                eprintln!("lumos: could not write {}: {err}", path.display());
+                EXECUTION_FAILURE
+            }
+        }
+    } else {
+        let content = render_default_config();
+        match atomic_write_config_preserving_symlink(&path, content.as_bytes(), "config-sync") {
+            Ok(written) => {
+                let mut st = lock_state();
+                reload_config(&mut st, true);
+                println!(
+                    "lumos: created {} with commented defaults",
+                    written.display()
+                );
+                EXECUTION_SUCCESS
+            }
+            Err(err) => {
+                eprintln!("lumos: could not write {}: {err}", path.display());
+                EXECUTION_FAILURE
+            }
+        }
+    }
 }
 
 fn cmd_import_history(explicit_path: Option<&str>) -> c_int {

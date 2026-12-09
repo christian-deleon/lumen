@@ -59,7 +59,7 @@ static LONG_DOC: NullTermDocs = NullTermDocs([
     c"Attach native ghost autosuggestions, inline fuzzy suggestions, syntax".as_ptr(),
     c"highlighting, and native fuzzy pickers (Ctrl+R, Tab, Shift+Tab) to Readline.".as_ptr(),
     c"".as_ptr(),
-    c"Subcommands: init | reload | status | doctor | import-history [PATH] | dedup-history [PATH]"
+    c"Subcommands: init | reload | status | doctor | config <default|diff|sync> | import-history [PATH] | dedup-history [PATH]"
         .as_ptr(),
     ptr::null(),
 ]);
@@ -71,9 +71,8 @@ pub static mut lumos_struct: BashBuiltin = BashBuiltin {
     function: lumos_builtin,
     flags: BUILTIN_ENABLED,
     long_doc: LONG_DOC.0.as_ptr(),
-    short_doc:
-        c"lumos [init | reload | status | doctor | import-history [PATH] | dedup-history [PATH]]"
-            .as_ptr(),
+    short_doc: c"lumos [init | reload | status | doctor | config <default|diff|sync> | import-history [PATH] | dedup-history [PATH]]"
+        .as_ptr(),
     handle: ptr::null(),
 };
 
