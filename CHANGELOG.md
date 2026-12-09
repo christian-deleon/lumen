@@ -2,6 +2,14 @@
 
 All notable changes to Lumos are documented in this file.
 
+## [0.3.1] - 2026-12-09
+
+Includes all security hardening and opt-in default changes from `0.3.0` (whose CI run was cancelled before publishing).
+
+### Changed
+- **Release notes sourced from `CHANGELOG.md`**: the release workflow now extracts the matching version section directly from `CHANGELOG.md` into the GitHub Release body, and `just release` verifies the section exists before tagging.
+- **Consolidated macOS release builds**: both `aarch64-apple-darwin` and `x86_64-apple-darwin` release archives now build on a single macOS runner to reduce queue contention.
+
 ## [0.3.0] - 2026-12-09
 
 ### Security
