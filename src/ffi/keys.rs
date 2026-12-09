@@ -1,0 +1,376 @@
+//! Readline keybinding callbacks: ghost acceptance, fuzzy cycling, prefix history search,
+//! `sudo` toggle, in-place expansion, and `Enter` accept-line handling.
+
+#![allow(unsafe_code)]
+
+use std::collections::HashMap;
+use std::ffi::{CString, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::config::LumenConfig;
+use crate::edit::{find_alias_tip, toggle_sudo};
+use crate::expand::expand_line;
+use crate::history::{
+    contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
+};
+use crate::stats::{now_epoch, resolve_scope};
+use crate::suggest::next_suggestion_word;
+
+use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
+use super::state::{current_effective_config, effective_config, lock_state, merged_history_lines};
+use super::symbols::{Symbols, shell_var, symbols};
+
+pub(super) unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, false) {
+            0
+        } else {
+            (sym.rl_forward_char)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_end_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, false) {
+            0
+        } else {
+            (sym.rl_end_of_line)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_forward_word_or_accept(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if try_accept_ghost(sym, true) {
+            0
+        } else {
+            (sym.rl_forward_word)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
+    let Some((line, point)) = sym.current_buffer() else {
+        return false;
+    };
+    if line.is_empty() || point != line.len() || !current_effective_config().features.suggest {
+        return false;
+    }
+    let (ghost_suffix, fuzzy_replacement) = {
+        let mut st = lock_state();
+        if !st.last_ghost.is_empty() {
+            let chunk = if word_only {
+                next_suggestion_word(&st.last_ghost).to_string()
+            } else {
+                std::mem::take(&mut st.last_ghost)
+            };
+            st.prefix_search.reset();
+            (Some(chunk), None)
+        } else if !word_only && let Some(cand) = st.fuzzy_matches.get(st.fuzzy_index).cloned() {
+            st.clear_suggestions();
+            (None, Some(cand))
+        } else {
+            return false;
+        }
+    };
+    if let Some(replacement) = fuzzy_replacement {
+        return sym.replace_line_to_end(&replacement);
+    }
+    let Some(ghost) = ghost_suffix.filter(|g| !g.is_empty()) else {
+        return false;
+    };
+    let Ok(c_ghost) = CString::new(ghost) else {
+        return false;
+    };
+    unsafe {
+        (sym.rl_insert_text)(c_ghost.as_ptr());
+    }
+    true
+}
+
+pub(super) unsafe extern "C" fn on_fuzzy_next(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        cycle_fuzzy(1);
+        0
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_fuzzy_prev(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        cycle_fuzzy(-1);
+        0
+    }))
+    .unwrap_or(0)
+}
+
+fn cycle_fuzzy(delta: isize) {
+    let changed = {
+        let mut st = lock_state();
+        let len = st.fuzzy_matches.len();
+        if len > 1 {
+            let cur = isize::try_from(st.fuzzy_index).unwrap_or(0);
+            let n = isize::try_from(len).unwrap_or(1);
+            let next = (cur + delta).rem_euclid(n);
+            st.fuzzy_index = usize::try_from(next).unwrap_or(0);
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        unsafe { on_redisplay() };
+    }
+}
+
+pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !current_effective_config().features.history_search {
+            return (sym.rl_get_previous_history)(count, key);
+        }
+        let Some((line, _)) = sym.current_buffer() else {
+            return (sym.rl_get_previous_history)(count, key);
+        };
+        let replacement = {
+            let mut st = lock_state();
+            let cfg = effective_config(&st);
+            let history = merged_history_lines(sym, &mut st, &cfg);
+            let refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            let aliases = st.aliases_map.clone();
+            st.prefix_search
+                .step_up_with_aliases(&line, &refs, &aliases)
+        };
+        if let Some(new_line) = replacement {
+            sym.replace_line_to_end(&new_line);
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !current_effective_config().features.history_search {
+            return (sym.rl_get_next_history)(count, key);
+        }
+        let Some((line, _)) = sym.current_buffer() else {
+            return (sym.rl_get_next_history)(count, key);
+        };
+        let replacement = lock_state().prefix_search.step_down(&line);
+        if let Some(new_line) = replacement {
+            sym.replace_line_to_end(&new_line);
+            0
+        } else {
+            (sym.rl_get_next_history)(count, key)
+        }
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !current_effective_config().features.sudo_toggle {
+            return 0;
+        }
+        let Some((line, point)) = sym.current_buffer() else {
+            return 0;
+        };
+        let (updated, new_point) = toggle_sudo(&line, point);
+        if let Ok(c_updated) = CString::new(updated) {
+            (sym.rl_replace_line)(c_updated.as_ptr(), 0);
+            *sym.rl_point = c_int::try_from(new_point).unwrap_or(*sym.rl_end);
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let Some((line, _)) = sym.current_buffer() else {
+            return 0;
+        };
+        let cfg = current_effective_config();
+        let live_aliases = sym.collect_aliases_map();
+        let expanded = expand_line(&line, &live_aliases, &cfg);
+        if expanded.changed && sym.replace_line_to_end(&expanded.line) {
+            let mut st = lock_state();
+            st.last_ghost.clear();
+            st.prefix_search.reset();
+            if expanded.expanded_alias {
+                st.last_expanded_prefix = Some(expanded.line);
+            }
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
+pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let cfg = current_effective_config();
+        let raw_line_opt = sym.current_buffer().map(|(l, _)| l);
+        let live_aliases = sym.collect_aliases_map();
+
+        let (line_opt, mut expanded_alias) =
+            expand_before_accept(sym, raw_line_opt.clone(), &live_aliases, &cfg);
+
+        // Repaint once with ghost suppressed so the expanded line renders cleanly with no ghost residue.
+        let prev_expanded_prefix = {
+            let mut st = lock_state();
+            st.clear_suggestions();
+            st.last_expanded_prefix.take()
+        };
+        if prev_expanded_prefix
+            .as_deref()
+            .is_some_and(|p| line_opt.as_deref().is_some_and(|l| l.starts_with(p)))
+        {
+            expanded_alias = true;
+        }
+        suppress_ghost_and_redisplay();
+
+        let tip = compute_alias_tip(&cfg, expanded_alias, line_opt.as_deref(), &live_aliases);
+        let rc = (sym.rl_newline)(count, key);
+
+        if let Some(ref line) = line_opt
+            && !line.is_empty()
+        {
+            record_accepted_command(raw_line_opt.as_deref().unwrap_or(line.as_str()), line, &cfg);
+        }
+
+        if let Some((alias_name, alias_val)) = tip {
+            print_alias_tip(sym, &alias_name, &alias_val);
+        }
+        rc
+    }))
+    .unwrap_or(0)
+}
+
+fn expand_before_accept(
+    sym: &Symbols,
+    mut line_opt: Option<String>,
+    live_aliases: &HashMap<String, String>,
+    cfg: &LumenConfig,
+) -> (Option<String>, bool) {
+    let mut expanded_alias = false;
+    if let Some(ref line) = line_opt {
+        let trimmed = trim_trailing_unescaped_whitespace(line);
+        let expanded = expand_line(trimmed, live_aliases, cfg);
+        let updated = if expanded.changed {
+            Some(expanded.line)
+        } else if trimmed.len() != line.len() {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+        if let Some(new_line) = updated
+            && sym.replace_line_to_end(&new_line)
+        {
+            line_opt = Some(new_line);
+            expanded_alias = expanded.expanded_alias;
+        }
+    }
+    (line_opt, expanded_alias)
+}
+
+fn compute_alias_tip(
+    cfg: &LumenConfig,
+    expanded_alias: bool,
+    line_opt: Option<&str>,
+    live_aliases: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    if !cfg.features.alias_remind || expanded_alias {
+        return None;
+    }
+    let line = line_opt?;
+    let pairs: Vec<(&str, &str)> = live_aliases
+        .iter()
+        .map(|(n, v)| (n.as_str(), v.as_str()))
+        .collect();
+    find_alias_tip(line, &pairs).map(|(n, v)| (n.to_string(), v.to_string()))
+}
+
+fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumenConfig) {
+    let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+    let ignored = should_ignore_history_line(
+        raw_line,
+        line,
+        &histcontrol,
+        &histignore,
+        &cfg.history.ignore,
+    );
+    let secret = cfg.history.scrub_secrets && (contains_secret(raw_line) || contains_secret(line));
+    if ignored || secret {
+        return;
+    }
+
+    let now = now_epoch();
+    let scope = std::env::current_dir()
+        .ok()
+        .map(|d| resolve_scope(&d))
+        .unwrap_or_default();
+    let mut st = lock_state();
+    if cfg.history.enabled {
+        let hpath = st.history_path.clone();
+        let raw_if_different = (raw_line.trim_end_matches([' ', '\t']) != line).then_some(raw_line);
+        let _ = st.history.record(
+            hpath.as_deref(),
+            line,
+            raw_if_different,
+            &scope,
+            now,
+            0,
+            cfg.history.max_entries,
+        );
+    }
+    if cfg.features.frecency {
+        st.stats
+            .record_with_scope(line, (!scope.is_empty()).then_some(scope.as_str()), now);
+        st.stats_seeded = true;
+        if let Some(path) = st.stats_path.clone() {
+            let _ = st.stats.flush_to_file(&path, now);
+        }
+    }
+    st.last_submitted_cmd = Some(line.to_string());
+}
+
+unsafe fn print_alias_tip(sym: &Symbols, alias_name: &str, alias_val: &str) {
+    let outstream = unsafe { *sym.rl_outstream };
+    if outstream.is_null() {
+        return;
+    }
+    let msg = format!("\x1b[38;5;242m💡 alias: {alias_name}='{alias_val}'\x1b[0m\r\n");
+    unsafe {
+        let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);
+        let _ = libc::fflush(outstream);
+    }
+}

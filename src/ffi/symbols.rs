@@ -1,0 +1,427 @@
+//! Runtime `dlsym(RTLD_DEFAULT, ...)` symbol resolution and thin Readline/Bash wrappers.
+
+#![allow(unsafe_code)]
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::OnceLock;
+
+pub(super) const EXECUTION_SUCCESS: c_int = 0;
+pub(super) const EXECUTION_FAILURE: c_int = 1;
+
+// Readline state flags that own the prompt/message area; skip overpainting while active.
+pub(super) const RL_STATE_ISEARCH: libc::c_ulong = 0x0000_0080;
+pub(super) const RL_STATE_NSEARCH: libc::c_ulong = 0x0000_0100;
+pub(super) const RL_STATE_SEARCH: libc::c_ulong = 0x0000_0200;
+pub(super) const RL_STATE_NUMERICARG: libc::c_ulong = 0x0000_0400;
+pub(super) const RL_STATE_MOREINPUT: libc::c_ulong = 0x0002_0000;
+
+#[repr(C)]
+pub(super) struct HistEntry {
+    pub(super) line: *const c_char,
+    pub(super) timestamp: *const c_char,
+    pub(super) data: *mut c_void,
+}
+
+#[repr(C)]
+pub(super) struct AliasEntry {
+    pub(super) name: *const c_char,
+    pub(super) value: *const c_char,
+    pub(super) flags: c_char,
+}
+
+pub(super) type VoidFn = unsafe extern "C" fn();
+pub(super) type VIntFn = unsafe extern "C" fn(c_int);
+pub(super) type RlCommandFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
+pub(super) type DisplayMatchesFn = unsafe extern "C" fn(*mut *mut c_char, c_int, c_int);
+
+pub(super) struct Symbols {
+    pub(super) rl_redisplay_function: *mut Option<VoidFn>,
+    pub(super) rl_redisplay: VoidFn,
+    pub(super) rl_forced_update_display: unsafe extern "C" fn() -> c_int,
+    pub(super) rl_line_buffer: *mut *mut c_char,
+    pub(super) rl_point: *mut c_int,
+    pub(super) rl_end: *mut c_int,
+    pub(super) rl_prompt: *mut *const c_char,
+    pub(super) rl_display_prompt: *mut *const c_char,
+    pub(super) rl_readline_state: *mut libc::c_ulong,
+    pub(super) rl_outstream: *mut *mut libc::FILE,
+    pub(super) rl_screenwidth: *mut c_int,
+    pub(super) rl_insert_text: unsafe extern "C" fn(*const c_char) -> c_int,
+    pub(super) rl_delete_text: unsafe extern "C" fn(c_int, c_int) -> c_int,
+    pub(super) rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
+    pub(super) rl_bind_keyseq: unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int,
+    pub(super) rl_forward_char: RlCommandFn,
+    pub(super) rl_forward_word: RlCommandFn,
+    pub(super) rl_end_of_line: RlCommandFn,
+    pub(super) rl_newline: RlCommandFn,
+    pub(super) rl_get_previous_history: RlCommandFn,
+    pub(super) rl_get_next_history: RlCommandFn,
+    pub(super) rl_reverse_search_history: Option<RlCommandFn>,
+    pub(super) rl_complete: RlCommandFn,
+    pub(super) rl_last_func: Option<*mut Option<RlCommandFn>>,
+    pub(super) rl_completion_display_matches_hook: *mut Option<DisplayMatchesFn>,
+    pub(super) rl_display_match_list: DisplayMatchesFn,
+    pub(super) rl_filename_completion_desired: *mut c_int,
+    pub(super) rl_deprep_term_function: *mut Option<VoidFn>,
+    pub(super) rl_deprep_terminal: VoidFn,
+    pub(super) rl_prep_term_function: *mut Option<VIntFn>,
+    pub(super) rl_prep_terminal: VIntFn,
+    pub(super) history_list: unsafe extern "C" fn() -> *const *const HistEntry,
+    pub(super) remove_history: Option<unsafe extern "C" fn(c_int) -> *mut HistEntry>,
+    pub(super) free_history_entry: Option<unsafe extern "C" fn(*mut HistEntry) -> *mut c_void>,
+    pub(super) bash_readline_initialized: *mut c_int,
+    pub(super) initialize_readline: VoidFn,
+    pub(super) find_shell_builtin: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    pub(super) find_function: unsafe extern "C" fn(*const c_char) -> *const c_void,
+    pub(super) find_alias: unsafe extern "C" fn(*const c_char) -> *const AliasEntry,
+    pub(super) all_aliases: Option<unsafe extern "C" fn() -> *mut *const AliasEntry>,
+    pub(super) get_string_value: unsafe extern "C" fn(*const c_char) -> *const c_char,
+    pub(super) last_command_exit_value: Option<*mut c_int>,
+}
+
+unsafe impl Send for Symbols {}
+unsafe impl Sync for Symbols {}
+
+static SYMBOLS: OnceLock<Option<Symbols>> = OnceLock::new();
+
+pub(super) fn symbols() -> Option<&'static Symbols> {
+    SYMBOLS
+        .get_or_init(|| unsafe { resolve_symbols() })
+        .as_ref()
+}
+
+unsafe fn lookup(name: &CStr) -> Option<*mut c_void> {
+    let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!ptr.is_null()).then_some(ptr)
+}
+
+macro_rules! sym_ptr {
+    ($cstr:literal, $ty:ty) => {
+        unsafe { lookup($cstr)?.cast::<$ty>() }
+    };
+}
+
+macro_rules! sym_fn {
+    ($cstr:literal, $ty:ty) => {
+        unsafe { std::mem::transmute::<*mut c_void, $ty>(lookup($cstr)?) }
+    };
+}
+
+macro_rules! opt_sym_fn {
+    ($cstr:literal, $ty:ty) => {
+        unsafe { lookup($cstr).map(|p| std::mem::transmute::<*mut c_void, $ty>(p)) }
+    };
+}
+
+unsafe fn resolve_symbols() -> Option<Symbols> {
+    Some(Symbols {
+        rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
+        rl_redisplay: sym_fn!(c"rl_redisplay", VoidFn),
+        rl_forced_update_display: sym_fn!(
+            c"rl_forced_update_display",
+            unsafe extern "C" fn() -> c_int
+        ),
+        rl_line_buffer: sym_ptr!(c"rl_line_buffer", *mut c_char),
+        rl_point: sym_ptr!(c"rl_point", c_int),
+        rl_end: sym_ptr!(c"rl_end", c_int),
+        rl_prompt: sym_ptr!(c"rl_prompt", *const c_char),
+        rl_display_prompt: sym_ptr!(c"rl_display_prompt", *const c_char),
+        rl_readline_state: sym_ptr!(c"rl_readline_state", libc::c_ulong),
+        rl_outstream: sym_ptr!(c"rl_outstream", *mut libc::FILE),
+        rl_screenwidth: sym_ptr!(c"_rl_screenwidth", c_int),
+        rl_insert_text: sym_fn!(
+            c"rl_insert_text",
+            unsafe extern "C" fn(*const c_char) -> c_int
+        ),
+        rl_delete_text: sym_fn!(
+            c"rl_delete_text",
+            unsafe extern "C" fn(c_int, c_int) -> c_int
+        ),
+        rl_replace_line: sym_fn!(
+            c"rl_replace_line",
+            unsafe extern "C" fn(*const c_char, c_int)
+        ),
+        rl_bind_keyseq: sym_fn!(
+            c"rl_bind_keyseq",
+            unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int
+        ),
+        rl_forward_char: sym_fn!(c"rl_forward_char", RlCommandFn),
+        rl_forward_word: sym_fn!(c"rl_forward_word", RlCommandFn),
+        rl_end_of_line: sym_fn!(c"rl_end_of_line", RlCommandFn),
+        rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
+        rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
+        rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
+        rl_reverse_search_history: opt_sym_fn!(c"rl_reverse_search_history", RlCommandFn),
+        rl_complete: sym_fn!(c"rl_complete", RlCommandFn),
+        rl_last_func: unsafe {
+            lookup(c"rl_last_func").map(<*mut c_void>::cast::<Option<RlCommandFn>>)
+        },
+        rl_completion_display_matches_hook: sym_ptr!(
+            c"rl_completion_display_matches_hook",
+            Option<DisplayMatchesFn>
+        ),
+        rl_display_match_list: sym_fn!(c"rl_display_match_list", DisplayMatchesFn),
+        rl_filename_completion_desired: sym_ptr!(c"rl_filename_completion_desired", c_int),
+        rl_deprep_term_function: sym_ptr!(c"rl_deprep_term_function", Option<VoidFn>),
+        rl_deprep_terminal: sym_fn!(c"rl_deprep_terminal", VoidFn),
+        rl_prep_term_function: sym_ptr!(c"rl_prep_term_function", Option<VIntFn>),
+        rl_prep_terminal: sym_fn!(c"rl_prep_terminal", VIntFn),
+        history_list: sym_fn!(
+            c"history_list",
+            unsafe extern "C" fn() -> *const *const HistEntry
+        ),
+        remove_history: opt_sym_fn!(
+            c"remove_history",
+            unsafe extern "C" fn(c_int) -> *mut HistEntry
+        ),
+        free_history_entry: opt_sym_fn!(
+            c"free_history_entry",
+            unsafe extern "C" fn(*mut HistEntry) -> *mut c_void
+        ),
+        bash_readline_initialized: sym_ptr!(c"bash_readline_initialized", c_int),
+        initialize_readline: sym_fn!(c"initialize_readline", VoidFn),
+        find_shell_builtin: sym_fn!(
+            c"find_shell_builtin",
+            unsafe extern "C" fn(*const c_char) -> *const c_void
+        ),
+        find_function: sym_fn!(
+            c"find_function",
+            unsafe extern "C" fn(*const c_char) -> *const c_void
+        ),
+        find_alias: sym_fn!(
+            c"find_alias",
+            unsafe extern "C" fn(*const c_char) -> *const AliasEntry
+        ),
+        all_aliases: opt_sym_fn!(
+            c"all_aliases",
+            unsafe extern "C" fn() -> *mut *const AliasEntry
+        ),
+        get_string_value: sym_fn!(
+            c"get_string_value",
+            unsafe extern "C" fn(*const c_char) -> *const c_char
+        ),
+        last_command_exit_value: unsafe {
+            lookup(c"last_command_exit_value").map(<*mut c_void>::cast::<c_int>)
+        },
+    })
+}
+
+pub(super) fn shell_var(name: &CStr) -> Option<String> {
+    if let Some(sym) = symbols() {
+        let ptr = unsafe { (sym.get_string_value)(name.as_ptr()) };
+        if !ptr.is_null() {
+            return Some(
+                unsafe { CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    name.to_str().ok().and_then(|k| std::env::var(k).ok())
+}
+
+impl Symbols {
+    pub(super) fn get_var(&self, name: &CStr) -> String {
+        let p = unsafe { (self.get_string_value)(name.as_ptr()) };
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+
+    pub(super) fn has_alias(&self, word: &CStr) -> bool {
+        unsafe { !(self.find_alias)(word.as_ptr()).is_null() }
+    }
+
+    pub(super) fn has_function(&self, word: &CStr) -> bool {
+        unsafe { !(self.find_function)(word.as_ptr()).is_null() }
+    }
+
+    pub(super) fn has_builtin(&self, word: &CStr) -> bool {
+        unsafe { !(self.find_shell_builtin)(word.as_ptr()).is_null() }
+    }
+
+    pub(super) fn ensure_readline_initialized(&self) {
+        unsafe {
+            if *self.bash_readline_initialized == 0 {
+                (self.initialize_readline)();
+            }
+        }
+    }
+
+    pub(super) fn install_hooks(&self, redisplay: VoidFn, display_matches: DisplayMatchesFn) {
+        unsafe {
+            *self.rl_redisplay_function = Some(redisplay);
+            *self.rl_completion_display_matches_hook = Some(display_matches);
+        }
+    }
+
+    pub(super) fn bind_keyseq(&self, seq: &CStr, handler: RlCommandFn) {
+        unsafe {
+            (self.rl_bind_keyseq)(seq.as_ptr(), handler);
+        }
+    }
+
+    pub(super) fn current_buffer(&self) -> Option<(String, usize)> {
+        let buf_ptr = unsafe { *self.rl_line_buffer };
+        if buf_ptr.is_null() {
+            return None;
+        }
+        let end = usize::try_from(unsafe { (*self.rl_end).max(0) }).unwrap_or(0);
+        let point = usize::try_from(unsafe { (*self.rl_point).max(0) })
+            .unwrap_or(0)
+            .min(end);
+        let slice = unsafe { std::slice::from_raw_parts(buf_ptr.cast::<u8>(), end) };
+        let line = std::str::from_utf8(slice).ok()?.to_string();
+        if !line.is_char_boundary(point) {
+            return None;
+        }
+        Some((line, point))
+    }
+
+    pub(super) fn replace_line_to_end(&self, line: &str) -> bool {
+        let Ok(c_line) = CString::new(line) else {
+            return false;
+        };
+        unsafe {
+            (self.rl_replace_line)(c_line.as_ptr(), 0);
+            *self.rl_point = *self.rl_end;
+        }
+        true
+    }
+
+    pub(super) fn collect_history(&self) -> Vec<String> {
+        let list_ptr = unsafe { (self.history_list)() };
+        if list_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            let entry_ptr = unsafe { *list_ptr.add(idx) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            let line_ptr = unsafe { (*entry_ptr).line };
+            if !line_ptr.is_null()
+                && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+            {
+                out.push(s.to_string());
+            }
+            idx += 1;
+        }
+        out
+    }
+
+    pub(super) fn collect_history_with_timestamps(&self) -> Vec<(String, Option<u64>)> {
+        let list_ptr = unsafe { (self.history_list)() };
+        if list_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            let entry_ptr = unsafe { *list_ptr.add(idx) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            let line_ptr = unsafe { (*entry_ptr).line };
+            if !line_ptr.is_null()
+                && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+            {
+                let ts_ptr = unsafe { (*entry_ptr).timestamp };
+                let ts = if ts_ptr.is_null() {
+                    None
+                } else {
+                    unsafe { CStr::from_ptr(ts_ptr) }
+                        .to_str()
+                        .ok()
+                        .and_then(|raw| {
+                            raw.strip_prefix('#')
+                                .unwrap_or(raw)
+                                .trim()
+                                .parse::<u64>()
+                                .ok()
+                        })
+                };
+                out.push((s.to_string(), ts));
+            }
+            idx += 1;
+        }
+        out
+    }
+
+    pub(super) fn remove_from_bash_history_list(&self, needle: &str) {
+        let Some(remove_fn) = self.remove_history else {
+            return;
+        };
+        let list_ptr = unsafe { (self.history_list)() };
+        if list_ptr.is_null() {
+            return;
+        }
+        let mut indices = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            let entry_ptr = unsafe { *list_ptr.add(idx) };
+            if entry_ptr.is_null() {
+                break;
+            }
+            let line_ptr = unsafe { (*entry_ptr).line };
+            if !line_ptr.is_null()
+                && let Ok(s) = unsafe { CStr::from_ptr(line_ptr) }.to_str()
+                && s.trim_end_matches([' ', '\t']) == needle
+            {
+                indices.push(idx);
+            }
+            idx += 1;
+        }
+        for del_idx in indices.into_iter().rev() {
+            if let Ok(pos) = c_int::try_from(del_idx) {
+                let removed = unsafe { remove_fn(pos) };
+                if !removed.is_null()
+                    && let Some(free_fn) = self.free_history_entry
+                {
+                    unsafe {
+                        let _ = free_fn(removed);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn collect_aliases_map(&self) -> HashMap<String, String> {
+        let mut map = HashMap::new();
+        let Some(all_fn) = self.all_aliases else {
+            return map;
+        };
+        let arr = unsafe { all_fn() };
+        if arr.is_null() {
+            return map;
+        }
+        let mut i = 0usize;
+        loop {
+            let entry = unsafe { *arr.add(i) };
+            if entry.is_null() {
+                break;
+            }
+            let name_ptr = unsafe { (*entry).name };
+            let val_ptr = unsafe { (*entry).value };
+            if !name_ptr.is_null() && !val_ptr.is_null() {
+                let name = unsafe { CStr::from_ptr(name_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                let val = unsafe { CStr::from_ptr(val_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                map.insert(name, val);
+            }
+            i += 1;
+        }
+        unsafe {
+            libc::free(arr.cast());
+        }
+        map
+    }
+}

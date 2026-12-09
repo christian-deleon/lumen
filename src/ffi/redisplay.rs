@@ -1,0 +1,263 @@
+//! Readline `rl_redisplay_function` hook: live syntax highlighting and ghost/fuzzy preview.
+
+#![allow(unsafe_code)]
+
+use std::ffi::CStr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use crate::config::LumenConfig;
+use crate::expand::preview_alias_expand;
+use crate::highlight::highlight_line;
+use crate::render::{FrameParams, compose_frame, prompt_last_line_cols};
+use crate::stats::now_epoch;
+use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest_ghost};
+
+use super::state::{
+    LiveEnv, RuntimeState, effective_config, lock_state, merged_history_lines, refresh_caches,
+};
+use super::symbols::{
+    RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_SEARCH,
+    Symbols, shell_var, symbols,
+};
+
+pub(super) fn suppress_ghost_and_redisplay() {
+    {
+        let mut st = lock_state();
+        st.suppress_ghost = true;
+    }
+    unsafe { on_redisplay() };
+    {
+        let mut st = lock_state();
+        st.suppress_ghost = false;
+    }
+}
+
+pub(super) unsafe extern "C" fn on_redisplay() {
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return;
+        };
+        let outstream = *sym.rl_outstream;
+        if !outstream.is_null() {
+            let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
+        }
+
+        (sym.rl_redisplay)();
+
+        if should_overpaint(sym)
+            && let Some((line, cursor_byte)) = sym.current_buffer()
+        {
+            paint_overlay(sym, outstream, &line, cursor_byte);
+        }
+
+        if !outstream.is_null() {
+            let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
+            let _ = libc::fflush(outstream);
+        }
+    }));
+}
+
+unsafe fn should_overpaint(sym: &Symbols) -> bool {
+    let special_mask = RL_STATE_ISEARCH
+        | RL_STATE_NSEARCH
+        | RL_STATE_SEARCH
+        | RL_STATE_NUMERICARG
+        | RL_STATE_MOREINPUT;
+    let rl_state = unsafe { *sym.rl_readline_state };
+    if (rl_state & special_mask) != 0 {
+        return false;
+    }
+    let prompt_ptr = unsafe { *sym.rl_prompt };
+    let disp_ptr = unsafe { *sym.rl_display_prompt };
+    let custom_prompt = !prompt_ptr.is_null()
+        && !disp_ptr.is_null()
+        && unsafe { CStr::from_ptr(prompt_ptr) != CStr::from_ptr(disp_ptr) };
+    !custom_prompt
+}
+
+unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
+    let mut st = lock_state();
+    refresh_caches(sym, &mut st, false);
+    let cfg = effective_config(&st);
+
+    finalize_previous_command(sym, &mut st, &cfg);
+
+    let home = shell_var(c"HOME");
+    let display_ghost =
+        compute_display_ghost(sym, &mut st, &cfg, line, cursor_byte, home.as_deref());
+    let prev_had_ghost = st.last_had_display_ghost;
+    st.last_had_display_ghost = display_ghost.is_some();
+
+    let cwd = std::env::current_dir().ok();
+    let spans = if cfg.features.highlight {
+        let env = LiveEnv {
+            sym,
+            path_bins: &st.path_bins,
+            aliases: &st.aliases_map,
+            ls_colors: &st.ls_colors,
+            stats: cfg.features.frecency.then_some(&st.stats),
+            cwd: cwd.as_deref(),
+            home,
+        };
+        highlight_line(line, Some(cursor_byte), &env)
+    } else {
+        Vec::new()
+    };
+
+    let prompt_cols = prompt_last_line_cols(&active_prompt_text(sym));
+    let screen_width = usize::try_from(unsafe { (*sym.rl_screenwidth).max(0) }).unwrap_or(80);
+
+    if (!line.is_empty() || display_ghost.is_some() || prev_had_ghost)
+        && let Some(frame) = compose_frame(&FrameParams {
+            prompt_cols,
+            screen_width,
+            line,
+            cursor_byte,
+            spans: &spans,
+            ghost: display_ghost.as_deref(),
+            colors: Some(&cfg.colors),
+        })
+        && !outstream.is_null()
+    {
+        unsafe {
+            let _ = libc::fwrite(frame.as_ptr().cast(), 1, frame.len(), outstream);
+        }
+    }
+}
+
+fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfig) {
+    if st.suppress_ghost {
+        return;
+    }
+    let Some(prev_cmd) = st.last_submitted_cmd.take() else {
+        return;
+    };
+    let exit_code = sym.last_command_exit_value.map_or(0, |ptr| unsafe { *ptr });
+    if exit_code == 127 && cfg.history.drop_not_found {
+        if let Some(hpath) = st.history_path.clone() {
+            let _ = st.history.delete(Some(&hpath), &prev_cmd);
+        }
+        st.stats.remove_line(&prev_cmd);
+        if let Some(spath) = st.stats_path.clone() {
+            let _ = st.stats.flush_to_file(&spath, now_epoch());
+        }
+        sym.remove_from_bash_history_list(&prev_cmd);
+    } else if exit_code != 0
+        && cfg.history.enabled
+        && let Some(hpath) = st.history_path.clone()
+    {
+        let _ = st
+            .history
+            .update_exit_code(Some(&hpath), &prev_cmd, now_epoch(), exit_code);
+    }
+}
+
+fn compute_display_ghost(
+    sym: &Symbols,
+    st: &mut RuntimeState,
+    cfg: &LumenConfig,
+    line: &str,
+    cursor_byte: usize,
+    home: Option<&str>,
+) -> Option<String> {
+    let at_eol = !line.is_empty() && cursor_byte == line.len();
+    let want_ghost = !st.suppress_ghost && cfg.features.suggest;
+    let want_frecency = cfg.features.frecency;
+
+    // Display-only alias preview takes precedence when sitting on an exact expandable
+    // alias so partial command-name matches (e.g. `k` -> `kmod`) don't hide the preview.
+    // It never populates `st.last_ghost`, so RightArrow won't insert it.
+    let preview_opt =
+        if !st.suppress_ghost && cfg.alias_expand.enabled && cfg.alias_expand.preview && at_eol {
+            st.aliases_map = sym.collect_aliases_map();
+            preview_alias_expand(line, &st.aliases_map, &cfg.alias_expand)
+        } else {
+            None
+        };
+
+    let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
+        let history = merged_history_lines(sym, st, cfg);
+        let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+        let now = now_epoch();
+        if want_frecency && !st.stats_seeded && !hist_refs.is_empty() {
+            st.stats.seed_from_history(&hist_refs, now);
+            st.stats_seeded = true;
+        }
+        let cwd = std::env::current_dir().ok();
+        suggest_ghost(&SuggestContext {
+            line,
+            cursor_byte,
+            history: &hist_refs,
+            stats: want_frecency.then_some(&st.stats),
+            now,
+            commands: &st.all_commands,
+            aliases: &st.aliases_map,
+            cwd: cwd.as_deref(),
+            home,
+        })
+    } else {
+        None
+    };
+    st.last_ghost = ghost_opt.clone().unwrap_or_default();
+
+    let fuzzy_preview = if preview_opt.is_none()
+        && ghost_opt.is_none()
+        && want_ghost
+        && cfg.features.fuzzy_suggest
+        && at_eol
+    {
+        if st.fuzzy_query != line {
+            let history = merged_history_lines(sym, st, cfg);
+            let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            let now = now_epoch();
+            st.fuzzy_matches = suggest_fuzzy(&FuzzySuggestContext {
+                line,
+                cursor_byte,
+                history: &hist_refs,
+                stats: want_frecency.then_some(&st.stats),
+                now,
+                commands: &st.all_commands,
+                aliases: &st.aliases_map,
+                catalog: &st.catalog_paths,
+                limit: 8,
+            });
+            st.fuzzy_query = line.to_string();
+            st.fuzzy_index = 0;
+        }
+        st.fuzzy_matches.get(st.fuzzy_index).map(|cand| {
+            if st.fuzzy_matches.len() > 1 && st.fuzzy_index > 0 {
+                format!(
+                    " → {cand} [{}/{}]",
+                    st.fuzzy_index + 1,
+                    st.fuzzy_matches.len()
+                )
+            } else {
+                format!(" → {cand}")
+            }
+        })
+    } else {
+        st.fuzzy_query.clear();
+        st.fuzzy_matches.clear();
+        st.fuzzy_index = 0;
+        None
+    };
+
+    preview_opt.or(ghost_opt).or(fuzzy_preview)
+}
+
+fn active_prompt_text(sym: &Symbols) -> String {
+    let prompt_ptr = unsafe { *sym.rl_prompt };
+    let disp_ptr = unsafe { *sym.rl_display_prompt };
+    let active_ptr = if disp_ptr.is_null() {
+        prompt_ptr
+    } else {
+        disp_ptr
+    };
+    if active_ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(active_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}

@@ -1,0 +1,301 @@
+//! Safe Bash builtin subcommand handlers: `init`, `reload`, `status`, `import-history`, `dedup-history`.
+
+use std::ffi::c_int;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use crate::config::LumenConfig;
+use crate::history::{HistoryStore, dedup_history_file, default_history_path};
+use crate::stats::{StatsStore, default_stats_path};
+
+use super::keys::{
+    on_accept_line, on_end_or_accept, on_expand_line, on_forward_or_accept,
+    on_forward_word_or_accept, on_fuzzy_next, on_fuzzy_prev, on_history_down, on_history_up,
+    on_toggle_sudo,
+};
+use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
+use super::redisplay::on_redisplay;
+use super::state::{RuntimeState, effective_config, lock_state, refresh_caches, reload_config};
+use super::symbols::{EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, shell_var, symbols};
+
+pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
+    match args.first().map(String::as_str) {
+        None | Some("init") => cmd_init(),
+        Some("reload") => cmd_reload(),
+        Some("status") => cmd_status(),
+        Some("import-history") => cmd_import_history(args.get(1).map(String::as_str)),
+        Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
+        Some(other) => {
+            eprintln!(
+                "lumen: unknown subcommand '{other}' (expected: init, reload, status, import-history, dedup-history)"
+            );
+            EXECUTION_FAILURE
+        }
+    }
+}
+
+fn cmd_init() -> c_int {
+    let Some(sym) = symbols() else {
+        return EXECUTION_FAILURE;
+    };
+
+    let mut st = lock_state();
+    reload_config(&mut st, true);
+    let cfg = effective_config(&st);
+
+    sym.ensure_readline_initialized();
+    sym.install_hooks(on_redisplay, on_display_matches);
+    bind_readline_keys(sym, &cfg);
+
+    refresh_caches(sym, &mut st, true);
+    init_stats_and_history(sym, &mut st, &cfg);
+
+    st.attached = true;
+    EXECUTION_SUCCESS
+}
+
+fn bind_readline_keys(sym: &Symbols, cfg: &LumenConfig) {
+    // Right arrow / Ctrl+F / End accept full ghost suggestion at EOL.
+    for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
+        sym.bind_keyseq(seq, on_forward_or_accept);
+    }
+    for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
+        sym.bind_keyseq(seq, on_end_or_accept);
+    }
+    // Alt+F / Alt+Right / Ctrl+Right accept one ghost word at EOL.
+    for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
+        sym.bind_keyseq(seq, on_forward_word_or_accept);
+    }
+    // Up / Down prefix-aware history search.
+    for seq in [c"\x1b[A", c"\x1bOA"] {
+        sym.bind_keyseq(seq, on_history_up);
+    }
+    for seq in [c"\x1b[B", c"\x1bOB"] {
+        sym.bind_keyseq(seq, on_history_down);
+    }
+    // Alt+S quick sudo toggle; Alt+E in-place expansion; Alt+N/P fuzzy cycle.
+    sym.bind_keyseq(c"\x1bs", on_toggle_sudo);
+    sym.bind_keyseq(c"\x1be", on_expand_line);
+    sym.bind_keyseq(c"\x1bn", on_fuzzy_next);
+    sym.bind_keyseq(c"\x1bp", on_fuzzy_prev);
+
+    if cfg.features.history_picker {
+        sym.bind_keyseq(c"\x12", on_history_picker);
+    }
+    sym.bind_keyseq(c"\x1b[Z", on_subcommand_tree);
+    if cfg.features.tab_picker {
+        // Use standard `complete` (not `menu-complete`, which caches cycle state across Tabs).
+        sym.bind_keyseq(c"\t", sym.rl_complete);
+    }
+    for seq in [c"\r", c"\n"] {
+        sym.bind_keyseq(seq, on_accept_line);
+    }
+}
+
+fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfig) {
+    let lumen_state_dir = shell_var(c"LUMEN_STATE_DIR");
+    let xdg_state_home = shell_var(c"XDG_STATE_HOME");
+    let home = shell_var(c"HOME");
+
+    st.stats_path = default_stats_path(
+        lumen_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+    );
+    if let Some(ref path) = st.stats_path {
+        st.stats = StatsStore::load_file(path);
+    }
+    st.stats_seeded = st.stats.total_entries() > 0;
+
+    st.history_path = default_history_path(
+        lumen_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+    );
+    let histfile_path = shell_var(c"HISTFILE").map(PathBuf::from).or_else(|| {
+        home.as_deref()
+            .map(|h| PathBuf::from(h).join(".bash_history"))
+    });
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+
+    if cfg.history.enabled
+        && let Some(hpath) = st.history_path.clone()
+    {
+        if hpath.exists() {
+            st.history = HistoryStore::load_or_init(&hpath);
+        } else {
+            let mut imported = HistoryStore::new();
+            if let Some(ref hf) = histfile_path
+                && let Ok(bytes) = fs::read(hf)
+            {
+                let raw = String::from_utf8_lossy(&bytes);
+                imported.import_bash_history(&raw, &st.aliases_map, cfg, &histignore);
+            }
+            let mem_hist = sym.collect_history_with_timestamps();
+            if !mem_hist.is_empty() {
+                let mut buf = String::new();
+                for (line, ts_opt) in mem_hist {
+                    if let Some(ts) = ts_opt {
+                        let _ = writeln!(buf, "#{ts}");
+                    }
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+                imported.import_bash_history(&buf, &st.aliases_map, cfg, &histignore);
+            }
+            let _ = imported.compact_to_file(&hpath, cfg.history.max_entries);
+            st.history = imported;
+        }
+        if cfg.history.expand_historical {
+            let aliases_snapshot = st.aliases_map.clone();
+            let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, cfg);
+        }
+    }
+
+    if cfg.history.dedup_bash_histfile
+        && let Some(ref hf) = histfile_path
+    {
+        let _ = dedup_history_file(hf, &histignore, false);
+    }
+}
+
+fn cmd_reload() -> c_int {
+    let mut st = lock_state();
+    reload_config(&mut st, true);
+    let cfg = effective_config(&st);
+    if cfg.history.enabled
+        && cfg.history.expand_historical
+        && let Some(hpath) = st.history_path.clone()
+    {
+        let aliases_snapshot = st.aliases_map.clone();
+        let _ = st.history.sync_from_disk(&hpath);
+        let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+    }
+    EXECUTION_SUCCESS
+}
+
+fn cmd_status() -> c_int {
+    let (attached, stats_count, history_count, cfg, cfg_path) = {
+        let mut st = lock_state();
+        reload_config(&mut st, false);
+        let cfg = effective_config(&st);
+        if cfg.history.enabled
+            && let Some(hpath) = st.history_path.clone()
+        {
+            let _ = st.history.sync_from_disk(&hpath);
+        }
+        let path_str = st
+            .config_path
+            .as_ref()
+            .filter(|p| p.exists())
+            .map_or_else(|| "default".to_string(), |p| p.display().to_string());
+        (
+            st.attached,
+            st.stats.total_entries(),
+            st.history.len(),
+            cfg,
+            path_str,
+        )
+    };
+    let sym_ok = symbols().is_some();
+    println!(
+        "lumen {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        env!("CARGO_PKG_VERSION"),
+        sym_ok,
+        attached,
+        cfg_path,
+        cfg.features.suggest,
+        cfg.features.fuzzy_suggest,
+        cfg.features.history_picker,
+        history_count,
+        cfg.features.frecency,
+        stats_count,
+        cfg.features.highlight,
+        cfg.features.tab_picker,
+        cfg.features.subcommand_tree,
+        cfg.features.alias_remind,
+        cfg.alias_expand.enabled,
+        cfg.alias_expand.preview,
+        cfg.dot_expand.enabled,
+        cfg.abbreviations.len(),
+    );
+    EXECUTION_SUCCESS
+}
+
+fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
+    let Some(sym) = symbols() else {
+        return EXECUTION_FAILURE;
+    };
+    let home = shell_var(c"HOME");
+    let source_path = explicit_path
+        .map(PathBuf::from)
+        .or_else(|| shell_var(c"HISTFILE").map(PathBuf::from))
+        .or_else(|| {
+            home.as_deref()
+                .map(|h| PathBuf::from(h).join(".bash_history"))
+        });
+    let Some(src) = source_path else {
+        eprintln!("lumen: could not resolve source history path");
+        return EXECUTION_FAILURE;
+    };
+    let Ok(bytes) = fs::read(&src) else {
+        eprintln!("lumen: could not read {}", src.display());
+        return EXECUTION_FAILURE;
+    };
+    let raw = String::from_utf8_lossy(&bytes);
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+    let live_aliases = sym.collect_aliases_map();
+
+    let (added, total) = {
+        let mut st = lock_state();
+        reload_config(&mut st, false);
+        let cfg = effective_config(&st);
+        if st.history_path.is_none() {
+            let lumen_state_dir = shell_var(c"LUMEN_STATE_DIR");
+            let xdg_state_home = shell_var(c"XDG_STATE_HOME");
+            st.history_path = default_history_path(
+                lumen_state_dir.as_deref(),
+                xdg_state_home.as_deref(),
+                home.as_deref(),
+            );
+        }
+        let Some(hpath) = st.history_path.clone() else {
+            eprintln!("lumen: could not resolve Lumen history store path");
+            return EXECUTION_FAILURE;
+        };
+        let _ = st.history.sync_from_disk(&hpath);
+        let added = st
+            .history
+            .import_bash_history(&raw, &live_aliases, &cfg, &histignore);
+        if cfg.history.expand_historical {
+            let _ = st.history.expand_all(None, &live_aliases, &cfg);
+        }
+        if let Err(err) = st.history.compact_to_file(&hpath, cfg.history.max_entries) {
+            eprintln!("lumen: failed to write {}: {err}", hpath.display());
+            return EXECUTION_FAILURE;
+        }
+        (added, st.history.len())
+    };
+    println!(
+        "lumen: imported {added} new entries from {} ({total} total in history store)",
+        src.display()
+    );
+    EXECUTION_SUCCESS
+}
+
+fn cmd_dedup_history(explicit_path: Option<&str>) -> c_int {
+    let path = explicit_path
+        .map(PathBuf::from)
+        .or_else(|| shell_var(c"HISTFILE").map(PathBuf::from))
+        .or_else(|| shell_var(c"HOME").map(|h| PathBuf::from(h).join(".bash_history")));
+    let Some(hist_path) = path else {
+        return EXECUTION_SUCCESS;
+    };
+    let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
+    let force = explicit_path.is_some();
+    match dedup_history_file(&hist_path, &histignore, force) {
+        Ok(_) => EXECUTION_SUCCESS,
+        Err(_) => EXECUTION_FAILURE,
+    }
+}
