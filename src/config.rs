@@ -13,6 +13,35 @@ pub struct LumenConfig {
     pub dot_expand: DotExpandConfig,
     pub abbreviations: HashMap<String, String>,
     pub colors: ColorsConfig,
+    pub history: HistoryConfig,
+}
+
+/// Configuration for Lumen's structured history store and automatic hygiene rules.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct HistoryConfig {
+    pub enabled: bool,
+    pub max_entries: usize,
+    pub scrub_secrets: bool,
+    pub drop_not_found: bool,
+    pub expand_historical: bool,
+    pub dedup_bash_histfile: bool,
+    pub ignore: Vec<String>,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 25_000,
+            scrub_secrets: true,
+            drop_not_found: true,
+            expand_historical: true,
+            dedup_bash_histfile: true,
+            ignore: Vec::new(),
+        }
+    }
 }
 
 /// Customizable ANSI SGR color palette for syntax highlighting and ghost text.
@@ -367,6 +396,19 @@ where
     apply("LUMEN_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
     apply("LUMEN_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
     apply("LUMEN_DOT_EXPAND", &mut cfg.dot_expand.enabled);
+    apply("LUMEN_HISTORY_STORE", &mut cfg.history.enabled);
+    apply(
+        "LUMEN_HISTORY_SCRUB_SECRETS",
+        &mut cfg.history.scrub_secrets,
+    );
+    apply(
+        "LUMEN_HISTORY_DROP_NOT_FOUND",
+        &mut cfg.history.drop_not_found,
+    );
+    apply(
+        "LUMEN_HISTORY_EXPAND_HISTORICAL",
+        &mut cfg.history.expand_historical,
+    );
 }
 
 #[cfg(test)]
@@ -499,5 +541,31 @@ error = "not-a-real-color"
         // Malformed or escape-injected specs fall back safely to built-in defaults.
         assert_eq!(cfg.colors.invalid.as_deref(), Some("1;31"));
         assert_eq!(cfg.colors.error.as_deref(), Some("1;91"));
+    }
+
+    #[test]
+    fn history_config_parses_toml_and_env_overrides() {
+        let raw = r#"
+[history]
+max_entries = 12000
+scrub_secrets = false
+drop_not_found = true
+ignore = ["secret-*", "tmp *"]
+"#;
+        let mut cfg = parse_config(raw);
+        assert!(cfg.history.enabled);
+        assert_eq!(cfg.history.max_entries, 12_000);
+        assert!(!cfg.history.scrub_secrets);
+        assert!(cfg.history.drop_not_found);
+        assert!(cfg.history.expand_historical);
+        assert_eq!(cfg.history.ignore, vec!["secret-*", "tmp *"]);
+
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LUMEN_HISTORY_SCRUB_SECRETS", "1"),
+            ("LUMEN_HISTORY_DROP_NOT_FOUND", "0"),
+        ]);
+        apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.history.scrub_secrets);
+        assert!(!cfg.history.drop_not_found);
     }
 }
