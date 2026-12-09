@@ -108,7 +108,11 @@ fn spawn_pty_bash(bash: &Path, rc: &Path, home: &Path) -> (fs::File, std::proces
         .arg("-i")
         .env("TERM", "xterm-256color")
         .env("HOME", home)
-        .env("INPUTRC", "/dev/null");
+        .env("INPUTRC", "/dev/null")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("LUMEN_STATE_DIR")
+        .env_remove("LUMEN_CONFIG");
 
     unsafe {
         cmd.pre_exec(move || {
