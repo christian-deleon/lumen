@@ -52,7 +52,7 @@ Or download a platform tarball (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`
 ```bash
 mkdir -p ~/.local/lib/lumos ~/.local/share/lumos
 curl -fsSL https://github.com/christian-deleon/lumos/releases/download/v0.2.0/lumos-0.2.0-linux_x86_64.tar.gz \
-  | tar -xz -C ~/.local/lib/lumos lumos.so
+  | tar -xz --no-same-owner --no-same-permissions -C ~/.local/lib/lumos lumos.so
 ```
 
 ### Homebrew (macOS & Linux)

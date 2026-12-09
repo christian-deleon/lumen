@@ -2,7 +2,7 @@
   description = "Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    nixpkgs.url = "github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b";
   };
 
   outputs = { self, nixpkgs }:
@@ -27,7 +27,12 @@
             version = cargoToml.package.version;
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            doCheck = false;
+            doCheck = true;
+            checkPhase = ''
+              runHook preCheck
+              cargo test --lib --locked
+              runHook postCheck
+            '';
 
             installPhase = ''
               runHook preInstall

@@ -9,22 +9,22 @@ class Lumos < Formula
   on_macos do
     on_arm do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-darwin_aarch64.tar.gz"
-      sha256 "b79c4f88ec1e36606ce4aa5d8271699ab4fff6af1b94ad354cf3cdf19fc44526"
+      sha256 "13b02e0d7551f7c6b959c166ee6546bad2f1a9e839388ccd9576898045426ccb"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-darwin_x86_64.tar.gz"
-      sha256 "902c795c302df4a91dcb192b1eb9dd8c90d837b1eceb46563cc0414519bdd598"
+      sha256 "aea80c31f94522b17c6b2daf935b5306dbfa634972481cd8ac27403b21654cd3"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-linux_aarch64.tar.gz"
-      sha256 "9efd55489bea02ba16af2a5e48837fb8e0fc990627ae8932df757ec784c3af2d"
+      sha256 "532e264b9f863eb12f797f9c9367e9fe1cc4d825aef00b432a357b308e8b11e6"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumos/releases/download/v#{version}/lumos-#{version}-linux_x86_64.tar.gz"
-      sha256 "96dc69f3027ec6e487f938385cfc5e5aa705951b1fba60d43e9d39c0fa6cf804"
+      sha256 "ecdb10898d2af459b7d7dc92d41e44b7cc7e9a03989ddc3c09d8ba8d75d9b184"
     end
   end
 

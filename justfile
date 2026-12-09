@@ -90,14 +90,53 @@ release bump:
     rm -f Cargo.toml.bak
     sed -i.bak -E "s/v${current}\/lumos-${current}-/v${next}\/lumos-${next}-/g" README.md
     rm -f README.md.bak
-    sed -i.bak -E "s/^pkgver=${current}$/pkgver=${next}/" packaging/aur/lumos-bin/PKGBUILD
-    rm -f packaging/aur/lumos-bin/PKGBUILD.bak
-    sed -i.bak -E "s/^  version \"${current}\"$/  version \"${next}\"/" packaging/homebrew/lumos.rb
-    rm -f packaging/homebrew/lumos.rb.bak
 
     just check
 
-    git add Cargo.toml Cargo.lock README.md packaging/aur/lumos-bin/PKGBUILD packaging/homebrew/lumos.rb
+    git add Cargo.toml Cargo.lock README.md
     git commit -m "chore(release): bump version to ${next}"
-    git tag -a "${tag}" -m "${tag}"
-    echo "Created commit and annotated tag ${tag}. Push with: git push --follow-tags (or git push origin main ${tag})"
+    if git config --get user.signingkey >/dev/null 2>&1; then
+        git tag -s "${tag}" -m "${tag}"
+    else
+        git tag -a "${tag}" -m "${tag}"
+    fi
+    echo "Created commit and tag ${tag}. Push with: git push --follow-tags, then run: just sync-packaging ${tag}"
+
+# Sync AUR PKGBUILD and Homebrew formula versions + SHA-256 digests from a published release
+[group('release')]
+sync-packaging tag='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag="{{ tag }}"
+    if [[ -z "$tag" ]]; then
+        tag="v$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml | head -n1)"
+    fi
+    version="${tag#v}"
+    checksums="$(gh release download "${tag}" -p checksums.txt -O -)"
+    sha_for() {
+        awk -v f="lumos-${version}-$1.tar.gz" '$2 == f { print $1; exit }' <<< "$checksums"
+    }
+    linux_x64="$(sha_for linux_x86_64)"
+    linux_arm64="$(sha_for linux_aarch64)"
+    darwin_arm64="$(sha_for darwin_aarch64)"
+    darwin_x64="$(sha_for darwin_x86_64)"
+    for v in "$linux_x64" "$linux_arm64" "$darwin_arm64" "$darwin_x64"; do
+        [[ -n "$v" ]] || { echo "Missing checksum in ${tag}/checksums.txt" >&2; exit 1; }
+    done
+    sed -i.bak -E \
+        -e "s/^pkgver=.*/pkgver=${version}/" \
+        -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${linux_x64}')/" \
+        -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('${linux_arm64}')/" \
+        packaging/aur/lumos-bin/PKGBUILD
+    rm -f packaging/aur/lumos-bin/PKGBUILD.bak
+    awk -v ver="$version" -v da="$darwin_arm64" -v dx="$darwin_x64" -v la="$linux_arm64" -v lx="$linux_x64" '
+        /^  version / { print "  version \"" ver "\""; next }
+        /darwin_aarch64/ { next_sha = da }
+        /darwin_x86_64/  { next_sha = dx }
+        /linux_aarch64/  { next_sha = la }
+        /linux_x86_64/   { next_sha = lx }
+        /^      sha256 / && next_sha != "" { print "      sha256 \"" next_sha "\""; next_sha = ""; next }
+        { print }
+    ' packaging/homebrew/lumos.rb > packaging/homebrew/lumos.rb.tmp
+    mv packaging/homebrew/lumos.rb.tmp packaging/homebrew/lumos.rb
+    echo "Updated packaging manifests for ${tag}."

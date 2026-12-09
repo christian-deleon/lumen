@@ -884,3 +884,51 @@ fn history_store_disabled_still_filters_secrets_from_ghost_and_stats_seeding() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn lumos_bash_loader_refuses_world_writable_shared_object() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    let lib_dir = tmp.path().join("lib");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&lib_dir).expect("mkdir lib");
+
+    let ww_so = lib_dir.join("lumos.so");
+    fs::copy(&lib, &ww_so).expect("copy lib");
+    fs::set_permissions(&ww_so, fs::Permissions::from_mode(0o777)).expect("chmod 777");
+
+    let loader = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("share")
+        .join("lumos.bash");
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "export LUMOS_SO_PATH='{}'\nexport PS1='WW_PROMPT$ '\nsource '{}'\n",
+            ww_so.display(),
+            loader.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, &home);
+    let mut transcript = String::new();
+    expect_out(&mut master, &mut transcript, "WW_PROMPT$ ");
+
+    transcript.clear();
+    master
+        .write_all(b"type -t lumos || echo NOT_LOADED\r")
+        .expect("check type");
+    expect_out(&mut master, &mut transcript, "NOT_LOADED");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

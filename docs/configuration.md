@@ -19,6 +19,7 @@ fuzzy_suggest = true
 frecency = true
 tab_picker = true          # also accepts legacy alias `fzf_tab`
 subcommand_tree = true
+auto_probe = false         # opt-in background `--help` probing while typing
 history_search = true
 history_picker = true
 sudo_toggle = true
@@ -45,7 +46,7 @@ max_entries = 25000
 scrub_secrets = true
 drop_not_found = true
 expand_historical = true
-dedup_bash_histfile = true
+dedup_bash_histfile = false
 ignore = []
 
 [colors]
@@ -101,6 +102,7 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `LUMOS_FRECENCY` | `features.frecency` |
 | `LUMOS_TAB_PICKER` | `features.tab_picker` (`LUMOS_FZF_TAB` also supported) |
 | `LUMOS_SUBCOMMAND_TREE` | `features.subcommand_tree` |
+| `LUMOS_AUTO_PROBE` | `features.auto_probe` |
 | `LUMOS_HISTORY_SEARCH` | `features.history_search` |
 | `LUMOS_HISTORY_PICKER` | `features.history_picker` |
 | `LUMOS_SUDO_TOGGLE` | `features.sudo_toggle` |
@@ -112,3 +114,5 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `LUMOS_HISTORY_SCRUB_SECRETS` | `history.scrub_secrets` |
 | `LUMOS_HISTORY_DROP_NOT_FOUND` | `history.drop_not_found` |
 | `LUMOS_HISTORY_EXPAND_HISTORICAL` | `history.expand_historical` |
+| `LUMOS_HISTORY_DEDUP_BASH_HISTFILE` | `history.dedup_bash_histfile` |
+| `LUMOS_REQUIRE_ATTESTATION` | Require `gh attestation verify` in `install.sh` when set to `1` |

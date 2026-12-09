@@ -12,8 +12,8 @@ conflicts=('lumos' 'lumos-git')
 install='lumos.install'
 source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/lumos-${pkgver}-linux_x86_64.tar.gz")
 source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/lumos-${pkgver}-linux_aarch64.tar.gz")
-sha256sums_x86_64=('96dc69f3027ec6e487f938385cfc5e5aa705951b1fba60d43e9d39c0fa6cf804')
-sha256sums_aarch64=('9efd55489bea02ba16af2a5e48837fb8e0fc990627ae8932df757ec784c3af2d')
+sha256sums_x86_64=('ecdb10898d2af459b7d7dc92d41e44b7cc7e9a03989ddc3c09d8ba8d75d9b184')
+sha256sums_aarch64=('532e264b9f863eb12f797f9c9367e9fe1cc4d825aef00b432a357b308e8b11e6')
 
 package() {
     install -Dm755 "${srcdir}/lumos.so" "${pkgdir}/usr/lib/lumos/lumos.so"
