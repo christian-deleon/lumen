@@ -42,3 +42,54 @@ install-local:
     chmod 755 "$HOME/.local/bin/.lumen-bash.so.new"
     mv -f "$HOME/.local/bin/.lumen-bash.so.new" "$HOME/.local/bin/lumen-bash.so"
     echo "Installed $HOME/.local/bin/lumen-bash.so"
+
+# Bump version (patch | minor | major | X.Y.Z), run checks, commit, and tag
+[group('release')]
+release bump:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    if ! git diff --quiet || ! git diff --cached --quiet; then
+        echo "Working tree has uncommitted changes; commit or stash first." >&2
+        exit 1
+    fi
+
+    current="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Cargo.toml | head -n1)"
+    if [[ -z "$current" ]]; then
+        echo "Could not read current version from Cargo.toml" >&2
+        exit 1
+    fi
+
+    IFS=. read -r major minor patch <<< "$current"
+    raw="{{ bump }}"
+    case "$raw" in
+        major) next="$((major + 1)).0.0" ;;
+        minor) next="${major}.$((minor + 1)).0" ;;
+        patch) next="${major}.${minor}.$((patch + 1))" ;;
+        *)
+            next="${raw#v}"
+            if ! [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Expected patch, minor, major, or X.Y.Z (got '${raw}')" >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    tag="v${next}"
+    if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+        echo "Tag ${tag} already exists." >&2
+        exit 1
+    fi
+
+    echo "Bumping ${current} -> ${next}"
+    sed -i.bak -E "s/^version = \"${current}\"/version = \"${next}\"/" Cargo.toml
+    rm -f Cargo.toml.bak
+    sed -i.bak -E "s/v${current}\/lumen-${current}-/v${next}\/lumen-${next}-/g" README.md
+    rm -f README.md.bak
+
+    just check
+
+    git add Cargo.toml Cargo.lock README.md
+    git commit -m "chore(release): bump version to ${next}"
+    git tag "${tag}"
+    echo "Created commit and tag ${tag}. Push with: git push origin main ${tag}"
