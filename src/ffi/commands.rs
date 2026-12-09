@@ -228,6 +228,7 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfi
             let aliases_snapshot = st.aliases_map.clone();
             let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, cfg);
         }
+        st.invalidate_history_cache();
     }
 
     if cfg.history.dedup_bash_histfile
@@ -248,6 +249,7 @@ fn cmd_reload() -> c_int {
         let aliases_snapshot = st.aliases_map.clone();
         let _ = st.history.sync_from_disk(&hpath);
         let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+        st.invalidate_history_cache();
     }
     EXECUTION_SUCCESS
 }
@@ -396,6 +398,7 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
             eprintln!("lumen: failed to write {}: {err}", hpath.display());
             return EXECUTION_FAILURE;
         }
+        st.invalidate_history_cache();
         (added, st.history.len())
     };
     println!(

@@ -51,10 +51,13 @@ pub(super) struct RuntimeState {
     pub(super) stats_seeded: bool,
     pub(super) history: HistoryStore,
     pub(super) history_path: Option<PathBuf>,
+    pub(super) history_lines_cache: Vec<String>,
+    pub(super) history_cache_dirty: bool,
     pub(super) last_submitted_cmd: Option<String>,
     pub(super) config: LumenConfig,
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_mtime: Option<SystemTime>,
+    pub(super) config_checked_at: Option<Instant>,
     pub(super) last_expanded_prefix: Option<String>,
 }
 
@@ -65,6 +68,10 @@ impl RuntimeState {
         self.fuzzy_matches.clear();
         self.fuzzy_index = 0;
         self.prefix_search.reset();
+    }
+
+    pub(super) fn invalidate_history_cache(&mut self) {
+        self.history_cache_dirty = true;
     }
 }
 
@@ -78,6 +85,14 @@ pub(super) fn lock_state() -> MutexGuard<'static, RuntimeState> {
 }
 
 pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
+    if !force
+        && st
+            .config_checked_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    {
+        return;
+    }
+    st.config_checked_at = Some(Instant::now());
     let lumen_config = shell_var(c"LUMEN_CONFIG");
     let xdg_config_home = shell_var(c"XDG_CONFIG_HOME");
     let home = shell_var(c"HOME");
@@ -111,6 +126,8 @@ pub(super) fn current_effective_config() -> LumenConfig {
 }
 
 pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
+    reload_config(st, false);
+
     let path_raw = sym.get_var(c"PATH");
     let expired = st
         .cached_path_at
@@ -137,8 +154,21 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
         st.cached_path_at = Some(Instant::now());
         st.path_bins = bins;
 
-        let aliases_map = sym.collect_aliases_map();
-        let aliases_changed = aliases_map != st.aliases_map;
+        refresh_aliases_map(sym, st);
+        refresh_catalog_cache(st);
+    }
+
+    let ls_raw = sym.get_var(c"LS_COLORS");
+    if ls_raw != st.cached_ls_raw {
+        st.ls_colors = LsColors::from_env_str(&ls_raw);
+        st.cached_ls_raw = ls_raw;
+    }
+}
+
+pub(super) fn refresh_aliases_map(sym: &Symbols, st: &mut RuntimeState) {
+    let aliases_map = sym.collect_aliases_map();
+    let aliases_changed = aliases_map != st.aliases_map;
+    if aliases_changed || st.all_commands.is_empty() {
         let mut all_commands = st.path_bins.clone();
         for &builtin in BASH_BUILTINS {
             all_commands.insert(builtin.to_string());
@@ -148,8 +178,6 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
         }
         st.aliases_map = aliases_map;
         st.all_commands = all_commands;
-        refresh_catalog_cache(st);
-        reload_config(st, false);
 
         if aliases_changed && st.attached {
             let cfg = effective_config(st);
@@ -159,15 +187,16 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
             {
                 let aliases_snapshot = st.aliases_map.clone();
                 let _ = st.history.sync_from_disk(&hpath);
-                let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
+                if st
+                    .history
+                    .expand_all(Some(&hpath), &aliases_snapshot, &cfg)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    st.invalidate_history_cache();
+                }
             }
         }
-    }
-
-    let ls_raw = sym.get_var(c"LS_COLORS");
-    if ls_raw != st.cached_ls_raw {
-        st.ls_colors = LsColors::from_env_str(&ls_raw);
-        st.cached_ls_raw = ls_raw;
     }
 }
 
@@ -191,27 +220,31 @@ pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
     st.catalog_cache = entries;
 }
 
-pub(super) fn merged_history_lines(
-    sym: &Symbols,
-    st: &mut RuntimeState,
-    cfg: &LumenConfig,
-) -> Vec<String> {
+/// Ensure `st.history_lines_cache` is up to date (oldest-to-newest) without resorting or
+/// cloning all entries on every keystroke.
+pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenConfig) {
     if cfg.history.enabled
         && let Some(hpath) = st.history_path.clone()
     {
-        let _ = st.history.sync_from_disk(&hpath);
+        if st.history.sync_from_disk(&hpath).unwrap_or(false) {
+            st.history_cache_dirty = true;
+        }
         if !st.history.is_empty() {
-            // Return oldest-to-newest so `.iter().rev()` scans newest-first.
-            return st
-                .history
-                .entries_newest_first()
-                .into_iter()
-                .rev()
-                .map(|e| e.cmd.clone())
-                .collect();
+            if st.history_cache_dirty || st.history_lines_cache.is_empty() {
+                st.history_lines_cache = st
+                    .history
+                    .entries_newest_first()
+                    .into_iter()
+                    .rev()
+                    .map(|e| e.cmd.clone())
+                    .collect();
+                st.history_cache_dirty = false;
+            }
+            return;
         }
     }
-    sym.collect_history()
+    st.history_lines_cache = sym.collect_history();
+    st.history_cache_dirty = true;
 }
 
 pub(super) struct LiveEnv<'a> {

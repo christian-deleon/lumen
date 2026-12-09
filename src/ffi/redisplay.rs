@@ -13,7 +13,8 @@ use crate::stats::now_epoch;
 use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest_ghost};
 
 use super::state::{
-    LiveEnv, RuntimeState, effective_config, lock_state, merged_history_lines, refresh_caches,
+    LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, lock_state,
+    refresh_aliases_map, refresh_caches,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -143,10 +144,13 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumenCo
     let Some(prev_cmd) = st.last_submitted_cmd.take() else {
         return;
     };
+    // Pick up any `alias`/`unalias` defined by the just-finished command without polling every keystroke.
+    refresh_aliases_map(sym, st);
     let exit_code = sym.last_command_exit_value.map_or(0, |ptr| unsafe { *ptr });
     if exit_code == 127 && cfg.history.drop_not_found {
         if let Some(hpath) = st.history_path.clone() {
             let _ = st.history.delete(Some(&hpath), &prev_cmd);
+            st.invalidate_history_cache();
         }
         st.stats.remove_line(&prev_cmd);
         if let Some(spath) = st.stats_path.clone() {
@@ -180,21 +184,23 @@ fn compute_display_ghost(
     // It never populates `st.last_ghost`, so RightArrow won't insert it.
     let preview_opt =
         if !st.suppress_ghost && cfg.alias_expand.enabled && cfg.alias_expand.preview && at_eol {
-            st.aliases_map = sym.collect_aliases_map();
             preview_alias_expand(line, &st.aliases_map, &cfg.alias_expand)
         } else {
             None
         };
 
     let cwd = std::env::current_dir().ok();
+    let mut history_synced = false;
     let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
-        let history = merged_history_lines(sym, st, cfg);
-        let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+        ensure_history_lines_cache(sym, st, cfg);
+        history_synced = true;
         let now = now_epoch();
-        if want_frecency && !st.stats_seeded && !hist_refs.is_empty() {
+        if want_frecency && !st.stats_seeded && !st.history_lines_cache.is_empty() {
+            let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
             st.stats.seed_from_history(&hist_refs, now);
             st.stats_seeded = true;
         }
+        let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
         suggest_ghost(&SuggestContext {
             line,
             cursor_byte,
@@ -220,10 +226,12 @@ fn compute_display_ghost(
         && at_eol
     {
         if st.fuzzy_query != line {
-            let history = merged_history_lines(sym, st, cfg);
-            let hist_refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            if !history_synced {
+                ensure_history_lines_cache(sym, st, cfg);
+            }
             let now = now_epoch();
             let first_word_valid = first_word_is_live_command(sym, st, line);
+            let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
             st.fuzzy_matches = suggest_fuzzy(&FuzzySuggestContext {
                 line,
                 cursor_byte,

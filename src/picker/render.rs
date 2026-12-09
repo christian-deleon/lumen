@@ -86,7 +86,7 @@ pub fn render_picker_frame(
     let mut out = String::with_capacity(width * height * 2);
     out.push_str("\x1b[?2026h");
 
-    render_header_row(&mut out, state, width);
+    let query_cursor_col = render_header_row(&mut out, state, width);
     render_hints_row(&mut out, state.source_mode, width);
 
     let rctx = RenderCtx { width, env, colors };
@@ -114,12 +114,12 @@ pub fn render_picker_frame(
     }
 
     let drawn_rows = 2 + list_rows + preview_rows;
-    position_cursor(&mut out, state, width, drawn_rows);
+    position_cursor(&mut out, query_cursor_col, width, drawn_rows);
     out.push_str("\x1b[?2026l");
     out
 }
 
-fn render_header_row(out: &mut String, state: &PickerState, width: usize) {
+fn render_header_row(out: &mut String, state: &PickerState, width: usize) -> usize {
     let total = state.active_items().len();
     let matched = state.filtered.len();
     let source_pill = match state.source_mode {
@@ -150,7 +150,8 @@ fn render_header_row(out: &mut String, state: &PickerState, width: usize) {
     let right_w = display_width(&right_plain);
 
     let max_query_w = width.saturating_sub(PROMPT_WIDTH + right_w + 2);
-    let visible_query = truncate_plain(&state.query, max_query_w);
+    let (visible_query, cursor_offset) =
+        visible_query_window(&state.query, state.cursor_byte, max_query_w);
     let query_w = display_width(&visible_query);
     let pad = width.saturating_sub(PROMPT_WIDTH + query_w + right_w);
 
@@ -164,6 +165,63 @@ fn render_header_row(out: &mut String, state: &PickerState, width: usize) {
         let _ = write!(out, "\x1b[38;5;244m{right_plain}\x1b[0m");
     }
     out.push_str("\x1b[K\r\n");
+    PROMPT_WIDTH + cursor_offset
+}
+
+fn visible_query_window(query: &str, cursor_byte: usize, max_cols: usize) -> (String, usize) {
+    if max_cols == 0 || query.is_empty() {
+        return (String::new(), 0);
+    }
+    let clamped_cursor = cursor_byte.min(query.len());
+    let total_w = display_width(query);
+    if total_w <= max_cols {
+        let cursor_w = display_width(&query[..clamped_cursor]);
+        return (query.to_string(), cursor_w);
+    }
+
+    // Collect (byte_idx, char, width) so we can slice a window anchored around `clamped_cursor`.
+    let chars: Vec<(usize, char, usize)> = query
+        .char_indices()
+        .map(|(i, c)| (i, c, UnicodeWidthChar::width(c).unwrap_or(0)))
+        .collect();
+    let cursor_char_idx = chars
+        .iter()
+        .position(|&(b, _, _)| b >= clamped_cursor)
+        .unwrap_or(chars.len());
+
+    // Prefer keeping the cursor near the right edge when typing at EOL, or centered otherwise.
+    let mut start_idx = cursor_char_idx;
+    let mut used = 0usize;
+    while start_idx > 0 {
+        let w = chars[start_idx - 1].2;
+        if used + w > max_cols.saturating_sub(1) {
+            break;
+        }
+        start_idx -= 1;
+        used += w;
+    }
+
+    let mut out = String::with_capacity(max_cols + 4);
+    let mut cols = 0usize;
+    let mut cursor_col = 0usize;
+    if start_idx > 0 && max_cols >= 2 {
+        out.push('…');
+        cols += 1;
+    }
+    for (idx, &(_, ch, w)) in chars.iter().enumerate().skip(start_idx) {
+        if idx == cursor_char_idx {
+            cursor_col = cols;
+        }
+        if cols + w > max_cols {
+            break;
+        }
+        out.push(ch);
+        cols += w;
+    }
+    if cursor_char_idx >= chars.len() {
+        cursor_col = cols;
+    }
+    (out, cursor_col.min(max_cols))
 }
 
 fn render_hints_row(out: &mut String, source_mode: ItemSource, width: usize) {
@@ -300,13 +358,12 @@ fn wrap_preview_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<Stri
     lines
 }
 
-fn position_cursor(out: &mut String, state: &PickerState, width: usize, drawn_rows: usize) {
+fn position_cursor(out: &mut String, query_cursor_col: usize, width: usize, drawn_rows: usize) {
     if drawn_rows > 1 {
         let up = drawn_rows - 1;
         let _ = write!(out, "\x1b[{up}A");
     }
-    let cursor_prefix = &state.query[..state.cursor_byte.min(state.query.len())];
-    let cursor_col = (PROMPT_WIDTH + display_width(cursor_prefix)).min(width.saturating_sub(1));
+    let cursor_col = query_cursor_col.min(width.saturating_sub(1));
     out.push('\r');
     if cursor_col > 0 {
         let _ = write!(out, "\x1b[{cursor_col}C");
@@ -579,5 +636,23 @@ mod tests {
         assert_eq!(lines.len(), 1, "height 7 allows only 1 preview text line");
         assert!(lines[0].contains('…'));
         assert_eq!(frame.matches("\r\n").count(), height - 1);
+    }
+
+    #[test]
+    fn long_query_scrolls_horizontally_around_cursor_without_overlapping_status_pill() {
+        let query = "kubectl get pods --all-namespaces --field-selector=status.phase=Running";
+        let (vis, cursor_col) = visible_query_window(query, query.len(), 20);
+        assert!(
+            display_width(&vis) <= 20,
+            "visible window exceeded budget: {vis:?}"
+        );
+        assert!(
+            vis.ends_with("Running"),
+            "cursor at end should show tail of query, got: {vis:?}"
+        );
+        assert!(
+            cursor_col <= 20,
+            "cursor column {cursor_col} must stay within query budget"
+        );
     }
 }

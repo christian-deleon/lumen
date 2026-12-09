@@ -17,7 +17,9 @@ use crate::stats::{now_epoch, resolve_scope};
 use crate::suggest::next_suggestion_word;
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
-use super::state::{current_effective_config, effective_config, lock_state, merged_history_lines};
+use super::state::{
+    current_effective_config, effective_config, ensure_history_lines_cache, lock_state,
+};
 use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
 
 pub(super) unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -> c_int {
@@ -150,11 +152,13 @@ pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int
         let replacement = {
             let mut st = lock_state();
             let cfg = effective_config(&st);
-            let history = merged_history_lines(sym, &mut st, &cfg);
-            let refs: Vec<&str> = history.iter().map(String::as_str).collect();
+            ensure_history_lines_cache(sym, &mut st, &cfg);
             let aliases = st.aliases_map.clone();
-            st.prefix_search
-                .step_up_with_aliases(&line, &refs, &aliases)
+            let mut prefix_search = std::mem::take(&mut st.prefix_search);
+            let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
+            let found = prefix_search.step_up_with_aliases(&line, &hist_refs, &aliases);
+            st.prefix_search = prefix_search;
+            found
         };
         if let Some(new_line) = replacement {
             sym.replace_line_to_end(&new_line);
@@ -351,6 +355,7 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumenConfig) {
             0,
             cfg.history.max_entries,
         );
+        st.invalidate_history_cache();
     }
     if cfg.features.frecency {
         st.stats

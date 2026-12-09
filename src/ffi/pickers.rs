@@ -254,6 +254,7 @@ fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
     let mut st = lock_state();
     if let Some(hpath) = st.history_path.clone() {
         let _ = st.history.delete(Some(&hpath), needle);
+        st.invalidate_history_cache();
     }
     st.stats.remove_line(needle);
     if let Some(path) = st.stats_path.clone() {
