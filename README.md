@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="Lumos" width="320">
+</p>
+
 # Lumos
 
 A native Bash 5+ line-editor plugin (`enable -f`) written in Rust that brings Fish/Zsh ergonomics to stock GNU Readline—sub-0.05 ms redraws, zero external dependencies, and zero terminal probing.
