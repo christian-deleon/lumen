@@ -14,7 +14,7 @@ use crate::config::{ColorsConfig, LumosConfig};
 use crate::highlight::{HighlightEnv, LsColors};
 use crate::history::delete_history_entry_file;
 use crate::picker::{ItemSource, PickerItem, PickerState};
-use crate::stats::{now_epoch, resolve_scope, scope_label};
+use crate::stats::{now_epoch, scope_label};
 use crate::tree::{
     MAX_FANOUT_FOR_DEEP_CRAWL, TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
     merge_tree_entries, parse_tree_line, scope_tree_query,
@@ -47,7 +47,10 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
         let initial_query = sym.current_buffer().map(|(l, _)| l).unwrap_or_default();
         let now = now_epoch();
         let cwd = std::env::current_dir().ok();
-        let scope = cwd.as_deref().map(resolve_scope).unwrap_or_default();
+        let scope = cwd
+            .as_deref()
+            .map(|d| lock_state().cached_scope_for(d))
+            .unwrap_or_default();
         let label = scope_label(&scope).to_string();
 
         let (history_items, catalog_items, path_bins, aliases_map, ls_colors) =
@@ -63,6 +66,8 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             trees: None,
             cwd: cwd.as_deref(),
             home,
+            path_style_cache: None,
+            local_subcmds_cache: None,
         };
         let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now)
             .with_aliases(aliases_map.clone());
@@ -324,6 +329,8 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
             trees: None,
             cwd: cwd.as_deref(),
             home,
+            path_style_cache: None,
+            local_subcmds_cache: None,
         };
         let chosen = with_cooked_tty(sym, || {
             pick_subcommand_tree(

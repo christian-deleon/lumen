@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +16,7 @@ use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest
 
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, lock_state,
-    maybe_trigger_background_probe, refresh_aliases_map, refresh_caches,
+    maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -143,7 +144,7 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
 unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
     let mut st = lock_state();
     if !st.suppress_ghost && st.last_submitted_cmd.is_some() {
-        let cfg = effective_config(&st);
+        let cfg = refresh_effective_config(&mut st);
         finalize_previous_command(sym, &mut st, &cfg);
     }
     if !st.suppress_ghost && has_pending_input(sym) {
@@ -170,15 +171,19 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     let cwd = std::env::current_dir().ok();
     let color_disabled = no_color_enabled();
     let spans = if cfg.features.highlight && !color_disabled {
+        st.prepare_fs_memo_caches(cwd.as_deref());
+        let st_ref = &mut *st;
         let env = LiveEnv {
             sym,
-            path_bins: &st.path_bins,
-            aliases: &st.aliases_map,
-            ls_colors: &st.ls_colors,
-            stats: cfg.features.frecency.then_some(&st.stats),
-            trees: Some(&st.tree_index),
+            path_bins: &st_ref.path_bins,
+            aliases: &st_ref.aliases_map,
+            ls_colors: &st_ref.ls_colors,
+            stats: cfg.features.frecency.then_some(&st_ref.stats),
+            trees: Some(&st_ref.tree_index),
             cwd: cwd.as_deref(),
             home,
+            path_style_cache: Some(RefCell::new(&mut st_ref.path_style_cache)),
+            local_subcmds_cache: Some(RefCell::new(&mut st_ref.local_subcmds_cache)),
         };
         highlight_line(line, Some(cursor_byte), &env)
     } else {

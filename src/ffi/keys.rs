@@ -13,7 +13,7 @@ use crate::expand::expand_line;
 use crate::history::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
-use crate::stats::{now_epoch, resolve_scope};
+use crate::stats::now_epoch;
 use crate::suggest::next_suggestion_word;
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
@@ -351,11 +351,12 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
     }
 
     let now = now_epoch();
-    let scope = std::env::current_dir()
-        .ok()
-        .map(|d| resolve_scope(&d))
-        .unwrap_or_default();
+    let cwd = std::env::current_dir().ok();
     let mut st = lock_state();
+    let scope = cwd
+        .as_deref()
+        .map(|d| st.cached_scope_for(d))
+        .unwrap_or_default();
     if cfg.history.enabled {
         let hpath = st.history_path.clone();
         let raw_if_different = (raw_line.trim_end_matches([' ', '\t']) != line).then_some(raw_line);
@@ -368,7 +369,7 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
             0,
             cfg.history.max_entries,
         );
-        st.invalidate_history_cache();
+        st.push_history_line_cache(line);
     }
     if cfg.features.frecency {
         st.stats

@@ -11,7 +11,7 @@ use crate::config::ColorsConfig;
 
 use brackets::{analyze_brackets, find_matching_pair, merge_adjacent, overlay_single_byte};
 use lexer::Lexer;
-pub use ls_colors::LsColors;
+pub use ls_colors::{LsColors, is_slow_fs_path};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Style {

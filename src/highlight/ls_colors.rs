@@ -1,7 +1,22 @@
 //! `LS_COLORS` parser and filesystem path highlighter.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::path_cache::is_slow_path_dir;
+
+/// Returns `true` when `token` resolves to a slow cross-boundary mount (such as `/mnt/...`),
+/// either directly or relative to `cwd`, so keystroke highlighting can skip blocking `lstat()`.
+pub fn is_slow_fs_path(token: &str, cwd: Option<&Path>, home: Option<&str>) -> bool {
+    if token.is_empty() || token == "-" {
+        return false;
+    }
+    let expanded = expand_tilde(token, home);
+    if expanded.is_absolute() {
+        return is_slow_path_dir(&expanded);
+    }
+    cwd.is_some_and(is_slow_path_dir)
+}
 
 /// Parsed `LS_COLORS` palette with underline codes stripped for clean inline readability.
 #[derive(Debug, Clone)]
@@ -155,5 +170,25 @@ mod tests {
                 .as_deref(),
             Some("38;5;208")
         );
+    }
+
+    #[test]
+    fn detects_slow_cross_boundary_paths_both_absolute_and_relative() {
+        assert!(is_slow_fs_path("/mnt/c/Users/alice/file.txt", None, None));
+        assert!(is_slow_fs_path(
+            "file.txt",
+            Some(Path::new("/mnt/c/Users/alice")),
+            None
+        ));
+        assert!(!is_slow_fs_path(
+            "file.txt",
+            Some(Path::new("/home/alice")),
+            Some("/home/alice")
+        ));
+        assert!(!is_slow_fs_path(
+            "/tmp/local.txt",
+            Some(Path::new("/mnt/c/Users/alice")),
+            None
+        ));
     }
 }

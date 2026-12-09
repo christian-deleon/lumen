@@ -345,6 +345,18 @@ impl StatsStore {
         self.lines.iter().map(|(k, v)| (k.as_str(), *v))
     }
 
+    /// Fast O(1) check whether `(cmd, sub)` has been recorded in stats.
+    pub fn has_subcommand(&self, cmd: &str, sub: &str) -> bool {
+        let key = format!("{cmd} {sub}");
+        self.subcommands.contains_key(&key)
+    }
+
+    /// Fast O(1) check whether `(cmd, sub, sub2)` has been recorded in stats.
+    pub fn has_nested_subcommand(&self, cmd: &str, sub: &str, sub2: &str) -> bool {
+        let key = format!("{cmd} {sub} {sub2}");
+        self.subcommands.contains_key(&key)
+    }
+
     /// Collect all recorded subcommands for a given command `cmd`.
     pub fn learned_subcommands(&self, cmd: &str) -> Vec<&str> {
         let prefix = format!("{cmd} ");
@@ -595,6 +607,10 @@ mod tests {
         store.record(" secret-cmd", now + 15);
 
         assert_eq!(store.commands.get("kubectl").map(|e| e.count), Some(2));
+        assert!(store.has_subcommand("kubectl", "get"));
+        assert!(!store.has_subcommand("kubectl", "delete"));
+        assert!(store.has_nested_subcommand("kubectl", "get", "pods"));
+        assert!(!store.has_nested_subcommand("kubectl", "get", "secrets"));
         assert_eq!(
             store.subcommands.get("kubectl get").map(|e| e.count),
             Some(2)

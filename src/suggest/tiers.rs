@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::path_cache::is_slow_path_dir;
 use crate::stats::StatsStore;
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::TreeIndex;
@@ -295,6 +296,9 @@ pub(super) fn match_path(
     }
 
     let (dir_path, file_prefix) = split_path_prefix(raw_prefix, cwd, home)?;
+    if is_slow_path_dir(&dir_path) {
+        return None;
+    }
     let show_hidden = file_prefix.starts_with('.');
     let entries = fs::read_dir(&dir_path).ok()?;
 

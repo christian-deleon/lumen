@@ -1,5 +1,6 @@
 //! Safe in-process runtime state, config reload, command/catalog caches, and `LiveEnv`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
@@ -12,10 +13,10 @@ use crate::config::{
     ColorsConfig, LumosConfig, ThemeMode, apply_env_overrides, default_config_path,
     default_omarchy_theme_path, load_config_file, parse_omarchy_colors_with_mode,
 };
-use crate::highlight::{CommandKind, HighlightEnv, LsColors};
+use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
 use crate::history::HistoryStore;
-use crate::path_cache::{PathDirCache, split_unique_path_dirs};
-use crate::stats::StatsStore;
+use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
+use crate::stats::{StatsStore, resolve_scope};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
@@ -23,6 +24,10 @@ use super::help_probe::{maybe_spawn_background_probe, take_tree_cache_dirty};
 use super::symbols::{Symbols, shell_var};
 
 const PATH_REFRESH_TTL: Duration = Duration::from_secs(300);
+const FS_MEMO_TTL: Duration = Duration::from_secs(2);
+const SCOPE_CACHE_TTL: Duration = Duration::from_secs(5);
+const HISTORY_SYNC_TTL: Duration = Duration::from_secs(1);
+const MAX_PATH_STYLE_CACHE: usize = 256;
 
 struct PathScanSnapshot {
     path_raw: String,
@@ -73,8 +78,10 @@ pub(super) struct RuntimeState {
     pub(super) history_path: Option<PathBuf>,
     pub(super) history_lines_cache: Vec<String>,
     pub(super) history_cache_dirty: bool,
+    pub(super) history_synced_at: Option<Instant>,
     pub(super) last_submitted_cmd: Option<String>,
     pub(super) config: LumosConfig,
+    pub(super) cached_effective_config: Option<LumosConfig>,
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_mtime: Option<SystemTime>,
     pub(super) config_checked_at: Option<Instant>,
@@ -83,6 +90,13 @@ pub(super) struct RuntimeState {
     pub(super) omarchy_palette: Option<ColorsConfig>,
     pub(super) omarchy_theme_mode: Option<String>,
     pub(super) last_expanded_prefix: Option<String>,
+    pub(super) path_style_cache: HashMap<String, Option<String>>,
+    pub(super) path_style_cwd: Option<PathBuf>,
+    pub(super) path_style_at: Option<Instant>,
+    pub(super) local_subcmds_cache: HashMap<String, Vec<String>>,
+    pub(super) local_subcmds_cwd: Option<PathBuf>,
+    pub(super) local_subcmds_at: Option<Instant>,
+    pub(super) scope_cache: Option<(PathBuf, Instant, String)>,
 }
 
 impl RuntimeState {
@@ -97,6 +111,53 @@ impl RuntimeState {
 
     pub(super) fn invalidate_history_cache(&mut self) {
         self.history_cache_dirty = true;
+    }
+
+    /// Incrementally append a newly accepted command to `history_lines_cache` so the first
+    /// keystroke of the next prompt avoids re-sorting and cloning the full history store.
+    pub(super) fn push_history_line_cache(&mut self, line: &str) {
+        if self.history_cache_dirty || self.history_lines_cache.is_empty() {
+            self.history_cache_dirty = true;
+            return;
+        }
+        if self.history_lines_cache.last().map(String::as_str) != Some(line) {
+            self.history_lines_cache.push(line.to_string());
+        }
+    }
+
+    pub(super) fn prepare_fs_memo_caches(&mut self, cwd: Option<&Path>) {
+        let now = Instant::now();
+        let cwd_changed = self.path_style_cwd.as_deref() != cwd;
+        let path_expired = self
+            .path_style_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= FS_MEMO_TTL);
+        if cwd_changed || path_expired || self.path_style_cache.len() > MAX_PATH_STYLE_CACHE {
+            self.path_style_cache.clear();
+            self.path_style_cwd = cwd.map(Path::to_path_buf);
+            self.path_style_at = Some(now);
+        }
+
+        let sub_cwd_changed = self.local_subcmds_cwd.as_deref() != cwd;
+        let sub_expired = self
+            .local_subcmds_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= FS_MEMO_TTL);
+        if sub_cwd_changed || sub_expired {
+            self.local_subcmds_cache.clear();
+            self.local_subcmds_cwd = cwd.map(Path::to_path_buf);
+            self.local_subcmds_at = Some(now);
+        }
+    }
+
+    pub(super) fn cached_scope_for(&mut self, cwd: &Path) -> String {
+        if let Some((ref cached_cwd, at, ref scope)) = self.scope_cache
+            && cached_cwd == cwd
+            && at.elapsed() < SCOPE_CACHE_TTL
+        {
+            return scope.clone();
+        }
+        let scope = resolve_scope(cwd);
+        self.scope_cache = Some((cwd.to_path_buf(), Instant::now(), scope.clone()));
+        scope
     }
 }
 
@@ -157,9 +218,10 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
         st.omarchy_theme_path = theme_path;
         st.omarchy_theme_mtime = theme_mtime;
     }
+    st.cached_effective_config = Some(compute_effective_config(st));
 }
 
-pub(super) fn effective_config(st: &RuntimeState) -> LumosConfig {
+fn compute_effective_config(st: &RuntimeState) -> LumosConfig {
     let mut cfg = st.config.clone();
     apply_env_overrides(&mut cfg, |name| {
         CString::new(name).ok().and_then(|cs| shell_var(&cs))
@@ -170,6 +232,19 @@ pub(super) fn effective_config(st: &RuntimeState) -> LumosConfig {
         cfg.apply_base_palette(base);
     }
     cfg
+}
+
+pub(super) fn refresh_effective_config(st: &mut RuntimeState) -> LumosConfig {
+    let cfg = compute_effective_config(st);
+    st.cached_effective_config = Some(cfg.clone());
+    cfg
+}
+
+pub(super) fn effective_config(st: &RuntimeState) -> LumosConfig {
+    if let Some(ref cached) = st.cached_effective_config {
+        return cached.clone();
+    }
+    compute_effective_config(st)
 }
 
 pub(super) fn current_effective_config() -> LumosConfig {
@@ -392,8 +467,15 @@ pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, c
     if cfg.history.enabled
         && let Some(hpath) = st.history_path.clone()
     {
-        if st.history.sync_from_disk(&hpath).unwrap_or(false) {
-            st.history_cache_dirty = true;
+        let should_sync = st.history_cache_dirty
+            || st
+                .history_synced_at
+                .is_none_or(|t| t.elapsed() >= HISTORY_SYNC_TTL);
+        if should_sync {
+            st.history_synced_at = Some(Instant::now());
+            if st.history.sync_from_disk(&hpath).unwrap_or(false) {
+                st.history_cache_dirty = true;
+            }
         }
         if !st.history.is_empty() {
             if st.history_cache_dirty || st.history_lines_cache.is_empty() {
@@ -422,6 +504,8 @@ pub(super) struct LiveEnv<'a> {
     pub(super) trees: Option<&'a TreeIndex>,
     pub(super) cwd: Option<&'a Path>,
     pub(super) home: Option<String>,
+    pub(super) path_style_cache: Option<RefCell<&'a mut HashMap<String, Option<String>>>>,
+    pub(super) local_subcmds_cache: Option<RefCell<&'a mut HashMap<String, Vec<String>>>>,
 }
 
 impl HighlightEnv for LiveEnv<'_> {
@@ -434,6 +518,9 @@ impl HighlightEnv for LiveEnv<'_> {
             return CommandKind::Invalid;
         }
         if word.contains('/') {
+            if is_slow_fs_path(word, self.cwd, self.home.as_deref()) {
+                return CommandKind::External;
+            }
             let expanded = if let Some(rest) = word.strip_prefix("~/")
                 && let Some(h) = &self.home
             {
@@ -482,14 +569,25 @@ impl HighlightEnv for LiveEnv<'_> {
         }
         if let Some(dir) = self.cwd
             && matches!(resolved_cmd, "just" | "make")
-            && dynamic_local_subcommands(resolved_cmd, dir)
+            && !is_slow_path_dir(dir)
+        {
+            if let Some(ref cache_cell) = self.local_subcmds_cache {
+                let mut cache = cache_cell.borrow_mut();
+                let list = cache
+                    .entry(resolved_cmd.to_string())
+                    .or_insert_with(|| dynamic_local_subcommands(resolved_cmd, dir));
+                if list.iter().any(|s| s == word) {
+                    return true;
+                }
+            } else if dynamic_local_subcommands(resolved_cmd, dir)
                 .iter()
                 .any(|s| s == word)
-        {
-            return true;
+            {
+                return true;
+            }
         }
         self.stats
-            .is_some_and(|stats| stats.learned_subcommands(resolved_cmd).contains(&word))
+            .is_some_and(|stats| stats.has_subcommand(resolved_cmd, word))
     }
 
     fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
@@ -497,14 +595,24 @@ impl HighlightEnv for LiveEnv<'_> {
             t.nested_subcommands(resolved_cmd, sub)
                 .iter()
                 .any(|s| s == word)
-        }) || self.stats.is_some_and(|stats| {
-            stats
-                .learned_nested_subcommands(resolved_cmd, sub)
-                .contains(&word)
-        })
+        }) || self
+            .stats
+            .is_some_and(|stats| stats.has_nested_subcommand(resolved_cmd, sub, word))
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {
+        if is_slow_fs_path(word, self.cwd, self.home.as_deref()) {
+            return None;
+        }
+        if let Some(ref cache_cell) = self.path_style_cache {
+            let mut cache = cache_cell.borrow_mut();
+            if let Some(cached) = cache.get(word) {
+                return cached.clone();
+            }
+            let style = self.ls_colors.style_for_fs_path(word, self.home.as_deref());
+            cache.insert(word.to_string(), style.clone());
+            return style;
+        }
         self.ls_colors.style_for_fs_path(word, self.home.as_deref())
     }
 }
