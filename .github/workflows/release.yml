@@ -85,36 +85,32 @@ jobs:
     runs-on: macos-latest
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-          - arch: x86_64
-            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build release shared library
-        run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package release archive
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - name: Build and package macOS release archives
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          staging="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/liblumos.dylib" "$staging/lumos.so"
-          cp share/lumos.bash "$staging/lumos.bash"
-          cp LICENSE "$staging/LICENSE"
-          chmod 755 "$staging/lumos.so"
-          chmod 644 "$staging/lumos.bash" "$staging/LICENSE"
-          tar -C "$staging" -czf "lumos-${version}-darwin_${{ matrix.arch }}.tar.gz" lumos.so lumos.bash LICENSE
+          for pair in "aarch64:aarch64-apple-darwin" "x86_64:x86_64-apple-darwin"; do
+            arch="${pair%%:*}"
+            target="${pair#*:}"
+            cargo build --release --locked --target "$target"
+            staging="$(mktemp -d)"
+            cp "target/${target}/release/liblumos.dylib" "$staging/lumos.so"
+            cp share/lumos.bash "$staging/lumos.bash"
+            cp LICENSE "$staging/LICENSE"
+            chmod 755 "$staging/lumos.so"
+            chmod 644 "$staging/lumos.bash" "$staging/LICENSE"
+            tar -C "$staging" -czf "lumos-${version}-darwin_${arch}.tar.gz" lumos.so lumos.bash LICENSE
+            rm -rf "$staging"
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: asset-darwin-${{ matrix.arch }}
-          path: lumos-*-darwin_${{ matrix.arch }}.tar.gz
+          name: asset-darwin
+          path: lumos-*-darwin_*.tar.gz
           if-no-files-found: error
 
   publish:
