@@ -2,6 +2,17 @@
 
 All notable changes to Lumos are documented in this file.
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- **Config management commands (`lumos config`)**: added `lumos config default` (print a full commented reference `config.toml`), `lumos config diff` (list options missing from your `config.toml` with their active defaults), and `lumos config sync` (insert missing options as commented lines while following symlinks), plus a `lumos doctor` hint when new options are available.
+
+### Fixed
+
+- **Mid-line Tab completion spacing**: avoided inserting a duplicate trailing space when accepting a `Tab` completion before existing whitespace.
+- **macOS `/dev/tty` picker responsiveness**: used `select(2)` (with `revents`-checked `poll(2)` fallback) and `TCSANOW` in raw-mode transitions so the `Shift+Tab` tree picker streams items reliably on macOS without blocking.
+
 ## [0.3.1] - 2026-12-09
 
 Includes all security hardening and opt-in default changes from `0.3.0` (whose CI run was cancelled before publishing).
