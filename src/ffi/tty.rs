@@ -24,7 +24,7 @@ struct RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         unsafe {
-            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &raw const self.orig);
+            libc::tcsetattr(self.fd, libc::TCSANOW, &raw const self.orig);
         }
     }
 }
@@ -131,7 +131,7 @@ fn enter_raw_mode(fd: c_int) -> Option<RawModeGuard> {
     unsafe {
         libc::cfmakeraw(&raw mut raw);
     }
-    if unsafe { libc::tcsetattr(fd, libc::TCSAFLUSH, &raw const raw) } != 0 {
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw const raw) } != 0 {
         return None;
     }
     Some(RawModeGuard { fd, orig })
@@ -182,6 +182,42 @@ enum PollResult {
 }
 
 fn poll_tty_readable(fd: c_int, timeout_ms: c_int) -> PollResult {
+    // Use `select(2)` when `fd < FD_SETSIZE` because macOS `poll(2)` on `/dev/tty`
+    // immediately returns `POLLNVAL` instead of waiting for readability.
+    if fd >= 0 && usize::try_from(fd).is_ok_and(|u| u < libc::FD_SETSIZE) {
+        let mut rfds: libc::fd_set = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::FD_ZERO(&raw mut rfds);
+            libc::FD_SET(fd, &raw mut rfds);
+        }
+        let clamped_ms = timeout_ms.max(0);
+        #[allow(clippy::useless_conversion)]
+        let mut tv = libc::timeval {
+            tv_sec: libc::time_t::from(clamped_ms / 1000),
+            tv_usec: libc::suseconds_t::from((clamped_ms % 1000) * 1000),
+        };
+        let rc = unsafe {
+            libc::select(
+                fd + 1,
+                &raw mut rfds,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut tv,
+            )
+        };
+        return if rc > 0 {
+            if unsafe { libc::FD_ISSET(fd, &raw const rfds) } {
+                PollResult::Ready
+            } else {
+                PollResult::Timeout
+            }
+        } else if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            PollResult::Timeout
+        } else {
+            PollResult::Error
+        };
+    }
+
     let mut pfd = libc::pollfd {
         fd,
         events: libc::POLLIN,
@@ -189,7 +225,13 @@ fn poll_tty_readable(fd: c_int, timeout_ms: c_int) -> PollResult {
     };
     let prc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
     if prc > 0 {
-        PollResult::Ready
+        if (pfd.revents & libc::POLLIN) != 0 {
+            PollResult::Ready
+        } else if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            PollResult::Error
+        } else {
+            PollResult::Timeout
+        }
     } else if prc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
         PollResult::Timeout
     } else {
