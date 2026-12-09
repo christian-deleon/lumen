@@ -12,6 +12,8 @@ use super::state::FilteredEntry;
 use super::{ItemSource, PickerItem, PickerState, ScopeMode};
 
 const PROMPT_WIDTH: usize = 2;
+const MAX_PREVIEW_LINES: usize = 4;
+const MIN_LIST_ROWS_WITH_PREVIEW: usize = 3;
 
 struct RenderCtx<'a> {
     width: usize,
@@ -59,9 +61,25 @@ pub fn render_picker_frame(
         .selected_item()
         .map(|it| it.text.clone())
         .unwrap_or_default();
-    let show_preview =
-        height >= 7 && (display_width(&selected_text) + 14 > width || selected_text.contains('\n'));
-    let preview_rows = if show_preview { 2 } else { 0 };
+    let max_preview_text_lines = height
+        .saturating_sub(2 + 1 + MIN_LIST_ROWS_WITH_PREVIEW)
+        .min(MAX_PREVIEW_LINES);
+    let show_preview = max_preview_text_lines > 0
+        && (display_width(&selected_text) + 14 > width || selected_text.contains('\n'));
+    let preview_lines = if show_preview {
+        wrap_preview_lines(
+            &selected_text,
+            width.saturating_sub(2),
+            max_preview_text_lines,
+        )
+    } else {
+        Vec::new()
+    };
+    let preview_rows = if preview_lines.is_empty() {
+        0
+    } else {
+        1 + preview_lines.len()
+    };
     let list_rows = height.saturating_sub(2 + preview_rows);
     state.ensure_visible(list_rows);
 
@@ -91,8 +109,8 @@ pub fn render_picker_frame(
         );
     }
 
-    if show_preview {
-        render_preview_strip(&mut out, &selected_text, width);
+    if !preview_lines.is_empty() {
+        render_preview_strip(&mut out, &preview_lines, width);
     }
 
     let drawn_rows = 2 + list_rows + preview_rows;
@@ -224,15 +242,62 @@ fn render_list_row(
     out.push_str("\x1b[0m\x1b[K");
 }
 
-fn render_preview_strip(out: &mut String, selected_text: &str, width: usize) {
+fn render_preview_strip(out: &mut String, preview_lines: &[String], width: usize) {
     out.push_str("\r\n\x1b[38;5;239m");
     for _ in 0..width.saturating_sub(1) {
         out.push('─');
     }
-    out.push_str("\x1b[0m\x1b[K\r\n");
-    let preview_single = selected_text.replace('\n', " ↵ ");
-    let preview_trunc = truncate_plain(&preview_single, width.saturating_sub(2));
-    let _ = write!(out, "\x1b[38;5;250m {preview_trunc}\x1b[0m\x1b[K");
+    out.push_str("\x1b[0m\x1b[K");
+    for line in preview_lines {
+        let _ = write!(out, "\r\n\x1b[38;5;250m {line}\x1b[0m\x1b[K");
+    }
+}
+
+fn wrap_preview_lines(text: &str, max_cols: usize, max_lines: usize) -> Vec<String> {
+    if max_cols == 0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    'logical: for raw_line in text.split('\n') {
+        let logical = raw_line.trim_end_matches('\r');
+        if lines.len() == max_lines {
+            truncated = true;
+            break;
+        }
+        if logical.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        let mut used = 0usize;
+        for ch in logical.chars() {
+            let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used > 0 && used + w > max_cols {
+                lines.push(std::mem::take(&mut cur));
+                used = 0;
+                if lines.len() == max_lines {
+                    truncated = true;
+                    break 'logical;
+                }
+            }
+            cur.push(ch);
+            used += w;
+        }
+        lines.push(cur);
+    }
+
+    if truncated && let Some(last) = lines.last_mut() {
+        while display_width(last) + 1 > max_cols {
+            if last.pop().is_none() {
+                break;
+            }
+        }
+        last.push('…');
+    }
+
+    lines
 }
 
 fn position_cursor(out: &mut String, state: &PickerState, width: usize, drawn_rows: usize) {
@@ -395,5 +460,124 @@ mod tests {
         assert!(!frame.contains("\x1b[c"));
         assert!(frame.contains("HIST"));
         assert!(frame.contains("1/3"));
+    }
+
+    fn history_item(text: &str) -> PickerItem {
+        PickerItem {
+            text: text.to_string(),
+            description: String::new(),
+            recency_rank: 0,
+            timestamp: Some(1_000_000),
+            frecency: 1.0,
+            dir_frecency: 1.0,
+            in_current_scope: true,
+            source: ItemSource::History,
+        }
+    }
+
+    fn preview_lines_from_frame(frame: &str) -> Vec<&str> {
+        let Some((_, after_divider)) = frame.rsplit_once("\r\n\x1b[38;5;239m──────────")
+        else {
+            return Vec::new();
+        };
+        let Some((_, rest)) = after_divider.split_once("\r\n") else {
+            return Vec::new();
+        };
+        rest.split("\r\n").collect()
+    }
+
+    #[test]
+    fn preview_wraps_long_command_across_multiple_lines_and_keeps_drawer_height() {
+        let long_cmd = "clear; zd /tmp/claude-1000/-home-cdeleon--dotfiles/cedab994-af57-41eb-9769-77b12fba9f2e/scratchpad/closetest/proj/main && /home/cdeleon/.dotfiles/bin/wto close --here";
+        let mut st = PickerState::new(
+            vec![history_item(long_cmd)],
+            Vec::new(),
+            "",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        let height = 12;
+        let frame = render_picker_frame(&mut st, 80, height, None, None);
+
+        let lines = preview_lines_from_frame(&frame);
+        assert_eq!(lines.len(), 3, "169-char command at 78 cols needs 3 lines");
+        assert!(
+            lines[2].contains("--here"),
+            "end of wrapped command should be visible on the final preview line"
+        );
+        assert_eq!(
+            wrap_preview_lines(long_cmd, 78, 4).concat(),
+            long_cmd,
+            "wrapped lines should preserve the full command without truncation"
+        );
+        assert!(
+            frame.contains(&format!("\x1b[{}A", height - 1)),
+            "cursor-up must match fixed drawer height"
+        );
+        assert_eq!(
+            frame.matches("\r\n").count(),
+            height - 1,
+            "total newline transitions must equal height - 1"
+        );
+    }
+
+    #[test]
+    fn preview_renders_multiline_command_on_separate_lines() {
+        let multi = "for f in *.rs; do\n  echo \"$f\"\ndone";
+        let mut st = PickerState::new(
+            vec![history_item(multi)],
+            Vec::new(),
+            "",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        let frame = render_picker_frame(&mut st, 80, 12, None, None);
+
+        let lines = preview_lines_from_frame(&frame);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("for f in *.rs; do"));
+        assert!(lines[1].contains("  echo \"$f\""));
+        assert!(lines[2].contains("done"));
+    }
+
+    #[test]
+    fn preview_caps_at_max_lines_with_ellipsis_and_preserves_list_rows() {
+        let huge_cmd = "a".repeat(500);
+        let mut st = PickerState::new(
+            vec![history_item(&huge_cmd)],
+            Vec::new(),
+            "",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        let height = 16;
+        let frame = render_picker_frame(&mut st, 80, height, None, None);
+
+        let lines = preview_lines_from_frame(&frame);
+        assert_eq!(lines.len(), 4, "preview should cap at 4 wrapped lines");
+        assert!(
+            lines.last().is_some_and(|l| l.contains('…')),
+            "capped preview should end with an ellipsis"
+        );
+        assert_eq!(frame.matches("\r\n").count(), height - 1);
+    }
+
+    #[test]
+    fn preview_respects_small_drawer_height_leaving_list_rows() {
+        let long_cmd = "x".repeat(200);
+        let mut st = PickerState::new(
+            vec![history_item(&long_cmd)],
+            Vec::new(),
+            "",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        let height = 7;
+        let frame = render_picker_frame(&mut st, 80, height, None, None);
+
+        let lines = preview_lines_from_frame(&frame);
+        assert_eq!(lines.len(), 1, "height 7 allows only 1 preview text line");
+        assert!(lines[0].contains('…'));
+        assert_eq!(frame.matches("\r\n").count(), height - 1);
     }
 }
