@@ -785,6 +785,7 @@ fn auto_probe_is_disabled_by_default_and_shift_tab_survives_flood_and_grandchild
     // Allow initial background PATH scan to populate `path_bins`.
     std::thread::sleep(Duration::from_millis(250));
     master.write_all(b"\r").expect("refresh prompt");
+    transcript.clear();
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT$ ");
 
     // 1. Typing `<cmd> ` with default config must NOT background-probe or write a tree cache file.
@@ -813,8 +814,9 @@ fn auto_probe_is_disabled_by_default_and_shift_tab_survives_flood_and_grandchild
     let start = Instant::now();
     master.write_all(b"lumos_flood_cli ").expect("type flood");
     std::thread::sleep(Duration::from_millis(100));
+    transcript.clear();
     master.write_all(b"\x1b[Z").expect("shift-tab");
-    std::thread::sleep(Duration::from_millis(1200));
+    expect_out(&mut master, &mut transcript, "0/0 [TREE]\x1b[0m");
     master.write_all(b"\x1b").expect("esc");
     std::thread::sleep(Duration::from_millis(150));
     master
