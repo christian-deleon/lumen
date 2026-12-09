@@ -245,6 +245,9 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
 fn cmd_reload() -> c_int {
     let mut st = lock_state();
     reload_config(&mut st, true);
+    if let Some(sym) = symbols() {
+        refresh_caches(sym, &mut st, true);
+    }
     let cfg = effective_config(&st);
     if cfg.history.enabled
         && cfg.history.expand_historical

@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -13,12 +14,25 @@ use crate::config::{
 };
 use crate::highlight::{CommandKind, HighlightEnv, LsColors};
 use crate::history::HistoryStore;
+use crate::path_cache::{PathDirCache, split_unique_path_dirs};
 use crate::stats::StatsStore;
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
 use super::help_probe::{maybe_spawn_background_probe, take_tree_cache_dirty};
 use super::symbols::{Symbols, shell_var};
+
+const PATH_REFRESH_TTL: Duration = Duration::from_secs(300);
+
+struct PathScanSnapshot {
+    path_raw: String,
+    bins: HashSet<String>,
+    is_final: bool,
+}
+
+static PATH_SCAN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PATH_SCAN_RESULT: OnceLock<Mutex<Option<PathScanSnapshot>>> = OnceLock::new();
+static PATH_DIR_CACHE: OnceLock<Mutex<PathDirCache>> = OnceLock::new();
 
 const BASH_BUILTINS: &[&str] = &[
     "alias", "bg", "bind", "builtin", "cd", "command", "compgen", "complete", "declare", "dirs",
@@ -39,6 +53,7 @@ pub(super) struct RuntimeState {
     pub(super) last_had_display_ghost: bool,
     pub(super) prefix_search: crate::suggest::PrefixSearch,
     pub(super) cached_path_raw: String,
+    pub(super) path_scan_requested_raw: String,
     pub(super) cached_path_at: Option<Instant>,
     pub(super) path_bins: HashSet<String>,
     pub(super) all_commands: HashSet<String>,
@@ -165,35 +180,13 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
         refresh_catalog_cache(st);
     }
 
-    let path_raw = sym.get_var(c"PATH");
-    let expired = st
-        .cached_path_at
-        .is_none_or(|t| t.elapsed() > Duration::from_secs(15));
-    if force_path || path_raw != st.cached_path_raw || expired {
-        let mut bins = HashSet::with_capacity(2048);
-        for dir in std::env::split_paths(&path_raw) {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let is_shared_lib = path.extension().is_some_and(|ext| {
-                        ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
-                    });
-                    if let Some(name) = entry.file_name().to_str()
-                        && !is_shared_lib
-                        && is_executable_file(&path)
-                    {
-                        bins.insert(name.to_string());
-                    }
-                }
-            }
-        }
-        st.cached_path_raw = path_raw;
-        st.cached_path_at = Some(Instant::now());
-        st.path_bins = bins;
-
+    apply_pending_path_scan(st);
+    if st.all_commands.is_empty() {
         refresh_aliases_map(sym, st);
-        refresh_catalog_cache(st);
     }
+
+    let path_raw = sym.get_var(c"PATH");
+    maybe_spawn_path_scan(st, path_raw, force_path);
 
     let ls_raw = sym.get_var(c"LS_COLORS");
     if ls_raw != st.cached_ls_raw {
@@ -202,19 +195,120 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
     }
 }
 
+fn rebuild_all_commands(st: &mut RuntimeState) {
+    let mut all_commands = st.path_bins.clone();
+    for &builtin in BASH_BUILTINS {
+        all_commands.insert(builtin.to_string());
+    }
+    for alias_name in st.aliases_map.keys() {
+        all_commands.insert(alias_name.clone());
+    }
+    st.all_commands = all_commands;
+}
+
+fn apply_pending_path_scan(st: &mut RuntimeState) {
+    let slot = PATH_SCAN_RESULT.get_or_init(|| Mutex::new(None));
+    let Ok(mut guard) = slot.try_lock() else {
+        return;
+    };
+    let Some(snapshot) = guard.take() else {
+        return;
+    };
+    st.path_bins = snapshot.bins;
+    st.cached_path_raw = snapshot.path_raw;
+    if snapshot.is_final {
+        st.cached_path_at = Some(Instant::now());
+    }
+    rebuild_all_commands(st);
+}
+
+fn publish_path_snapshot(snapshot: PathScanSnapshot) {
+    let slot = PATH_SCAN_RESULT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(snapshot);
+}
+
+fn maybe_spawn_path_scan(st: &mut RuntimeState, path_raw: String, force: bool) {
+    let path_changed = path_raw != st.path_scan_requested_raw;
+    let expired = st
+        .cached_path_at
+        .is_some_and(|t| t.elapsed() > PATH_REFRESH_TTL);
+    let never_started = st.path_scan_requested_raw.is_empty() && st.cached_path_at.is_none();
+    if !(force || path_changed || expired || never_started) {
+        return;
+    }
+    if PATH_SCAN_ACTIVE
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    st.path_scan_requested_raw.clone_from(&path_raw);
+
+    let spawned = std::thread::Builder::new()
+        .name("lumos-path-scan".to_string())
+        .spawn(move || {
+            struct ActiveGuard;
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    PATH_SCAN_ACTIVE.store(false, Ordering::Release);
+                }
+            }
+            let _guard = ActiveGuard;
+
+            let (fast_dirs, slow_dirs) = split_unique_path_dirs(&path_raw);
+            let cache_mutex = PATH_DIR_CACHE.get_or_init(|| Mutex::new(PathDirCache::new()));
+            let mut cache = cache_mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let fast_bins = cache.scan_dirs(&fast_dirs);
+            if slow_dirs.is_empty() {
+                cache.retain_dirs(&fast_dirs);
+                publish_path_snapshot(PathScanSnapshot {
+                    path_raw,
+                    bins: fast_bins,
+                    is_final: true,
+                });
+                return;
+            }
+
+            // Publish native Linux commands right away so highlighting and suggestions work
+            // immediately while slow cross-boundary mounts (e.g. WSL `/mnt/c`) scan.
+            publish_path_snapshot(PathScanSnapshot {
+                path_raw: path_raw.clone(),
+                bins: fast_bins.clone(),
+                is_final: false,
+            });
+
+            let slow_bins = cache.scan_dirs(&slow_dirs);
+            let mut all_bins = fast_bins;
+            all_bins.extend(slow_bins);
+
+            let mut active_dirs = fast_dirs;
+            active_dirs.extend(slow_dirs);
+            cache.retain_dirs(&active_dirs);
+
+            publish_path_snapshot(PathScanSnapshot {
+                path_raw,
+                bins: all_bins,
+                is_final: true,
+            });
+        });
+
+    if spawned.is_err() {
+        PATH_SCAN_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
 pub(super) fn refresh_aliases_map(sym: &Symbols, st: &mut RuntimeState) {
     let aliases_map = sym.collect_aliases_map();
     let aliases_changed = aliases_map != st.aliases_map;
     if aliases_changed || st.all_commands.is_empty() {
-        let mut all_commands = st.path_bins.clone();
-        for &builtin in BASH_BUILTINS {
-            all_commands.insert(builtin.to_string());
-        }
-        for alias_name in aliases_map.keys() {
-            all_commands.insert(alias_name.clone());
-        }
         st.aliases_map = aliases_map;
-        st.all_commands = all_commands;
+        rebuild_all_commands(st);
 
         if aliases_changed && st.attached {
             let cfg = effective_config(st);
@@ -398,9 +492,4 @@ impl HighlightEnv for LiveEnv<'_> {
     fn classify_path(&self, word: &str) -> Option<String> {
         self.ls_colors.style_for_fs_path(word, self.home.as_deref())
     }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
