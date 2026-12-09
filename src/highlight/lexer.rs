@@ -1,0 +1,641 @@
+//! Recursive Bash command-line lexer producing syntax-highlight spans.
+
+use std::ops::Range;
+
+use super::scan::{
+    find_matching_paren, is_bracket_byte, is_chain_keyword, is_env_assignment, is_escaped_at,
+    is_glob, is_number, is_plain_subcommand_token, is_shell_keyword, is_url, is_wrapper_command,
+    scan_ansi_c_quote, scan_double_quote, scan_operator_or_redirect, scan_single_quote,
+    scan_standalone_quoted, scan_variable_ref, scan_word, unescape_backslashes,
+};
+use super::{CommandKind, HighlightEnv, Span, Style};
+
+const MAX_NESTING_DEPTH: u8 = 8;
+
+#[derive(Debug, Default)]
+struct SegmentCmd {
+    root: Option<String>,
+    sub: Option<String>,
+    done: bool,
+}
+
+impl SegmentCmd {
+    fn from_command(word: &str, alias_value: Option<&str>) -> Self {
+        let Some(raw_alias) = alias_value else {
+            return Self {
+                root: Some(word.to_string()),
+                sub: None,
+                done: false,
+            };
+        };
+        let mut parts = raw_alias
+            .split_whitespace()
+            .skip_while(|tok| is_env_assignment(tok) || is_wrapper_command(tok));
+        let Some(root) = parts.next() else {
+            return Self {
+                root: Some(word.to_string()),
+                sub: None,
+                done: false,
+            };
+        };
+        let non_flags: Vec<&str> = parts
+            .filter(|tok| !tok.starts_with('-') && !tok.contains('='))
+            .collect();
+        match non_flags.as_slice() {
+            [] => Self {
+                root: Some(root.to_string()),
+                sub: None,
+                done: false,
+            },
+            [sub1] => Self {
+                root: Some(root.to_string()),
+                sub: Some((*sub1).to_string()),
+                done: false,
+            },
+            [sub1, ..] => Self {
+                root: Some(root.to_string()),
+                sub: Some((*sub1).to_string()),
+                done: true,
+            },
+        }
+    }
+}
+
+pub(super) struct Lexer<'a> {
+    line: &'a str,
+    env: &'a dyn HighlightEnv,
+    pub(super) brackets: Vec<(usize, u8)>,
+    pub(super) saw_case: bool,
+    pub(super) spans: Vec<Span>,
+}
+
+impl<'a> Lexer<'a> {
+    pub(super) fn new(line: &'a str, env: &'a dyn HighlightEnv) -> Self {
+        Self {
+            line,
+            env,
+            brackets: Vec::new(),
+            saw_case: false,
+            spans: Vec::new(),
+        }
+    }
+
+    pub(super) fn highlight_range(&mut self, range: Range<usize>, depth: u8) {
+        if range.is_empty() {
+            return;
+        }
+        if depth >= MAX_NESTING_DEPTH {
+            self.spans.push(Span {
+                range,
+                style: Style::Plain,
+            });
+            return;
+        }
+
+        let bytes = self.line.as_bytes();
+        let end = range.end;
+        let mut pos = range.start;
+        let mut expect_cmd = true;
+        let mut in_wrapper = false;
+        let mut seg_cmd = SegmentCmd::default();
+
+        while pos < end {
+            let b = bytes[pos];
+
+            if matches!(b, b' ' | b'\t') {
+                let start = pos;
+                while pos < end && matches!(bytes[pos], b' ' | b'\t') {
+                    pos += 1;
+                }
+                self.spans.push(Span {
+                    range: start..pos,
+                    style: Style::Plain,
+                });
+                continue;
+            }
+
+            if b == b'#'
+                && (pos == range.start
+                    || matches!(bytes[pos - 1], b' ' | b'\t' | b';' | b'|' | b'&' | b'('))
+            {
+                self.spans.push(Span {
+                    range: pos..end,
+                    style: Style::Comment,
+                });
+                break;
+            }
+
+            // Process substitution `<(...)` / `>(...)`.
+            if matches!(b, b'<' | b'>') && pos + 1 < end && bytes[pos + 1] == b'(' {
+                pos = self.emit_subst_block(pos, end, depth, true);
+                expect_cmd = false;
+                in_wrapper = false;
+                continue;
+            }
+
+            if let Some((op_end, style, resets_cmd)) = scan_operator_or_redirect(bytes, pos, end) {
+                if op_end - pos == 1 && is_bracket_byte(b) {
+                    self.brackets.push((pos, b));
+                }
+                self.spans.push(Span {
+                    range: pos..op_end,
+                    style,
+                });
+                if resets_cmd {
+                    expect_cmd = true;
+                    in_wrapper = false;
+                    seg_cmd = SegmentCmd::default();
+                }
+                pos = op_end;
+                continue;
+            }
+
+            if let Some(q_end) = scan_standalone_quoted(bytes, pos, end) {
+                self.emit_quoted_spans(pos..q_end, depth);
+                expect_cmd = false;
+                in_wrapper = false;
+                pos = q_end;
+                continue;
+            }
+
+            let start = pos;
+            pos = scan_word(bytes, start, end, &mut self.brackets);
+            if expect_cmd {
+                self.highlight_command_position(
+                    start..pos,
+                    depth,
+                    &mut expect_cmd,
+                    &mut in_wrapper,
+                    &mut seg_cmd,
+                );
+            } else {
+                self.highlight_argument_position(start..pos, depth, &mut seg_cmd);
+            }
+        }
+    }
+
+    fn highlight_command_position(
+        &mut self,
+        range: Range<usize>,
+        depth: u8,
+        expect_cmd: &mut bool,
+        in_wrapper: &mut bool,
+        seg_cmd: &mut SegmentCmd,
+    ) {
+        let word = &self.line[range.clone()];
+        if is_env_assignment(word) {
+            if let Some(eq_rel) = word.find('=') {
+                let eq_abs = range.start + eq_rel;
+                self.spans.push(Span {
+                    range: range.start..eq_abs,
+                    style: Style::Variable,
+                });
+                self.spans.push(Span {
+                    range: eq_abs..eq_abs + 1,
+                    style: Style::Operator,
+                });
+                self.emit_arg_value_spans(eq_abs + 1..range.end, depth);
+            }
+            return;
+        }
+
+        if *in_wrapper && word.starts_with('-') && word.len() > 1 {
+            self.emit_flag_spans(range, depth);
+            return;
+        }
+
+        if is_wrapper_command(word) && self.env.is_valid_command(word) {
+            *in_wrapper = true;
+            self.spans.push(Span {
+                range,
+                style: Style::Wrapper,
+            });
+            return;
+        }
+
+        *in_wrapper = false;
+        if is_chain_keyword(word) {
+            self.spans.push(Span {
+                range,
+                style: Style::Keyword,
+            });
+            *expect_cmd = true;
+            *seg_cmd = SegmentCmd::default();
+            return;
+        }
+
+        *expect_cmd = false;
+        if is_shell_keyword(word) {
+            if word == "case" {
+                self.saw_case = true;
+            }
+            self.spans.push(Span {
+                range,
+                style: Style::Keyword,
+            });
+            return;
+        }
+
+        let style = self.classify_command_word(word, seg_cmd);
+        self.spans.push(Span { range, style });
+    }
+
+    fn highlight_argument_position(
+        &mut self,
+        range: Range<usize>,
+        depth: u8,
+        seg_cmd: &mut SegmentCmd,
+    ) {
+        let word = &self.line[range.clone()];
+        if word.starts_with('-') && word.len() > 1 {
+            self.emit_flag_spans(range, depth);
+            return;
+        }
+
+        if !seg_cmd.done
+            && is_plain_subcommand_token(word)
+            && let Some(ref root) = seg_cmd.root
+        {
+            if seg_cmd.sub.is_none() && self.env.is_subcommand(root, word) {
+                seg_cmd.sub = Some(word.to_string());
+                self.spans.push(Span {
+                    range,
+                    style: Style::Subcommand,
+                });
+                return;
+            }
+            if let Some(ref sub) = seg_cmd.sub
+                && self.env.is_nested_subcommand(root, sub, word)
+            {
+                seg_cmd.done = true;
+                self.spans.push(Span {
+                    range,
+                    style: Style::Subcommand,
+                });
+                return;
+            }
+        }
+
+        self.emit_arg_value_spans(range, depth);
+    }
+
+    fn classify_command_word(&self, word: &str, seg_cmd: &mut SegmentCmd) -> Style {
+        if word.contains('\\') {
+            let unescaped = unescape_backslashes(word);
+            return match self.env.classify_command(&unescaped) {
+                // Backslash-escaping a command bypasses Bash aliases.
+                CommandKind::Alias | CommandKind::External => {
+                    *seg_cmd = SegmentCmd::from_command(&unescaped, None);
+                    Style::ValidCommand
+                }
+                CommandKind::Builtin | CommandKind::Function => {
+                    *seg_cmd = SegmentCmd::from_command(&unescaped, None);
+                    Style::Builtin
+                }
+                CommandKind::Invalid => {
+                    *seg_cmd = SegmentCmd::default();
+                    Style::InvalidCommand
+                }
+            };
+        }
+
+        match self.env.classify_command(word) {
+            CommandKind::Alias => {
+                *seg_cmd = SegmentCmd::from_command(word, self.env.resolve_alias(word));
+                Style::Alias
+            }
+            CommandKind::Builtin | CommandKind::Function => {
+                *seg_cmd = SegmentCmd::from_command(word, None);
+                Style::Builtin
+            }
+            CommandKind::External => {
+                *seg_cmd = SegmentCmd::from_command(word, None);
+                Style::ValidCommand
+            }
+            CommandKind::Invalid => {
+                *seg_cmd = SegmentCmd::default();
+                Style::InvalidCommand
+            }
+        }
+    }
+
+    fn emit_flag_spans(&mut self, range: Range<usize>, depth: u8) {
+        let word = &self.line[range.clone()];
+        if let Some(eq_rel) = word.find('=') {
+            let eq_abs = range.start + eq_rel;
+            self.spans.push(Span {
+                range: range.start..eq_abs,
+                style: Style::Flag,
+            });
+            self.spans.push(Span {
+                range: eq_abs..eq_abs + 1,
+                style: Style::Operator,
+            });
+            self.emit_arg_value_spans(eq_abs + 1..range.end, depth);
+        } else {
+            self.spans.push(Span {
+                range,
+                style: Style::Flag,
+            });
+        }
+    }
+
+    fn emit_arg_value_spans(&mut self, range: Range<usize>, depth: u8) {
+        if range.is_empty() {
+            return;
+        }
+        let bytes = self.line.as_bytes();
+        let word = &self.line[range.clone()];
+
+        if let Some(q_end) = scan_standalone_quoted(bytes, range.start, range.end)
+            && q_end == range.end
+        {
+            self.emit_quoted_spans(range, depth);
+            return;
+        }
+
+        if word.contains(['\'', '"', '$', '\\']) {
+            self.emit_composite_word_spans(range, depth);
+            return;
+        }
+
+        let style = self.classify_atomic_arg(word);
+        self.spans.push(Span { range, style });
+    }
+
+    fn classify_atomic_arg(&self, word: &str) -> Style {
+        if is_url(word) {
+            return Style::Url;
+        }
+        if let Some(code) = self.env.classify_path(word) {
+            return Style::Path(code);
+        }
+        if is_glob(word) {
+            return Style::Glob;
+        }
+        if is_number(word) {
+            return Style::Number;
+        }
+        Style::Plain
+    }
+
+    fn emit_composite_word_spans(&mut self, range: Range<usize>, depth: u8) {
+        let bytes = self.line.as_bytes();
+        let end = range.end;
+        let mut pos = range.start;
+        let mut plain_start = pos;
+
+        while pos < end {
+            let b = bytes[pos];
+            if b == b'\\' {
+                self.flush_span(&mut plain_start, pos, Style::Plain);
+                let esc_end = (pos + 2).min(end);
+                self.spans.push(Span {
+                    range: pos..esc_end,
+                    style: Style::StringEscape,
+                });
+                pos = esc_end;
+                plain_start = pos;
+                continue;
+            }
+            if b == b'\'' || b == b'"' || (b == b'$' && pos + 1 < end && bytes[pos + 1] == b'\'') {
+                self.flush_span(&mut plain_start, pos, Style::Plain);
+                let q_end = if b == b'\'' {
+                    scan_single_quote(bytes, pos, end)
+                } else if b == b'"' {
+                    scan_double_quote(bytes, pos, end)
+                } else {
+                    scan_ansi_c_quote(bytes, pos, end)
+                };
+                self.emit_quoted_spans(pos..q_end, depth);
+                pos = q_end;
+                plain_start = pos;
+                continue;
+            }
+            if b == b'$' && pos + 1 < end && bytes[pos + 1] == b'(' {
+                self.flush_span(&mut plain_start, pos, Style::Plain);
+                pos = self.emit_subst_block(pos, end, depth, false);
+                plain_start = pos;
+                continue;
+            }
+            if b == b'$'
+                && let Some((var_end, is_error)) = scan_variable_ref(bytes, pos, end)
+            {
+                self.flush_span(&mut plain_start, pos, Style::Plain);
+                self.emit_var_span(pos, var_end, is_error);
+                pos = var_end;
+                plain_start = pos;
+                continue;
+            }
+            pos += 1;
+        }
+
+        self.flush_span(&mut plain_start, end, Style::Plain);
+    }
+
+    fn emit_subst_block(
+        &mut self,
+        pos: usize,
+        end: usize,
+        depth: u8,
+        record_outer_brackets: bool,
+    ) -> usize {
+        let bytes = self.line.as_bytes();
+        if let Some(close) = find_matching_paren(bytes, pos + 1, end) {
+            if record_outer_brackets {
+                self.brackets.push((pos + 1, b'('));
+            }
+            self.spans.push(Span {
+                range: pos..pos + 2,
+                style: Style::Operator,
+            });
+            self.highlight_range(pos + 2..close, depth + 1);
+            if record_outer_brackets {
+                self.brackets.push((close, b')'));
+            }
+            self.spans.push(Span {
+                range: close..close + 1,
+                style: Style::Operator,
+            });
+            close + 1
+        } else {
+            self.spans.push(Span {
+                range: pos..pos + 1,
+                style: Style::Operator,
+            });
+            self.spans.push(Span {
+                range: pos + 1..pos + 2,
+                style: Style::Error,
+            });
+            self.highlight_range(pos + 2..end, depth + 1);
+            end
+        }
+    }
+
+    fn emit_quoted_spans(&mut self, range: Range<usize>, depth: u8) {
+        let bytes = self.line.as_bytes();
+        let start = range.start;
+        let end = range.end;
+        if start >= end {
+            return;
+        }
+
+        if bytes[start] == b'\'' {
+            self.emit_single_quoted_spans(range);
+        } else if bytes[start] == b'$' && start + 1 < end && bytes[start + 1] == b'\'' {
+            self.emit_ansi_c_quoted_spans(range);
+        } else {
+            self.emit_double_quoted_spans(range, depth);
+        }
+    }
+
+    fn emit_single_quoted_spans(&mut self, range: Range<usize>) {
+        let bytes = self.line.as_bytes();
+        let start = range.start;
+        let end = range.end;
+        let closed = end > start + 1 && bytes[end - 1] == b'\'';
+        if closed {
+            self.spans.push(Span {
+                range,
+                style: Style::String,
+            });
+        } else {
+            self.spans.push(Span {
+                range: start..start + 1,
+                style: Style::Error,
+            });
+            if start + 1 < end {
+                self.spans.push(Span {
+                    range: start + 1..end,
+                    style: Style::String,
+                });
+            }
+        }
+    }
+
+    fn emit_ansi_c_quoted_spans(&mut self, range: Range<usize>) {
+        let bytes = self.line.as_bytes();
+        let start = range.start;
+        let end = range.end;
+        let closed =
+            end > start + 2 && bytes[end - 1] == b'\'' && !is_escaped_at(bytes, start + 2, end - 1);
+        let open_end = start + 2;
+        self.spans.push(Span {
+            range: start..open_end,
+            style: if closed { Style::String } else { Style::Error },
+        });
+        let body_end = if closed { end - 1 } else { end };
+        let mut i = open_end;
+        let mut seg_start = i;
+        while i < body_end {
+            if bytes[i] == b'\\' && i + 1 < body_end {
+                self.flush_span(&mut seg_start, i, Style::String);
+                let esc_end = (i + 2).min(body_end);
+                self.spans.push(Span {
+                    range: i..esc_end,
+                    style: Style::StringEscape,
+                });
+                i = esc_end;
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        self.flush_span(&mut seg_start, body_end, Style::String);
+        if closed {
+            self.spans.push(Span {
+                range: body_end..end,
+                style: Style::String,
+            });
+        }
+    }
+
+    fn emit_double_quoted_spans(&mut self, range: Range<usize>, depth: u8) {
+        let bytes = self.line.as_bytes();
+        let start = range.start;
+        let end = range.end;
+        let closed =
+            end > start + 1 && bytes[end - 1] == b'"' && !is_escaped_at(bytes, start + 1, end - 1);
+        self.spans.push(Span {
+            range: start..start + 1,
+            style: if closed { Style::String } else { Style::Error },
+        });
+
+        let body_end = if closed { end - 1 } else { end };
+        let mut i = start + 1;
+        let mut str_start = i;
+
+        while i < body_end {
+            let b = bytes[i];
+            if b == b'\\' && i + 1 < body_end {
+                let next = bytes[i + 1];
+                if matches!(next, b'"' | b'\\' | b'$' | b'`' | b'n' | b'r' | b't' | b'0') {
+                    self.flush_span(&mut str_start, i, Style::String);
+                    self.spans.push(Span {
+                        range: i..i + 2,
+                        style: Style::StringEscape,
+                    });
+                    i += 2;
+                    str_start = i;
+                    continue;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'$' && i + 1 < body_end && bytes[i + 1] == b'(' {
+                self.flush_span(&mut str_start, i, Style::String);
+                i = self.emit_subst_block(i, body_end, depth, false);
+                str_start = i;
+                continue;
+            }
+            if b == b'$'
+                && let Some((var_end, is_error)) = scan_variable_ref(bytes, i, body_end)
+            {
+                self.flush_span(&mut str_start, i, Style::String);
+                self.emit_var_span(i, var_end, is_error);
+                i = var_end;
+                str_start = i;
+                continue;
+            }
+            i += 1;
+        }
+
+        self.flush_span(&mut str_start, body_end, Style::String);
+        if closed {
+            self.spans.push(Span {
+                range: body_end..end,
+                style: Style::String,
+            });
+        }
+    }
+
+    fn flush_span(&mut self, start: &mut usize, cur: usize, style: Style) {
+        if cur > *start {
+            self.spans.push(Span {
+                range: *start..cur,
+                style,
+            });
+            *start = cur;
+        }
+    }
+
+    fn emit_var_span(&mut self, start: usize, var_end: usize, is_error: bool) {
+        if is_error {
+            self.spans.push(Span {
+                range: start..(start + 2).min(var_end),
+                style: Style::Error,
+            });
+            if start + 2 < var_end {
+                self.spans.push(Span {
+                    range: start + 2..var_end,
+                    style: Style::Variable,
+                });
+            }
+        } else {
+            self.spans.push(Span {
+                range: start..var_end,
+                style: Style::Variable,
+            });
+        }
+    }
+}
