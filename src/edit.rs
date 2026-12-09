@@ -209,17 +209,20 @@ pub fn quote_filename_for_shell(raw: &str, ctx: QuoteContext, preserve_tilde: bo
 }
 
 /// Format a completed token replacement for `line[token_start..pt]`, preserving or closing open
-/// quotes and appending `/` for directories or `' '` for finished non-directory completions.
+/// quotes and appending `/` for directories or `' '` for finished non-directory completions
+/// unless whitespace already follows the cursor.
 pub fn format_completed_token(
     choice: &str,
     typed_token: &str,
+    after_cursor: &str,
     ctx: QuoteContext,
     is_filename: bool,
     is_dir: bool,
 ) -> String {
+    let append_space = !after_cursor.starts_with([' ', '\t']);
     if !is_filename && ctx == QuoteContext::Unquoted {
         let mut out = choice.to_string();
-        if !choice.ends_with('/') && !choice.ends_with('=') {
+        if append_space && !choice.ends_with('/') && !choice.ends_with('=') {
             out.push(' ');
         }
         return out;
@@ -249,7 +252,7 @@ pub fn format_completed_token(
         }
     } else {
         out.push_str(close);
-        if !choice.ends_with('/') && (is_filename || !choice.ends_with('=')) {
+        if append_space && !choice.ends_with('/') && (is_filename || !choice.ends_with('=')) {
             out.push(' ');
         }
     }
@@ -403,6 +406,7 @@ mod tests {
             format_completed_token(
                 "rep$(touch x).txt",
                 "\"rep",
+                "",
                 QuoteContext::Double,
                 true,
                 false
@@ -410,20 +414,87 @@ mod tests {
             "\"rep\\$(touch x).txt\" "
         );
         assert_eq!(
-            format_completed_token("a'b.txt", "'a", QuoteContext::Single, true, false),
+            format_completed_token("a'b.txt", "'a", "", QuoteContext::Single, true, false),
             "'a'\\''b.txt' "
         );
         assert_eq!(
-            format_completed_token("a.txt\npwn", "a", QuoteContext::Unquoted, true, false),
+            format_completed_token("a.txt\npwn", "a", "", QuoteContext::Unquoted, true, false),
             "a.txt$'\\n'pwn "
         );
         assert_eq!(
-            format_completed_token("~/Docs", "~/D", QuoteContext::Unquoted, true, true),
+            format_completed_token("~/Docs", "~/D", "", QuoteContext::Unquoted, true, true),
             "~/Docs/"
         );
         assert_eq!(
-            format_completed_token("~evil", "~", QuoteContext::Unquoted, true, false),
+            format_completed_token("~evil", "~", "", QuoteContext::Unquoted, true, false),
             "\\~evil "
+        );
+    }
+
+    #[test]
+    fn skips_trailing_space_when_whitespace_already_follows_cursor() {
+        // Mid-line subcommand completion before an existing space must not double the space.
+        assert_eq!(
+            format_completed_token(
+                "describe",
+                "de",
+                " pods -n kube-system",
+                QuoteContext::Unquoted,
+                false,
+                false
+            ),
+            "describe"
+        );
+        // Tab character immediately after cursor also counts as existing whitespace.
+        assert_eq!(
+            format_completed_token(
+                "describe",
+                "de",
+                "\tpods",
+                QuoteContext::Unquoted,
+                false,
+                false
+            ),
+            "describe"
+        );
+        // Filename completion mid-line before an existing space (unquoted and quoted).
+        assert_eq!(
+            format_completed_token(
+                "readme.md",
+                "re",
+                " -n",
+                QuoteContext::Unquoted,
+                true,
+                false
+            ),
+            "readme.md"
+        );
+        assert_eq!(
+            format_completed_token(
+                "my file.txt",
+                "\"my",
+                " -n",
+                QuoteContext::Double,
+                true,
+                false
+            ),
+            "\"my file.txt\""
+        );
+        // End of line or non-whitespace after cursor still appends a trailing space.
+        assert_eq!(
+            format_completed_token("describe", "de", "", QuoteContext::Unquoted, false, false),
+            "describe "
+        );
+        assert_eq!(
+            format_completed_token(
+                "describe",
+                "de",
+                "pods",
+                QuoteContext::Unquoted,
+                false,
+                false
+            ),
+            "describe "
         );
     }
 }

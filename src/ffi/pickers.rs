@@ -498,7 +498,8 @@ unsafe fn apply_completion_choice(sym: &Symbols, choice: &str) {
     let home = shell_var(c"HOME");
     let is_dir = is_filename && resolve_completion_path(choice, home.as_deref()).is_dir();
 
-    let replacement = format_completed_token(choice, typed_token, ctx, is_filename, is_dir);
+    let replacement =
+        format_completed_token(choice, typed_token, &line[pt..], ctx, is_filename, is_dir);
     let Ok(c_text) = CString::new(replacement) else {
         return;
     };
