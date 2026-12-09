@@ -1,0 +1,499 @@
+//! Multi-tier inline ghost autosuggestions (frecency history, commands, subcommands, paths),
+//! inline fuzzy replacements, and prefix-filtered Up/Down history navigation.
+
+mod fuzzy_suggest;
+mod prefix_search;
+mod tiers;
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::stats::StatsStore;
+
+pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
+pub use prefix_search::PrefixSearch;
+use tiers::{
+    CursorRole, active_segment, classify_position, match_command, match_history_frecency,
+    match_nested_subcommand, match_path, match_subcommand, resolve_alias_cmd,
+};
+
+/// Inputs needed to compute the best inline ghost suggestion for the current buffer.
+pub struct SuggestContext<'a> {
+    pub line: &'a str,
+    pub cursor_byte: usize,
+    pub history: &'a [&'a str],
+    pub stats: Option<&'a StatsStore>,
+    pub now: u64,
+    pub commands: &'a HashSet<String>,
+    pub aliases: &'a HashMap<String, String>,
+    pub cwd: Option<&'a Path>,
+    pub home: Option<&'a str>,
+}
+
+/// Compute the ghost suffix for `ctx.line` using a 4-tier fallback:
+/// 1. Frecency-ranked history / stats match (or pure recency when `stats` is `None`).
+/// 2. Installed command / alias / function / builtin name match (ranked by frecency).
+/// 3. Subcommand match (learned + local `justfile`/`Makefile` + built-in catalog, ranked by frecency).
+/// 4. Local filesystem path match.
+pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
+    if ctx.line.is_empty() || ctx.cursor_byte != ctx.line.len() {
+        return None;
+    }
+
+    if let Some(suffix) =
+        match_history_frecency(ctx.line, ctx.history, ctx.stats, ctx.aliases, ctx.now)
+    {
+        return Some(suffix);
+    }
+
+    let segment = active_segment(ctx.line);
+    if segment.is_empty() {
+        return None;
+    }
+
+    match classify_position(segment) {
+        CursorRole::Command(prefix) => {
+            if let Some(suffix) = match_command(prefix, ctx.commands, ctx.stats, ctx.now) {
+                return Some(suffix);
+            }
+            if prefix.contains('/') || prefix.starts_with('.') || prefix.starts_with('~') {
+                return match_path(prefix, false, ctx.cwd, ctx.home);
+            }
+            None
+        }
+        CursorRole::Subcommand { cmd, sub_prefix } => {
+            if !sub_prefix.starts_with('-') && !sub_prefix.contains('/') {
+                let resolved = resolve_alias_cmd(cmd, ctx.aliases);
+                if let Some(suffix) =
+                    match_subcommand(resolved, sub_prefix, ctx.stats, ctx.now, ctx.cwd)
+                {
+                    return Some(suffix);
+                }
+            }
+            if !sub_prefix.starts_with('-') {
+                let dirs_only = cmd == "cd" || cmd == "pushd";
+                return match_path(sub_prefix, dirs_only, ctx.cwd, ctx.home);
+            }
+            None
+        }
+        CursorRole::NestedSubcommand {
+            cmd,
+            sub,
+            sub2_prefix,
+        } => {
+            if !sub2_prefix.starts_with('-') && !sub2_prefix.contains('/') {
+                let resolved = resolve_alias_cmd(cmd, ctx.aliases);
+                if let Some(suffix) =
+                    match_nested_subcommand(resolved, sub, sub2_prefix, ctx.stats, ctx.now)
+                {
+                    return Some(suffix);
+                }
+            }
+            if !sub2_prefix.starts_with('-') {
+                let dirs_only = cmd == "cd" || cmd == "pushd";
+                return match_path(sub2_prefix, dirs_only, ctx.cwd, ctx.home);
+            }
+            None
+        }
+        CursorRole::Argument { cmd, arg_prefix } => {
+            if arg_prefix.starts_with('-') {
+                return None;
+            }
+            let dirs_only = cmd == "cd" || cmd == "pushd";
+            match_path(arg_prefix, dirs_only, ctx.cwd, ctx.home)
+        }
+        CursorRole::None => None,
+    }
+}
+
+/// Find the most recent history ghost suffix for `line` when `cursor_byte == line.len()`.
+pub fn ghost_suffix<'a>(line: &str, cursor_byte: usize, history: &'a [&'a str]) -> Option<&'a str> {
+    if line.is_empty() || cursor_byte != line.len() {
+        return None;
+    }
+    history
+        .iter()
+        .rev()
+        .find(|entry| entry.len() > line.len() && entry.starts_with(line))
+        .map(|entry| &entry[line.len()..])
+}
+
+/// Expand a leading alias token followed by whitespace (e.g. `"kp -"` -> `"kubectl get pods -"`),
+/// preserving any leading `sudo ` wrapper and exact trailing characters.
+pub(super) fn expand_leading_alias_prefix(
+    line: &str,
+    aliases: &HashMap<String, String>,
+) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    if let Some(after_sudo) = line[pos..].strip_prefix("sudo")
+        && after_sudo.starts_with([' ', '\t'])
+    {
+        pos += 4;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+
+    let word_start = pos;
+    while pos < bytes.len() && !matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    // Require whitespace after the alias token so partial command prefixes aren't mis-expanded.
+    if pos >= bytes.len() {
+        return None;
+    }
+
+    let word = &line[word_start..pos];
+    let expansion = aliases.get(word)?.trim();
+    if expansion.is_empty() || expansion == word {
+        return None;
+    }
+    let mut out = String::with_capacity(line.len() + expansion.len());
+    out.push_str(&line[..word_start]);
+    out.push_str(expansion);
+    out.push_str(&line[pos..]);
+    Some(out)
+}
+
+/// Extract the prefix of `ghost` accepted by a single "accept next word" action
+/// (`Alt+Right` / `Alt+F` / `Ctrl+Right`): leading whitespace/delimiters plus one word.
+pub fn next_suggestion_word(ghost: &str) -> &str {
+    if ghost.is_empty() {
+        return "";
+    }
+    let mut chars = ghost.char_indices().peekable();
+    while let Some(&(_, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if chars.peek().is_none() {
+        return ghost;
+    }
+    let mut end = ghost.len();
+    while let Some(&(idx, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            end = idx;
+            break;
+        }
+        if ch == '/' {
+            chars.next();
+            end = chars.peek().map_or(ghost.len(), |&(next_idx, _)| next_idx);
+            break;
+        }
+        chars.next();
+    }
+    &ghost[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use pretty_assertions::assert_eq;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    fn cmd_set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn ghost_picks_most_recent_longer_prefix_match_at_eol() {
+        let history = [
+            "kubectl get pods -A",
+            "git status",
+            "kubectl get nodes -o wide",
+            "kubectl get",
+        ];
+        assert_eq!(ghost_suffix("kubectl g", 9, &history), Some("et"));
+        assert_eq!(
+            ghost_suffix("kubectl get ", 12, &history),
+            Some("nodes -o wide")
+        );
+    }
+
+    #[test]
+    fn ghost_suppressed_when_empty_or_cursor_mid_line() {
+        let history = ["git status --short"];
+        assert_eq!(ghost_suffix("", 0, &history), None);
+        assert_eq!(ghost_suffix("git", 2, &history), None);
+        assert_eq!(ghost_suffix("git status --short", 18, &history), None);
+    }
+
+    #[test]
+    fn suggest_ghost_falls_back_to_installed_commands_and_ranks_by_frecency() {
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["kubectl", "kubectx", "kubens", "kubectl-convert"]);
+        let aliases = HashMap::new();
+
+        let ctx = SuggestContext {
+            line: "kube",
+            cursor_byte: 4,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx).as_deref(), Some("ns"));
+
+        let mut stats = StatsStore::new();
+        for _ in 0..10 {
+            stats.record("kubectl get pods", now - 100);
+        }
+        let ctx_ranked = SuggestContext {
+            line: "kube",
+            cursor_byte: 4,
+            history: &[],
+            stats: Some(&stats),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_ranked).as_deref(), Some("ctl get pods"));
+
+        let ctx_sudo = SuggestContext {
+            line: "sudo kube",
+            cursor_byte: 9,
+            history: &[],
+            stats: Some(&stats),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_sudo).as_deref(), Some("ctl"));
+    }
+
+    #[test]
+    fn suggest_ghost_ranks_history_by_frecency_over_one_off_recent() {
+        let now = 1_700_000_000;
+        let mut stats = StatsStore::new();
+        for i in 0..20 {
+            stats.record("git status", now - 3_600 - i);
+        }
+        stats.record("git stash", now - 10);
+
+        let history = ["git status", "git stash"];
+        let commands = HashSet::new();
+        let aliases = HashMap::new();
+
+        let ctx = SuggestContext {
+            line: "git st",
+            cursor_byte: 6,
+            history: &history,
+            stats: Some(&stats),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx).as_deref(), Some("atus"));
+    }
+
+    #[test]
+    fn suggest_ghost_completes_subcommands_including_aliases_and_frecency() {
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["kubectl", "k"]);
+        let mut aliases = HashMap::new();
+        aliases.insert("k".to_string(), "kubectl".to_string());
+
+        let ctx = SuggestContext {
+            line: "kubectl g",
+            cursor_byte: 9,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx).as_deref(), Some("et"));
+
+        let ctx_alias = SuggestContext {
+            line: "k d",
+            cursor_byte: 3,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_alias).as_deref(), Some("escribe"));
+
+        let mut stats = StatsStore::new();
+        for _ in 0..5 {
+            stats.record("kubectl delete pod foo", now - 60);
+        }
+        let ctx_freq = SuggestContext {
+            line: "k d",
+            cursor_byte: 3,
+            history: &[],
+            stats: Some(&stats),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete pod foo"));
+
+        let ctx_flux = SuggestContext {
+            line: "flux resume kus",
+            cursor_byte: 15,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_flux).as_deref(), Some("tomization"));
+
+        let ctx_k_pods = SuggestContext {
+            line: "k get po",
+            cursor_byte: 8,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_k_pods).as_deref(), Some("ds"));
+    }
+
+    #[test]
+    fn suggest_ghost_discovers_local_justfile_recipes_and_paths() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("justfile"), "deploy:\n    echo ok\n").expect("write");
+        fs::create_dir(dir.path().join("manifests")).expect("mkdir");
+        fs::write(dir.path().join("main.rs"), "").expect("write");
+
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["just", "cd", "cat"]);
+        let aliases = HashMap::new();
+
+        let ctx_just = SuggestContext {
+            line: "just dep",
+            cursor_byte: 8,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_just).as_deref(), Some("loy"));
+
+        let ctx_cd = SuggestContext {
+            line: "cd ma",
+            cursor_byte: 5,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_cd).as_deref(), Some("nifests/"));
+
+        let ctx_cat = SuggestContext {
+            line: "cat ma",
+            cursor_byte: 6,
+            history: &[],
+            stats: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+        };
+        assert_eq!(suggest_ghost(&ctx_cat).as_deref(), Some("in.rs"));
+    }
+
+    #[test]
+    fn next_word_consumes_leading_spaces_and_one_token() {
+        assert_eq!(
+            next_suggestion_word(" --namespace kube-system"),
+            " --namespace"
+        );
+        assert_eq!(next_suggestion_word("status --short"), "status");
+        assert_eq!(next_suggestion_word("path/to/file.rs arg2"), "path/");
+        assert_eq!(next_suggestion_word("   "), "   ");
+    }
+
+    #[test]
+    fn alias_aware_ghost_fuzzy_and_prefix_search_match_expanded_history() {
+        let aliases = HashMap::from([
+            ("kp".to_string(), "kubectl get pods".to_string()),
+            ("k".to_string(), "kubectl".to_string()),
+        ]);
+        let commands = HashSet::from(["kubectl".to_string(), "kp".to_string(), "k".to_string()]);
+        let history = &["kubectl get pods -n kube-system", "git status"];
+
+        let ghost = suggest_ghost(&SuggestContext {
+            line: "kp -",
+            cursor_byte: 4,
+            history,
+            stats: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+        });
+        assert_eq!(ghost.as_deref(), Some("n kube-system"));
+
+        let mut nav = PrefixSearch::new();
+        assert_eq!(
+            nav.step_up_with_aliases("kp -n", history, &aliases)
+                .as_deref(),
+            Some("kubectl get pods -n kube-system")
+        );
+
+        let fuzzy = suggest_fuzzy(&FuzzySuggestContext {
+            line: "kp kube",
+            cursor_byte: 7,
+            history,
+            stats: None,
+            now: 1_000,
+            commands: &commands,
+            aliases: &aliases,
+            catalog: &[],
+            limit: 5,
+        });
+        assert_eq!(
+            fuzzy.first().map(String::as_str),
+            Some("kubectl get pods -n kube-system")
+        );
+    }
+}

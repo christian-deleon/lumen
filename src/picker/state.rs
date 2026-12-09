@@ -1,0 +1,740 @@
+//! Inline picker state, fuzzy filtering, ranking, and key-event transitions.
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
+use crate::fuzzy::fuzzy_match;
+
+use super::{ItemSource, PickerAction, PickerItem, PickerKey, ScopeMode, SortMode};
+
+#[derive(Debug, Clone)]
+pub(super) struct FilteredEntry {
+    pub(super) item_idx: usize,
+    pub(super) fuzzy_score: i32,
+    pub(super) positions: Vec<usize>,
+}
+
+pub struct PickerState {
+    pub history_items: Vec<PickerItem>,
+    pub catalog_items: Vec<PickerItem>,
+    pub aliases: HashMap<String, String>,
+    pub query: String,
+    pub cursor_byte: usize,
+    pub sort_mode: SortMode,
+    pub scope_mode: ScopeMode,
+    pub source_mode: ItemSource,
+    pub scope_label: String,
+    pub now: u64,
+    pub selected: usize,
+    pub scroll_offset: usize,
+    pub loading: bool,
+    pub status_notice: Option<String>,
+    pub(super) filtered: Vec<FilteredEntry>,
+}
+
+impl PickerState {
+    pub fn new(
+        history_items: Vec<PickerItem>,
+        catalog_items: Vec<PickerItem>,
+        initial_query: &str,
+        scope_label: String,
+        now: u64,
+    ) -> Self {
+        let query = initial_query.to_string();
+        let cursor_byte = query.len();
+        let mut st = Self {
+            history_items,
+            catalog_items,
+            aliases: HashMap::new(),
+            query,
+            cursor_byte,
+            sort_mode: SortMode::Recency,
+            scope_mode: ScopeMode::All,
+            source_mode: ItemSource::History,
+            scope_label,
+            now,
+            selected: 0,
+            scroll_offset: 0,
+            loading: false,
+            status_notice: None,
+            filtered: Vec::new(),
+        };
+        st.refilter();
+        st
+    }
+
+    /// Create a picker for `Tab` completion candidates.
+    pub fn new_completions(candidates: Vec<String>) -> Self {
+        let items = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, text)| PickerItem {
+                text,
+                description: String::new(),
+                recency_rank: idx,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::Completions,
+            })
+            .collect();
+        Self::new_catalog_mode(items, "", ItemSource::Completions, false)
+    }
+
+    /// Create a picker for `Shift+Tab` multi-level subcommand trees (supports live streaming via [`Self::push_tree_items`]).
+    pub fn new_subcommand_tree(items: Vec<PickerItem>, initial_query: &str, loading: bool) -> Self {
+        Self::new_catalog_mode(items, initial_query, ItemSource::SubcommandTree, loading)
+    }
+
+    fn new_catalog_mode(
+        items: Vec<PickerItem>,
+        initial_query: &str,
+        source_mode: ItemSource,
+        loading: bool,
+    ) -> Self {
+        let query = initial_query.to_string();
+        let cursor_byte = query.len();
+        let mut st = Self {
+            history_items: Vec::new(),
+            catalog_items: items,
+            aliases: HashMap::new(),
+            query,
+            cursor_byte,
+            sort_mode: SortMode::Recency,
+            scope_mode: ScopeMode::All,
+            source_mode,
+            scope_label: String::new(),
+            now: 0,
+            selected: 0,
+            scroll_offset: 0,
+            loading,
+            status_notice: None,
+            filtered: Vec::new(),
+        };
+        st.refilter();
+        st
+    }
+
+    /// Attach shell aliases so History mode matches queries typed using an alias against
+    /// expanded history entries.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: HashMap<String, String>) -> Self {
+        self.aliases = aliases;
+        self.refilter();
+        self
+    }
+
+    /// Append newly streamed subcommand-tree items and refilter while preserving the current query.
+    pub fn push_tree_items(&mut self, incoming: Vec<PickerItem>) {
+        if incoming.is_empty() {
+            return;
+        }
+        self.catalog_items.extend(incoming);
+        self.refilter();
+    }
+
+    pub fn active_items(&self) -> &[PickerItem] {
+        match self.source_mode {
+            ItemSource::History => &self.history_items,
+            ItemSource::Catalog | ItemSource::Completions | ItemSource::SubcommandTree => {
+                &self.catalog_items
+            }
+        }
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered.len()
+    }
+
+    pub fn selected_item(&self) -> Option<&PickerItem> {
+        let entry = self.filtered.get(self.selected)?;
+        self.active_items().get(entry.item_idx)
+    }
+
+    pub fn refilter(&mut self) {
+        let items = match self.source_mode {
+            ItemSource::History => &self.history_items,
+            ItemSource::Catalog | ItemSource::Completions | ItemSource::SubcommandTree => {
+                &self.catalog_items
+            }
+        };
+        let has_query = !self.query.trim().is_empty();
+        let scope_only =
+            self.source_mode == ItemSource::History && self.scope_mode == ScopeMode::CurrentDir;
+        let expanded_query = if self.source_mode == ItemSource::History && has_query {
+            expand_picker_alias_query(&self.query, &self.aliases)
+        } else {
+            None
+        };
+
+        let mut matched: Vec<FilteredEntry> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !scope_only || item.in_current_scope)
+            .filter_map(|(idx, item)| {
+                score_item(idx, item, &self.query, expanded_query.as_deref(), has_query)
+            })
+            .collect();
+
+        let sort_mode = self.sort_mode;
+        let source_mode = self.source_mode;
+        matched.sort_by(|a, b| compare_entries(a, b, items, source_mode, sort_mode, has_query));
+
+        self.filtered = matched;
+        if self.filtered.is_empty() {
+            self.selected = 0;
+            self.scroll_offset = 0;
+        } else if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len() - 1;
+        }
+        if self.scroll_offset > self.selected {
+            self.scroll_offset = self.selected;
+        }
+    }
+
+    /// Process a single [`PickerKey`] and return the resulting [`PickerAction`].
+    pub fn handle_key(&mut self, key: PickerKey, page_size: usize) -> PickerAction {
+        self.status_notice = None;
+        match key {
+            PickerKey::Char(ch) => self.insert_char(ch),
+            PickerKey::Backspace => self.backspace(),
+            PickerKey::DeleteWord => self.delete_word(),
+            PickerKey::ClearQuery => self.clear_query(),
+            PickerKey::Left => {
+                if self.cursor_byte > 0 {
+                    self.cursor_byte = prev_char_boundary(&self.query, self.cursor_byte);
+                }
+                PickerAction::Continue
+            }
+            PickerKey::Right => {
+                if self.cursor_byte < self.query.len() {
+                    self.cursor_byte = next_char_boundary(&self.query, self.cursor_byte);
+                }
+                PickerAction::Continue
+            }
+            PickerKey::Home => {
+                self.cursor_byte = 0;
+                PickerAction::Continue
+            }
+            PickerKey::End => {
+                self.cursor_byte = self.query.len();
+                PickerAction::Continue
+            }
+            PickerKey::Up
+            | PickerKey::Down
+            | PickerKey::TabNext
+            | PickerKey::TabPrev
+            | PickerKey::PageUp
+            | PickerKey::PageDown => {
+                self.move_selection(key, page_size);
+                PickerAction::Continue
+            }
+            PickerKey::CycleSort | PickerKey::ToggleScope | PickerKey::ToggleSource => {
+                self.toggle_mode(key);
+                PickerAction::Continue
+            }
+            PickerKey::DeleteEntry => self.delete_selected(),
+            PickerKey::Enter => match self.selected_item() {
+                Some(item) => PickerAction::Accept(item.text.clone()),
+                None => PickerAction::Cancel,
+            },
+            PickerKey::Cancel => PickerAction::Cancel,
+        }
+    }
+
+    fn reset_and_refilter(&mut self) {
+        self.selected = 0;
+        self.scroll_offset = 0;
+        self.refilter();
+    }
+
+    fn insert_char(&mut self, ch: char) -> PickerAction {
+        self.query.insert(self.cursor_byte, ch);
+        self.cursor_byte += ch.len_utf8();
+        self.reset_and_refilter();
+        PickerAction::Continue
+    }
+
+    fn backspace(&mut self) -> PickerAction {
+        if self.cursor_byte > 0 {
+            let prev = prev_char_boundary(&self.query, self.cursor_byte);
+            self.query.drain(prev..self.cursor_byte);
+            self.cursor_byte = prev;
+            self.reset_and_refilter();
+        }
+        PickerAction::Continue
+    }
+
+    fn delete_word(&mut self) -> PickerAction {
+        if self.cursor_byte > 0 {
+            let prefix = &self.query[..self.cursor_byte];
+            let trimmed = prefix.trim_end();
+            let cut = trimmed.rfind(char::is_whitespace).map_or(0, |idx| idx + 1);
+            self.query.drain(cut..self.cursor_byte);
+            self.cursor_byte = cut;
+            self.reset_and_refilter();
+        }
+        PickerAction::Continue
+    }
+
+    fn clear_query(&mut self) -> PickerAction {
+        if !self.query.is_empty() {
+            self.query.clear();
+            self.cursor_byte = 0;
+            self.reset_and_refilter();
+        }
+        PickerAction::Continue
+    }
+
+    fn move_selection(&mut self, key: PickerKey, page_size: usize) {
+        match key {
+            PickerKey::Up => self.selected = self.selected.saturating_sub(1),
+            PickerKey::Down => {
+                if self.selected + 1 < self.filtered.len() {
+                    self.selected += 1;
+                }
+            }
+            PickerKey::TabNext => {
+                if !self.filtered.is_empty() {
+                    self.selected = (self.selected + 1) % self.filtered.len();
+                }
+            }
+            PickerKey::TabPrev => {
+                if !self.filtered.is_empty() {
+                    self.selected = if self.selected == 0 {
+                        self.filtered.len() - 1
+                    } else {
+                        self.selected - 1
+                    };
+                }
+            }
+            PickerKey::PageUp => {
+                self.selected = self.selected.saturating_sub(page_size.max(1));
+            }
+            PickerKey::PageDown if !self.filtered.is_empty() => {
+                self.selected = (self.selected + page_size.max(1)).min(self.filtered.len() - 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_mode(&mut self, key: PickerKey) {
+        match key {
+            PickerKey::CycleSort if self.source_mode == ItemSource::History => {
+                self.sort_mode = self.sort_mode.next();
+                self.reset_and_refilter();
+            }
+            PickerKey::ToggleScope if self.source_mode == ItemSource::History => {
+                self.scope_mode = self.scope_mode.toggle();
+                self.reset_and_refilter();
+            }
+            PickerKey::ToggleSource => match self.source_mode {
+                ItemSource::History => {
+                    self.source_mode = ItemSource::Catalog;
+                    self.reset_and_refilter();
+                }
+                ItemSource::Catalog => {
+                    self.source_mode = ItemSource::History;
+                    self.reset_and_refilter();
+                }
+                ItemSource::Completions | ItemSource::SubcommandTree => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn delete_selected(&mut self) -> PickerAction {
+        if self.source_mode != ItemSource::History {
+            return PickerAction::Continue;
+        }
+        let Some(entry) = self.filtered.get(self.selected) else {
+            return PickerAction::Continue;
+        };
+        let text = self.history_items[entry.item_idx].text.clone();
+        self.history_items.retain(|it| it.text != text);
+        self.refilter();
+        self.status_notice = Some("deleted".to_string());
+        PickerAction::Delete(text)
+    }
+
+    pub fn ensure_visible(&mut self, list_rows: usize) {
+        if list_rows == 0 {
+            self.scroll_offset = 0;
+            return;
+        }
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + list_rows {
+            self.scroll_offset = self.selected + 1 - list_rows;
+        }
+    }
+}
+
+fn score_item(
+    idx: usize,
+    item: &PickerItem,
+    query: &str,
+    expanded_query: Option<&str>,
+    has_query: bool,
+) -> Option<FilteredEntry> {
+    if !has_query {
+        return Some(FilteredEntry {
+            item_idx: idx,
+            fuzzy_score: 0,
+            positions: Vec::new(),
+        });
+    }
+
+    let direct = fuzzy_match(query, &item.text);
+    let via_alias = expanded_query.and_then(|eq| fuzzy_match(eq, &item.text));
+    let best_text_match = match (direct, via_alias) {
+        (Some(a), Some(b)) => Some(if b.score > a.score { b } else { a }),
+        (a, b) => a.or(b),
+    };
+
+    if let Some(m) = best_text_match {
+        return Some(FilteredEntry {
+            item_idx: idx,
+            fuzzy_score: m.score + 12,
+            positions: m.positions,
+        });
+    }
+
+    if !item.description.is_empty() {
+        let combined = format!("{} {}", item.text, item.description);
+        if let Some(m) = fuzzy_match(query, &combined) {
+            let text_chars = item.text.chars().count();
+            let pos = m
+                .positions
+                .into_iter()
+                .filter(|&p| p < text_chars)
+                .collect();
+            return Some(FilteredEntry {
+                item_idx: idx,
+                fuzzy_score: m.score,
+                positions: pos,
+            });
+        }
+    }
+
+    None
+}
+
+fn compare_entries(
+    a: &FilteredEntry,
+    b: &FilteredEntry,
+    items: &[PickerItem],
+    source_mode: ItemSource,
+    sort_mode: SortMode,
+    has_query: bool,
+) -> Ordering {
+    let ia = &items[a.item_idx];
+    let ib = &items[b.item_idx];
+
+    if source_mode != ItemSource::History {
+        return b
+            .fuzzy_score
+            .cmp(&a.fuzzy_score)
+            .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+            .then_with(|| ia.text.len().cmp(&ib.text.len()));
+    }
+
+    match sort_mode {
+        SortMode::Recency => {
+            if has_query {
+                let sa = a.fuzzy_score + i32::from(ia.in_current_scope) * 10;
+                let sb = b.fuzzy_score + i32::from(ib.in_current_scope) * 10;
+                sb.cmp(&sa)
+                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+            } else {
+                ia.recency_rank.cmp(&ib.recency_rank)
+            }
+        }
+        SortMode::Frecency => {
+            if has_query {
+                #[allow(clippy::cast_possible_truncation)]
+                let sa = a.fuzzy_score + (ia.frecency.ln_1p() * 18.0).min(80.0) as i32;
+                #[allow(clippy::cast_possible_truncation)]
+                let sb = b.fuzzy_score + (ib.frecency.ln_1p() * 18.0).min(80.0) as i32;
+                sb.cmp(&sa)
+                    .then_with(|| ib.frecency.total_cmp(&ia.frecency))
+                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+            } else {
+                ib.frecency
+                    .total_cmp(&ia.frecency)
+                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+            }
+        }
+        SortMode::DirFirst => ib
+            .in_current_scope
+            .cmp(&ia.in_current_scope)
+            .then_with(|| {
+                if has_query {
+                    b.fuzzy_score.cmp(&a.fuzzy_score)
+                } else {
+                    Ordering::Equal
+                }
+            })
+            .then_with(|| ib.dir_frecency.total_cmp(&ia.dir_frecency))
+            .then_with(|| ia.recency_rank.cmp(&ib.recency_rank)),
+    }
+}
+
+fn expand_picker_alias_query(query: &str, aliases: &HashMap<String, String>) -> Option<String> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let trimmed = query.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (first, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let expansion = aliases.get(first)?.trim();
+    if expansion.is_empty() || expansion == first {
+        return None;
+    }
+    Some(format!("{expansion}{rest}"))
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.saturating_sub(1);
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = (idx + 1).min(s.len());
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    fn sample_history() -> Vec<PickerItem> {
+        vec![
+            PickerItem {
+                text: "git status".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(1_000_000),
+                frecency: 4.0,
+                dir_frecency: 4.0,
+                in_current_scope: true,
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "kubectl get secrets -n prod".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(996_400),
+                frecency: 24.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "cargo nextest run".to_string(),
+                description: String::new(),
+                recency_rank: 2,
+                timestamp: Some(900_000),
+                frecency: 12.0,
+                dir_frecency: 12.0,
+                in_current_scope: true,
+                source: ItemSource::History,
+            },
+        ]
+    }
+
+    fn sample_catalog() -> Vec<PickerItem> {
+        vec![
+            PickerItem {
+                text: "kubectl get secrets".to_string(),
+                description: "List secrets".to_string(),
+                recency_rank: 0,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::Catalog,
+            },
+            PickerItem {
+                text: "flux reconcile kustomization".to_string(),
+                description: "Reconcile a Kustomization".to_string(),
+                recency_rank: 1,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::Catalog,
+            },
+        ]
+    }
+
+    #[test]
+    fn picker_pre_fills_query_filters_and_toggles_modes() {
+        let mut st = PickerState::new(
+            sample_history(),
+            sample_catalog(),
+            "kugesec",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("kubectl get secrets -n prod")
+        );
+
+        st.handle_key(PickerKey::ClearQuery, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("git status")
+        );
+
+        st.handle_key(PickerKey::CycleSort, 10);
+        assert_eq!(st.sort_mode, SortMode::Frecency);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("kubectl get secrets -n prod")
+        );
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::CurrentDir);
+        assert_eq!(st.filtered_len(), 2);
+
+        st.handle_key(PickerKey::ToggleSource, 10);
+        assert_eq!(st.source_mode, ItemSource::Catalog);
+        assert_eq!(st.filtered_len(), 2);
+    }
+
+    #[test]
+    fn picker_delete_removes_selected_history_entry_immediately() {
+        let mut st = PickerState::new(
+            sample_history(),
+            sample_catalog(),
+            "",
+            "lumen".to_string(),
+            1_000_010,
+        );
+        let action = st.handle_key(PickerKey::DeleteEntry, 10);
+        assert_eq!(action, PickerAction::Delete("git status".to_string()));
+        assert_eq!(st.history_items.len(), 2);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("kubectl get secrets -n prod")
+        );
+    }
+
+    #[test]
+    fn completions_picker_cycles_with_tab_and_filters() {
+        let mut st = PickerState::new_completions(vec![
+            "Cargo.toml".to_string(),
+            "Cargo.lock".to_string(),
+            "README.md".to_string(),
+        ]);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.toml")
+        );
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.lock")
+        );
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("README.md")
+        );
+        st.handle_key(PickerKey::TabNext, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("Cargo.toml")
+        );
+        st.handle_key(PickerKey::TabPrev, 10);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("README.md")
+        );
+    }
+
+    #[test]
+    fn subcommand_tree_picker_accepts_streamed_items_live() {
+        let mut st = PickerState::new_subcommand_tree(Vec::new(), "rec", true);
+        assert_eq!(st.filtered_len(), 0);
+        st.push_tree_items(vec![
+            PickerItem {
+                text: "flux get kustomizations".to_string(),
+                description: "Get kustomizations".to_string(),
+                recency_rank: 0,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::SubcommandTree,
+            },
+            PickerItem {
+                text: "flux reconcile kustomization".to_string(),
+                description: "Reconcile a Kustomization".to_string(),
+                recency_rank: 1,
+                timestamp: None,
+                frecency: 0.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::SubcommandTree,
+            },
+        ]);
+        st.loading = false;
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("flux reconcile kustomization")
+        );
+    }
+
+    #[test]
+    fn history_picker_matches_alias_queries_against_expanded_commands() {
+        let items = vec![
+            PickerItem {
+                text: "flux reconcile kustomization app-prod".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(1_000),
+                frecency: 4.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "git status".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(900),
+                frecency: 2.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                source: ItemSource::History,
+            },
+        ];
+        let aliases = HashMap::from([(
+            "xdeploy".to_string(),
+            "flux reconcile kustomization".to_string(),
+        )]);
+        let st = PickerState::new(items, Vec::new(), "xdeploy prod", "repo".to_string(), 1_010)
+            .with_aliases(aliases);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("flux reconcile kustomization app-prod")
+        );
+    }
+}
