@@ -69,8 +69,11 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           staging="$(mktemp -d)"
           cp "target/${{ matrix.target }}/release/liblumen.so" "$staging/lumen-bash.so"
+          cp share/lumen.bash "$staging/lumen.bash"
+          cp LICENSE "$staging/LICENSE"
           chmod 755 "$staging/lumen-bash.so"
-          tar -C "$staging" -czf "lumen-${version}-linux_${{ matrix.arch }}.tar.gz" lumen-bash.so
+          chmod 644 "$staging/lumen.bash" "$staging/LICENSE"
+          tar -C "$staging" -czf "lumen-${version}-linux_${{ matrix.arch }}.tar.gz" lumen-bash.so lumen.bash LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: asset-linux-${{ matrix.arch }}
@@ -103,8 +106,11 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           staging="$(mktemp -d)"
           cp "target/${{ matrix.target }}/release/liblumen.dylib" "$staging/lumen-bash.so"
+          cp share/lumen.bash "$staging/lumen.bash"
+          cp LICENSE "$staging/LICENSE"
           chmod 755 "$staging/lumen-bash.so"
-          tar -C "$staging" -czf "lumen-${version}-darwin_${{ matrix.arch }}.tar.gz" lumen-bash.so
+          chmod 644 "$staging/lumen.bash" "$staging/LICENSE"
+          tar -C "$staging" -czf "lumen-${version}-darwin_${{ matrix.arch }}.tar.gz" lumen-bash.so lumen.bash LICENSE
       - uses: actions/upload-artifact@v4
         with:
           name: asset-darwin-${{ matrix.arch }}

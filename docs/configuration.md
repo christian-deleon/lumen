@@ -9,6 +9,9 @@ Environment variables always take precedence over `config.toml`.
 All settings shown below are defaults unless commented out:
 
 ```toml
+# Palette source: "auto" (follow Omarchy colors.toml when present, else ANSI), "omarchy", or "ansi"
+theme = "auto"
+
 [features]
 highlight = true
 suggest = true
@@ -74,6 +77,12 @@ ignore = []
 # comment = "38;5;242"
 # matching_bracket = "1;93"
 # ghost = "38;5;242"
+# picker_accent = "1;36"
+# picker_selection_bg = "48;5;236"
+# picker_border = "38;5;239"
+# picker_muted = "38;5;242"
+# picker_preview = "none"
+# picker_scope_dot = "32"
 ```
 
 ## Environment Variables
@@ -84,6 +93,8 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 |---|---|
 | `LUMEN_CONFIG` | Config file path |
 | `LUMEN_STATE_DIR` | State directory (default: `~/.local/state/lumen`) |
+| `LUMEN_THEME` | `theme` (`auto`, `omarchy`, or `ansi`) |
+| `NO_COLOR` | Standard no-color flag (disables syntax/tip colors when non-empty) |
 | `LUMEN_HIGHLIGHT` | `features.highlight` |
 | `LUMEN_GHOST` | `features.suggest` |
 | `LUMEN_FUZZY_SUGGEST` | `features.fuzzy_suggest` |

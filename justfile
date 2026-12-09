@@ -23,13 +23,15 @@ check:
 test *args='':
     cargo nextest run --all-features {{ args }}
 
-# Build optimized shared library and stage ~/.local/bin/lumen-bash.so
+# Build optimized shared library and stage ~/.local/lib/lumen/lumen-bash.so + loader
 [group('build')]
 install-local:
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release
-    mkdir -p "$HOME/.local/bin"
+    lib_dir="${LUMEN_LIB_DIR:-$HOME/.local/lib/lumen}"
+    share_dir="${LUMEN_SHARE_DIR:-$HOME/.local/share/lumen}"
+    mkdir -p -- "$lib_dir" "$share_dir"
     if [[ -f target/release/liblumen.so ]]; then
         src=target/release/liblumen.so
     elif [[ -f target/release/liblumen.dylib ]]; then
@@ -38,10 +40,12 @@ install-local:
         echo "No shared library produced under target/release/" >&2
         exit 1
     fi
-    cp "$src" "$HOME/.local/bin/.lumen-bash.so.new"
-    chmod 755 "$HOME/.local/bin/.lumen-bash.so.new"
-    mv -f "$HOME/.local/bin/.lumen-bash.so.new" "$HOME/.local/bin/lumen-bash.so"
-    echo "Installed $HOME/.local/bin/lumen-bash.so"
+    cp -- "$src" "$lib_dir/.lumen-bash.so.new"
+    chmod 755 -- "$lib_dir/.lumen-bash.so.new"
+    mv -f -- "$lib_dir/.lumen-bash.so.new" "$lib_dir/lumen-bash.so"
+    cp -- share/lumen.bash "$share_dir/lumen.bash"
+    chmod 644 -- "$share_dir/lumen.bash"
+    echo "Installed $lib_dir/lumen-bash.so and $share_dir/lumen.bash"
 
 # Bump version (patch | minor | major | X.Y.Z), run checks, commit, and tag
 [group('release')]

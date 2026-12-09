@@ -7,11 +7,11 @@ Because Lumen runs in-process alongside GNU Readline instead of replacing it, yo
 ## Features
 
 - **Ghost & fuzzy autosuggestions** — frecency-ranked inline ghost text across history, aliases, commands, subcommands (`just`/`make` + CLI catalog), and paths, plus inline fuzzy replacement when no exact prefix matches.
-- **Live syntax highlighting** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors with a customizable palette.
+- **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
 - **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search, multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
 - **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix; `Alt+S` toggles a leading `sudo ` without moving your cursor.
-- **Structured history store** — syncs incrementally across open shells (`~/.local/state/lumen/history.tsv`), scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
+- **Structured history store** — syncs incrementally across open shells (`~/.local/state/lumen/history.tsv`, mode `0600`), scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
 
 ## Keybindings
 
@@ -30,23 +30,28 @@ Because Lumen runs in-process alongside GNU Readline instead of replacing it, yo
 
 ## Installation
 
-### Prebuilt release
-
-Download the archive for your platform (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`, `darwin_aarch64`) from [GitHub Releases](https://github.com/christian-deleon/lumen/releases/latest) and extract `lumen-bash.so` into `~/.local/bin/`:
+### Quick install (prebuilt release with SHA-256 verification)
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/christian-deleon/lumen/main/install.sh | bash
+```
+
+Or download the archive for your platform (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`, `darwin_aarch64`) from [GitHub Releases](https://github.com/christian-deleon/lumen/releases/latest) and extract into `~/.local/lib/lumen/` and `~/.local/share/lumen/`:
+
+```bash
+mkdir -p ~/.local/lib/lumen ~/.local/share/lumen
 curl -fsSL https://github.com/christian-deleon/lumen/releases/download/v0.7.0/lumen-0.7.0-linux_x86_64.tar.gz \
-  | tar -xz -C ~/.local/bin lumen-bash.so
+  | tar -xz -C ~/.local/lib/lumen lumen-bash.so
 ```
 
-Load it at the end of `~/.bashrc` (after prompt and completion setup):
+Load it at the end of `~/.bashrc` (after prompt, `fzf`, and completion setup):
 
 ```bash
-if [[ -n "$BASH_VERSION" && $- == *i* && -f "$HOME/.local/bin/lumen-bash.so" ]]; then
-    enable -f "$HOME/.local/bin/lumen-bash.so" lumen && lumen init
-fi
+[[ -f "$HOME/.local/share/lumen/lumen.bash" ]] && source "$HOME/.local/share/lumen/lumen.bash"
 ```
 
+> **Omarchy:** Source `lumen.bash` at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumen preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, includes a built-in `omarchy` / Arch subcommand catalog, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
+>
 > **macOS:** Apple's `/bin/bash` is Bash 3.2. Install Bash 5+ via `brew install bash` and use `/opt/homebrew/bin/bash`.
 
 ### From source
@@ -59,14 +64,21 @@ just install-local
 
 ```bash
 lumen init                    # Attach Readline hooks and keybindings (idempotent)
-lumen reload                  # Reload config.toml immediately
+lumen reload                  # Reload config.toml and active theme immediately
 lumen status                  # Print version, config path, and active feature state
+lumen doctor                  # Print Bash/Readline/TERM/theme/hook diagnostics
 lumen import-history [PATH]   # Import & expand entries from HISTFILE (or PATH)
 lumen dedup-history [PATH]    # Deduplicate HISTFILE (defaults to $HISTFILE or ~/.bash_history)
 ```
 
-Lumen reads `~/.config/lumen/config.toml` (auto-reloaded on save) and honors `LUMEN_*` environment overrides. See [docs/configuration.md](docs/configuration.md) for the full schema, color palette options, and environment variable reference.
+Lumen reads `~/.config/lumen/config.toml` (auto-reloaded on save) and honors `LUMEN_*` environment overrides and `NO_COLOR`. See [docs/configuration.md](docs/configuration.md) for the full schema, Omarchy theme & color palette options, and environment variable reference.
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and contribution guidelines, and [SECURITY.md](SECURITY.md) for security reporting and history-scrubbing boundaries.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
+
+Lumen's source code is licensed under the MIT License, which is compatible with GNU Bash and GNU Readline (`GPL-3.0-or-later`). When loaded in-process via `enable -f`, Lumen operates compatibly with GNU Bash's license terms.

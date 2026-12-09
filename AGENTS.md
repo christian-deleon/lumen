@@ -21,7 +21,7 @@ Lumen runs **in-process inside an interactive `bash` PID** via `enable -f`. Ever
 
 ```bash
 just check                    # Mandatory before commit: fmt, clippy (-D warnings), nextest, doctests
-just install-local            # Builds release .so and copies to ~/.local/bin/lumen-bash.so
+just install-local            # Builds release .so and installs ~/.local/lib/lumen/lumen-bash.so + ~/.local/share/lumen/lumen.bash
 just release <patch|minor|major|X.Y.Z>  # Bumps Cargo.toml, Cargo.lock & README.md, runs check, commits & tags
 ```
 
