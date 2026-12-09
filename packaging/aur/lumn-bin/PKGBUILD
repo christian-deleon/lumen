@@ -1,0 +1,22 @@
+# Maintainer: Christian De Leon <christian@deleon.me>
+pkgname=lumn-bin
+pkgver=0.8.0
+pkgrel=1
+pkgdesc='Native Bash 5+ line-editor plugin with ghost autosuggestions, syntax highlighting, and inline fuzzy pickers'
+arch=('x86_64' 'aarch64')
+url='https://github.com/christian-deleon/lumn'
+license=('MIT')
+depends=('bash>=5.0' 'glibc')
+provides=('lumn')
+conflicts=('lumn' 'lumn-git')
+install='lumn.install'
+source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/lumn-${pkgver}-linux_x86_64.tar.gz")
+source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/lumn-${pkgver}-linux_aarch64.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+    install -Dm755 "${srcdir}/lumn.so" "${pkgdir}/usr/lib/lumn/lumn.so"
+    install -Dm644 "${srcdir}/lumn.bash" "${pkgdir}/usr/share/lumn/lumn.bash"
+    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
