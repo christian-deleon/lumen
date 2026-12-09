@@ -255,6 +255,7 @@ impl StatsStore {
 
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            set_private_dir_permissions(parent);
         }
 
         let serialized = merged.serialize();
@@ -265,6 +266,7 @@ impl StatsStore {
         );
         let tmp_path = path.with_file_name(tmp_name);
         fs::write(&tmp_path, serialized)?;
+        set_private_file_permissions(&tmp_path);
         fs::rename(&tmp_path, path)?;
 
         self.lines = merged.lines;
@@ -534,6 +536,24 @@ fn write_section(out: &mut String, kind: &str, map: &HashMap<String, StatEntry>)
     }
 }
 
+#[cfg(unix)]
+fn set_private_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_file_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_private_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_permissions(_path: &Path) {}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -679,5 +699,22 @@ mod tests {
         let plain = dir.path().join("plain");
         fs::create_dir(&plain).expect("mkdir plain");
         assert_eq!(resolve_scope(&plain), plain.to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_to_file_sets_private_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("stats.tsv");
+        let mut store = StatsStore::new();
+        store.record("echo private_check", 1_700_000_000);
+        store.flush_to_file(&path, 1_700_000_000).expect("flush");
+        let mode = fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "stats.tsv must be owner-readable/writable only"
+        );
     }
 }

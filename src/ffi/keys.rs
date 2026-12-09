@@ -18,7 +18,7 @@ use crate::suggest::next_suggestion_word;
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{current_effective_config, effective_config, lock_state, merged_history_lines};
-use super::symbols::{Symbols, shell_var, symbols};
+use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
 
 pub(super) unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -368,7 +368,16 @@ unsafe fn print_alias_tip(sym: &Symbols, alias_name: &str, alias_val: &str) {
     if outstream.is_null() {
         return;
     }
-    let msg = format!("\x1b[38;5;242m💡 alias: {alias_name}='{alias_val}'\x1b[0m\r\n");
+    let prefix = if term_is_linux() {
+        "alias:"
+    } else {
+        "💡 alias:"
+    };
+    let msg = if no_color_enabled() {
+        format!("{prefix} {alias_name}='{alias_val}'\r\n")
+    } else {
+        format!("\x1b[38;5;242m{prefix} {alias_name}='{alias_val}'\x1b[0m\r\n")
+    };
     unsafe {
         let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);
         let _ = libc::fflush(outstream);

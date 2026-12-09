@@ -20,6 +20,12 @@ mod tests {
         assert!(builtin_subcommands("kubectl").contains(&"get"));
         assert!(builtin_subcommands("git").contains(&"status"));
         assert!(builtin_subcommands("cargo").contains(&"clippy"));
+        assert!(builtin_subcommands("omarchy").contains(&"install"));
+        assert!(builtin_nested_subcommands("omarchy", "theme").contains(&"set"));
+        assert!(builtin_subcommands("hyprctl").contains(&"dispatch"));
+        assert!(builtin_subcommands("mise").contains(&"use"));
+        assert_eq!(builtin_subcommands("dot"), &[] as &[&str]);
+        assert_eq!(builtin_subcommands("wto"), &[] as &[&str]);
         assert_eq!(builtin_subcommands("unknown-cli-xyz"), &[] as &[&str]);
     }
 }

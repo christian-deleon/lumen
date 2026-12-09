@@ -40,6 +40,7 @@ pub(super) type DisplayMatchesFn = unsafe extern "C" fn(*mut *mut c_char, c_int,
 pub(super) struct Symbols {
     pub(super) rl_redisplay_function: *mut Option<VoidFn>,
     pub(super) rl_redisplay: VoidFn,
+    pub(super) rl_library_version: Option<*mut *const c_char>,
     pub(super) rl_forced_update_display: unsafe extern "C" fn() -> c_int,
     pub(super) rl_line_buffer: *mut *mut c_char,
     pub(super) rl_point: *mut c_int,
@@ -119,10 +120,14 @@ macro_rules! opt_sym_fn {
     };
 }
 
+#[allow(clippy::too_many_lines)]
 unsafe fn resolve_symbols() -> Option<Symbols> {
     Some(Symbols {
         rl_redisplay_function: sym_ptr!(c"rl_redisplay_function", Option<VoidFn>),
         rl_redisplay: sym_fn!(c"rl_redisplay", VoidFn),
+        rl_library_version: unsafe {
+            lookup(c"rl_library_version").map(<*mut c_void>::cast::<*const c_char>)
+        },
         rl_forced_update_display: sym_fn!(
             c"rl_forced_update_display",
             unsafe extern "C" fn() -> c_int
@@ -232,6 +237,22 @@ pub(super) fn pin_self_dso() {
     }
 }
 
+pub(super) fn is_interactive_tty() -> bool {
+    unsafe { libc::isatty(libc::STDIN_FILENO) != 0 && libc::isatty(libc::STDOUT_FILENO) != 0 }
+}
+
+pub(super) fn term_is_dumb() -> bool {
+    shell_var(c"TERM").is_some_and(|t| t.eq_ignore_ascii_case("dumb"))
+}
+
+pub(super) fn term_is_linux() -> bool {
+    shell_var(c"TERM").is_some_and(|t| t.eq_ignore_ascii_case("linux"))
+}
+
+pub(super) fn no_color_enabled() -> bool {
+    shell_var(c"NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
 pub(super) fn shell_var(name: &CStr) -> Option<String> {
     if let Some(sym) = symbols() {
         let ptr = unsafe { (sym.get_string_value)(name.as_ptr()) };
@@ -247,6 +268,23 @@ pub(super) fn shell_var(name: &CStr) -> Option<String> {
 }
 
 impl Symbols {
+    pub(super) fn readline_version(&self) -> Option<String> {
+        let ptr = unsafe { *self.rl_library_version? };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    pub(super) fn is_redisplay_hook_active(&self, expected: VoidFn) -> bool {
+        let cur = unsafe { *self.rl_redisplay_function };
+        cur.is_some_and(|f| std::ptr::fn_addr_eq(f, expected))
+    }
+
     pub(super) fn get_var(&self, name: &CStr) -> String {
         let p = unsafe { (self.get_string_value)(name.as_ptr()) };
         if p.is_null() {

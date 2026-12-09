@@ -120,7 +120,14 @@ pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: b
         for dir in std::env::split_paths(&path_raw) {
             if let Ok(entries) = fs::read_dir(dir) {
                 for entry in entries.flatten() {
-                    if let Some(name) = entry.file_name().to_str() {
+                    let path = entry.path();
+                    let is_shared_lib = path.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
+                    });
+                    if let Some(name) = entry.file_name().to_str()
+                        && !is_shared_lib
+                        && is_executable_file(&path)
+                    {
                         bins.insert(name.to_string());
                     }
                 }
@@ -294,4 +301,9 @@ impl HighlightEnv for LiveEnv<'_> {
     fn classify_path(&self, word: &str) -> Option<String> {
         self.ls_colors.style_for_fs_path(word, self.home.as_deref())
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }

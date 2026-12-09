@@ -18,7 +18,8 @@ use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
 use super::state::{RuntimeState, effective_config, lock_state, refresh_caches, reload_config};
 use super::symbols::{
-    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, pin_self_dso, shell_var, symbols,
+    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_interactive_tty, no_color_enabled,
+    pin_self_dso, shell_var, symbols, term_is_dumb,
 };
 
 pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
@@ -26,11 +27,12 @@ pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
         None | Some("init") => cmd_init(),
         Some("reload") => cmd_reload(),
         Some("status") => cmd_status(),
+        Some("doctor") => cmd_doctor(),
         Some("import-history") => cmd_import_history(args.get(1).map(String::as_str)),
         Some("dedup-history") => cmd_dedup_history(args.get(1).map(String::as_str)),
         Some(other) => {
             eprintln!(
-                "lumen: unknown subcommand '{other}' (expected: init, reload, status, import-history, dedup-history)"
+                "lumen: unknown subcommand '{other}' (expected: init, reload, status, doctor, import-history, dedup-history)"
             );
             EXECUTION_FAILURE
         }
@@ -38,6 +40,9 @@ pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
 }
 
 fn cmd_init() -> c_int {
+    if term_is_dumb() || !is_interactive_tty() {
+        return EXECUTION_SUCCESS;
+    }
     let Some(sym) = symbols() else {
         return EXECUTION_FAILURE;
     };
@@ -292,6 +297,50 @@ fn cmd_status() -> c_int {
         cfg.dot_expand.enabled,
         cfg.abbreviations.len(),
     );
+    EXECUTION_SUCCESS
+}
+
+fn cmd_doctor() -> c_int {
+    let bash_ver = shell_var(c"BASH_VERSION").unwrap_or_else(|| "unknown".to_string());
+    let term = shell_var(c"TERM").unwrap_or_else(|| "unset".to_string());
+    let no_color = no_color_enabled();
+    let tty = is_interactive_tty();
+    let sym_opt = symbols();
+    let rl_ver = sym_opt
+        .and_then(Symbols::readline_version)
+        .unwrap_or_else(|| "unknown".to_string());
+    let hook_ok = sym_opt.is_some_and(|s| s.is_redisplay_hook_active(on_redisplay));
+
+    let (attached, cfg_path, hist_path, stats_path) = {
+        let st = lock_state();
+        (
+            st.attached,
+            st.config_path
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+            st.history_path
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+            st.stats_path
+                .as_ref()
+                .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+        )
+    };
+
+    println!("lumen doctor ({})", env!("CARGO_PKG_VERSION"));
+    println!("  bash:            {bash_ver}");
+    println!("  readline:        {rl_ver}");
+    println!("  term:            {term} (tty={tty}, no_color={no_color})");
+    println!("  symbols:         {}", sym_opt.is_some());
+    println!("  attached:        {attached} (redisplay_hook_intact={hook_ok})");
+    println!("  config:          {cfg_path}");
+    println!("  history_store:   {hist_path}");
+    println!("  stats_store:     {stats_path}");
+    if attached && !hook_ok {
+        println!(
+            "  warning:         rl_redisplay_function was overwritten after `lumen init` (load Lumen at the end of ~/.bashrc)"
+        );
+    }
     EXECUTION_SUCCESS
 }
 

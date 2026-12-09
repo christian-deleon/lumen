@@ -17,7 +17,8 @@ use super::state::{
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
-    RL_STATE_SEARCH, RL_STATE_VIMOTION, Symbols, shell_var, symbols,
+    RL_STATE_SEARCH, RL_STATE_VIMOTION, Symbols, no_color_enabled, shell_var, symbols,
+    term_is_dumb, term_is_linux,
 };
 
 pub(super) fn suppress_ghost_and_redisplay() {
@@ -37,8 +38,13 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         let Some(sym) = symbols() else {
             return;
         };
+        if term_is_dumb() {
+            (sym.rl_redisplay)();
+            return;
+        }
+        let use_sync = !term_is_linux();
         let outstream = *sym.rl_outstream;
-        if !outstream.is_null() {
+        if use_sync && !outstream.is_null() {
             let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
         }
 
@@ -51,7 +57,9 @@ pub(super) unsafe extern "C" fn on_redisplay() {
         }
 
         if !outstream.is_null() {
-            let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
+            if use_sync {
+                let _ = libc::fwrite(c"\x1b[?2026l".as_ptr().cast(), 1, 8, outstream);
+            }
             let _ = libc::fflush(outstream);
         }
     }));
@@ -91,7 +99,8 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     st.last_had_display_ghost = display_ghost.is_some();
 
     let cwd = std::env::current_dir().ok();
-    let spans = if cfg.features.highlight {
+    let color_disabled = no_color_enabled();
+    let spans = if cfg.features.highlight && !color_disabled {
         let env = LiveEnv {
             sym,
             path_bins: &st.path_bins,

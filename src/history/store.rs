@@ -401,6 +401,7 @@ impl HistoryStore {
     pub fn compact_to_file(&mut self, path: &Path, max_entries: usize) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            set_private_dir_permissions(parent);
         }
 
         self.trim_to_max_entries(max_entries);
@@ -466,6 +467,7 @@ impl HistoryStore {
     fn append_event_to_file(&mut self, path: &Path, event_line: &str) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            set_private_dir_permissions(parent);
         }
         let needs_header = fs::metadata(path).map_or(true, |m| m.len() == 0);
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
@@ -791,6 +793,15 @@ fn set_private_permissions(path: &Path) {
 
 #[cfg(not(unix))]
 fn set_private_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_private_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_permissions(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
