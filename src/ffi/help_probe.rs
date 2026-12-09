@@ -14,7 +14,7 @@ use crate::picker::{ItemSource, PickerItem};
 use crate::tree::{
     TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
     help_output_advertises_help_subcommand, merge_tree_entries, parse_help_subcommands,
-    serialize_tree_cache, walk_command_tree_batched,
+    serialize_tree_cache_with_cmd, walk_command_tree_batched,
 };
 
 use super::symbols::shell_var;
@@ -179,7 +179,7 @@ pub(super) fn maybe_spawn_background_probe(cmd: &str, path_raw: &str, state_dir:
             if let Some(parent) = cache_path.parent()
                 && fs::create_dir_all(parent).is_ok()
             {
-                let payload = serialize_tree_cache(mtime, size, &discovered);
+                let payload = serialize_tree_cache_with_cmd(&cmd_owned, mtime, size, &discovered);
                 let tmp = unique_tmp_cache_path(&cache_path);
                 if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, &cache_path).is_ok() {
                     TREE_CACHE_DIRTY.store(true, Ordering::Release);
@@ -253,7 +253,12 @@ pub(super) fn stream_and_cache_tree(
         && let Some(parent) = path.parent()
         && fs::create_dir_all(parent).is_ok()
     {
-        let payload = serialize_tree_cache(mtime, size, &discovered);
+        let mut root_cmd = query.resolved_cmd.clone();
+        for arg in &query.alias_args {
+            root_cmd.push(' ');
+            root_cmd.push_str(arg);
+        }
+        let payload = serialize_tree_cache_with_cmd(&root_cmd, mtime, size, &discovered);
         let tmp = unique_tmp_cache_path(path);
         if fs::write(&tmp, payload).is_ok() && fs::rename(&tmp, path).is_ok() {
             TREE_CACHE_DIRTY.store(true, Ordering::Release);

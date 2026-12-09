@@ -57,9 +57,35 @@ impl TreeIndex {
     }
 }
 
+/// Serialize a cached command tree tagged with the executable's `(mtime_secs, size_bytes)` and
+/// exact root command string (preserving `_` and `.` characters in binary names).
+pub fn serialize_tree_cache_with_cmd(
+    root_cmd: &str,
+    mtime_secs: u64,
+    size_bytes: u64,
+    entries: &[TreeEntry],
+) -> String {
+    let clean_cmd = root_cmd.replace(['\t', '\n', '\r'], " ");
+    let mut out = if clean_cmd.trim().is_empty() {
+        format!("# v2 mtime={mtime_secs} size={size_bytes}\n")
+    } else {
+        format!(
+            "# v2 mtime={mtime_secs} size={size_bytes} cmd={}\n",
+            clean_cmd.trim()
+        )
+    };
+    append_tree_entries(&mut out, entries);
+    out
+}
+
 /// Serialize a cached command tree tagged with the executable's `(mtime_secs, size_bytes)`.
 pub fn serialize_tree_cache(mtime_secs: u64, size_bytes: u64, entries: &[TreeEntry]) -> String {
     let mut out = format!("# v2 mtime={mtime_secs} size={size_bytes}\n");
+    append_tree_entries(&mut out, entries);
+    out
+}
+
+fn append_tree_entries(out: &mut String, entries: &[TreeEntry]) {
     for entry in entries {
         let path = entry.path.replace(['\t', '\n', '\r'], " ");
         let desc = entry.description.replace(['\t', '\n', '\r'], " ");
@@ -68,7 +94,6 @@ pub fn serialize_tree_cache(mtime_secs: u64, size_bytes: u64, entries: &[TreeEnt
         out.push_str(&desc);
         out.push('\n');
     }
-    out
 }
 
 /// Deserialize a cached command tree if its recorded `(mtime_secs, size_bytes)` still match.
@@ -78,9 +103,13 @@ pub fn deserialize_tree_cache(
     expected_size_bytes: u64,
 ) -> Option<Vec<TreeEntry>> {
     let mut lines = content.lines();
-    let header = lines.next()?;
-    let expected_header = format!("# v2 mtime={expected_mtime_secs} size={expected_size_bytes}");
-    if header.trim() != expected_header {
+    let header = lines.next()?.trim();
+    let expected_prefix = format!("# v2 mtime={expected_mtime_secs} size={expected_size_bytes}");
+    if header != expected_prefix
+        && !header
+            .strip_prefix(&expected_prefix)
+            .is_some_and(|rest| rest.starts_with(' '))
+    {
         return None;
     }
 
@@ -98,6 +127,12 @@ pub fn deserialize_tree_cache(
         }
     }
     Some(entries)
+}
+
+fn parse_header_cmd(first_line: &str) -> Option<&str> {
+    let (_, rest) = first_line.trim().split_once(" cmd=")?;
+    let cmd = rest.trim();
+    (!cmd.is_empty()).then_some(cmd)
 }
 
 /// Build a safe cache file path under `<state_dir>/trees/<key>.tsv`.
@@ -137,10 +172,14 @@ pub fn load_all_cached_tree_commands(state_dir: &Path) -> Vec<(String, String)> 
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        let root = stem.replace('_', " ");
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let root = content
+            .lines()
+            .next()
+            .and_then(parse_header_cmd)
+            .map_or_else(|| stem.replace('_', " "), str::to_string);
         for line in content.lines() {
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -215,5 +254,34 @@ mod tests {
             &["set", "list"]
         );
         assert_eq!(index.subcommands("unknown"), &[] as &[String]);
+    }
+
+    #[test]
+    fn tree_cache_preserves_underscores_and_dots_in_command_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (cmd, sub) in [("pg_dump", "schema"), ("python3.12", "venv")] {
+            let path = cache_file_path(dir.path(), cmd, &[]);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            let payload = serialize_tree_cache_with_cmd(
+                cmd,
+                100,
+                200,
+                &[TreeEntry {
+                    path: sub.into(),
+                    description: "desc".into(),
+                }],
+            );
+            assert!(
+                deserialize_tree_cache(&payload, 100, 200).is_some(),
+                "header with cmd= must deserialize cleanly"
+            );
+            std::fs::write(&path, payload).expect("write");
+        }
+
+        let index = TreeIndex::load_from_state_dir(dir.path());
+        assert_eq!(index.subcommands("pg_dump"), &["schema"]);
+        assert_eq!(index.subcommands("python3.12"), &["venv"]);
+        assert_eq!(index.subcommands("pg"), &[] as &[String]);
+        assert_eq!(index.subcommands("python3"), &[] as &[String]);
     }
 }

@@ -10,7 +10,7 @@ use crate::subcommands::dynamic_local_subcommands;
 
 pub use cache::{
     TreeIndex, cache_file_path, deserialize_tree_cache, load_all_cached_tree_commands,
-    serialize_tree_cache,
+    serialize_tree_cache, serialize_tree_cache_with_cmd,
 };
 pub use parse::{
     help_output_advertises_help_subcommand, parse_help_subcommands, strip_ansi_and_overstrike,
