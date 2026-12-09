@@ -12,8 +12,8 @@ conflicts=('lumn' 'lumn-git')
 install='lumn.install'
 source_x86_64=("${pkgname}-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/lumn-${pkgver}-linux_x86_64.tar.gz")
 source_aarch64=("${pkgname}-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/lumn-${pkgver}-linux_aarch64.tar.gz")
-sha256sums_x86_64=('SKIP')
-sha256sums_aarch64=('SKIP')
+sha256sums_x86_64=('24fe7061d1651ff4e7033be40ce8383ebcc4886e8530f1d1aa2e5122e647d986')
+sha256sums_aarch64=('b8c6e12d0bf042a73b7426d56f96189955d6ec08937ea37c4a817a6880930014')
 
 package() {
     install -Dm755 "${srcdir}/lumn.so" "${pkgdir}/usr/lib/lumn/lumn.so"

@@ -30,23 +30,7 @@ Because Lumn runs in-process alongside GNU Readline instead of replacing it, you
 
 ## Installation
 
-### Omarchy & Arch Linux (AUR)
-
-```bash
-yay -S lumn-bin     # prebuilt release (x86_64 & aarch64)
-# or build from latest main:
-yay -S lumn-git
-```
-
-Then source the loader at the end of `~/.bashrc`:
-
-```bash
-[[ -f /usr/share/lumn/lumn.bash ]] && source /usr/share/lumn/lumn.bash
-```
-
-*(AUR `PKGBUILD` manifests live under [`packaging/aur/`](packaging/aur/).)*
-
-### Quick install (Linux & macOS, SHA-256 verified)
+### Quick install (Omarchy, Linux & macOS — SHA-256 verified)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/christian-deleon/lumn/main/install.sh | bash
@@ -57,6 +41,10 @@ Then source the loader at the end of `~/.bashrc`:
 ```bash
 [[ -f "$HOME/.local/share/lumn/lumn.bash" ]] && source "$HOME/.local/share/lumn/lumn.bash"
 ```
+
+> **Omarchy:** Place that line at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumn preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, automatically discovers `omarchy` and other CLI subcommand trees from `--help`, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
+>
+> **macOS:** Apple's `/bin/bash` is Bash 3.2. Install Bash 5+ via `brew install bash` and use `/opt/homebrew/bin/bash`.
 
 Or download a platform tarball (`linux_x86_64`, `linux_aarch64`, `darwin_x86_64`, `darwin_aarch64`) directly from [GitHub Releases](https://github.com/christian-deleon/lumn/releases/latest):
 
@@ -78,6 +66,17 @@ Then add this line to the end of `~/.bashrc`:
 [[ -f "$(brew --prefix)/share/lumn/lumn.bash" ]] && source "$(brew --prefix)/share/lumn/lumn.bash"
 ```
 
+### Arch Linux & Omarchy (`PKGBUILD`)
+
+Ready-to-build `PKGBUILD` manifests live under [`packaging/aur/`](packaging/aur/) (`lumn-bin` and `lumn-git` — AUR publication is pending Arch reopening new AUR account registration):
+
+```bash
+git clone https://github.com/christian-deleon/lumn.git
+cd lumn/packaging/aur/lumn-bin && makepkg -si
+# Then add to the end of ~/.bashrc:
+# [[ -f /usr/share/lumn/lumn.bash ]] && source /usr/share/lumn/lumn.bash
+```
+
 ### Nix (Flakes)
 
 ```bash
@@ -85,10 +84,6 @@ nix profile install github:christian-deleon/lumn
 # Then add to the end of ~/.bashrc:
 # [[ -f "$HOME/.nix-profile/share/lumn/lumn.bash" ]] && source "$HOME/.nix-profile/share/lumn/lumn.bash"
 ```
-
-> **Omarchy:** Source `lumn.bash` at the bottom of `~/.bashrc` (after `source "$OMARCHY_PATH/default/bash/rc"`). Lumn preserves Omarchy's Starship prompt, `zoxide`, `mise`, lazy `bash-completion`, and `fzf` `Ctrl+T`/`Alt+C` widgets, automatically discovers `omarchy` and other CLI subcommand trees from `--help`, and follows `omarchy theme set` (dark and light themes) live in already-open terminals.
->
-> **macOS:** Apple's `/bin/bash` is Bash 3.2. Install Bash 5+ via `brew install bash` and use `/opt/homebrew/bin/bash`.
 
 ### From source
 

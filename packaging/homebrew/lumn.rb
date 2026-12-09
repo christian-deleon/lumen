@@ -9,22 +9,22 @@ class Lumn < Formula
   on_macos do
     on_arm do
       url "https://github.com/christian-deleon/lumn/releases/download/v#{version}/lumn-#{version}-darwin_aarch64.tar.gz"
-      sha256 "REPLACE_WITH_DARWIN_AARCH64_SHA256"
+      sha256 "fe01e32e9145e32d1472dc120b6b588535f6bdeef25e6c42044c097241875799"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumn/releases/download/v#{version}/lumn-#{version}-darwin_x86_64.tar.gz"
-      sha256 "REPLACE_WITH_DARWIN_X86_64_SHA256"
+      sha256 "6c1142b4b28be2e45d084c6bfc5f43f06968b953c89889b9680b96d97d6fbe54"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/christian-deleon/lumn/releases/download/v#{version}/lumn-#{version}-linux_aarch64.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_AARCH64_SHA256"
+      sha256 "b8c6e12d0bf042a73b7426d56f96189955d6ec08937ea37c4a817a6880930014"
     end
     on_intel do
       url "https://github.com/christian-deleon/lumn/releases/download/v#{version}/lumn-#{version}-linux_x86_64.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
+      sha256 "24fe7061d1651ff4e7033be40ce8383ebcc4886e8530f1d1aa2e5122e647d986"
     end
   end
 
