@@ -5,15 +5,37 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+/// Palette source selection (`theme = "auto" | "omarchy" | "ansi"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Follow Omarchy's active `colors.toml` when present; otherwise use ANSI defaults.
+    #[default]
+    Auto,
+    /// Explicitly follow Omarchy's active `colors.toml`.
+    Omarchy,
+    /// Use terminal ANSI defaults only (ignore Omarchy `colors.toml`).
+    Ansi,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct LumenConfig {
+    pub theme: ThemeMode,
     pub features: FeaturesConfig,
     pub alias_expand: AliasExpandConfig,
     pub dot_expand: DotExpandConfig,
     pub abbreviations: HashMap<String, String>,
     pub colors: ColorsConfig,
     pub history: HistoryConfig,
+}
+
+impl LumenConfig {
+    /// Layer a base theme palette (e.g. from Omarchy's `colors.toml`) underneath any explicit
+    /// `[colors]` overrides the user configured in `config.toml`.
+    pub fn apply_base_palette(&mut self, base: &ColorsConfig) {
+        self.colors.apply_base_palette(base);
+    }
 }
 
 /// Configuration for Lumen's structured history store and automatic hygiene rules.
@@ -73,6 +95,14 @@ pub struct ColorsConfig {
     pub comment: Option<String>,
     pub matching_bracket: Option<String>,
     pub ghost: Option<String>,
+    pub picker_accent: Option<String>,
+    pub picker_selection_bg: Option<String>,
+    pub picker_border: Option<String>,
+    pub picker_muted: Option<String>,
+    pub picker_preview: Option<String>,
+    pub picker_scope_dot: Option<String>,
+    /// Bitmask of fields explicitly configured by the user in `config.toml`.
+    pub(crate) explicit_mask: u32,
 }
 
 impl Default for ColorsConfig {
@@ -99,7 +129,53 @@ impl Default for ColorsConfig {
             comment: Some("38;5;242".to_string()),
             matching_bracket: Some("1;93".to_string()),
             ghost: Some("38;5;242".to_string()),
+            picker_accent: Some("1;36".to_string()),
+            picker_selection_bg: Some("48;5;236".to_string()),
+            picker_border: Some("38;5;239".to_string()),
+            picker_muted: Some("38;5;242".to_string()),
+            picker_preview: None,
+            picker_scope_dot: Some("32".to_string()),
+            explicit_mask: 0,
         }
+    }
+}
+
+impl ColorsConfig {
+    /// Apply `base` palette values for every color slot the user did not explicitly override.
+    pub fn apply_base_palette(&mut self, base: &Self) {
+        let mask = self.explicit_mask;
+        let set_if_unset = |bit: u32, dst: &mut Option<String>, src: &Option<String>| {
+            if (mask & (1u32 << bit)) == 0 {
+                dst.clone_from(src);
+            }
+        };
+        set_if_unset(0, &mut self.plain, &base.plain);
+        set_if_unset(1, &mut self.command, &base.command);
+        set_if_unset(2, &mut self.builtin, &base.builtin);
+        set_if_unset(3, &mut self.alias, &base.alias);
+        set_if_unset(4, &mut self.wrapper, &base.wrapper);
+        set_if_unset(5, &mut self.keyword, &base.keyword);
+        set_if_unset(6, &mut self.subcommand, &base.subcommand);
+        set_if_unset(7, &mut self.invalid, &base.invalid);
+        set_if_unset(8, &mut self.error, &base.error);
+        set_if_unset(9, &mut self.flag, &base.flag);
+        set_if_unset(10, &mut self.variable, &base.variable);
+        set_if_unset(11, &mut self.string, &base.string);
+        set_if_unset(12, &mut self.escape, &base.escape);
+        set_if_unset(13, &mut self.operator, &base.operator);
+        set_if_unset(14, &mut self.redirect, &base.redirect);
+        set_if_unset(15, &mut self.number, &base.number);
+        set_if_unset(16, &mut self.glob, &base.glob);
+        set_if_unset(17, &mut self.url, &base.url);
+        set_if_unset(18, &mut self.comment, &base.comment);
+        set_if_unset(19, &mut self.matching_bracket, &base.matching_bracket);
+        set_if_unset(20, &mut self.ghost, &base.ghost);
+        set_if_unset(21, &mut self.picker_accent, &base.picker_accent);
+        set_if_unset(22, &mut self.picker_selection_bg, &base.picker_selection_bg);
+        set_if_unset(23, &mut self.picker_border, &base.picker_border);
+        set_if_unset(24, &mut self.picker_muted, &base.picker_muted);
+        set_if_unset(25, &mut self.picker_preview, &base.picker_preview);
+        set_if_unset(26, &mut self.picker_scope_dot, &base.picker_scope_dot);
     }
 }
 
@@ -127,39 +203,54 @@ struct RawColorsConfig {
     comment: Option<String>,
     matching_bracket: Option<String>,
     ghost: Option<String>,
+    picker_accent: Option<String>,
+    picker_selection_bg: Option<String>,
+    picker_border: Option<String>,
+    picker_muted: Option<String>,
+    picker_preview: Option<String>,
+    picker_scope_dot: Option<String>,
 }
 
 impl From<RawColorsConfig> for ColorsConfig {
     fn from(raw: RawColorsConfig) -> Self {
         let mut out = Self::default();
-        let apply = |slot: &mut Option<String>, val: Option<String>| {
+        let mut mask = 0u32;
+        let mut apply = |bit: u32, slot: &mut Option<String>, val: Option<String>| {
             if let Some(s) = val
                 && let Some(parsed) = parse_color_spec(&s)
             {
                 *slot = parsed;
+                mask |= 1u32 << bit;
             }
         };
-        apply(&mut out.plain, raw.plain);
-        apply(&mut out.command, raw.command);
-        apply(&mut out.builtin, raw.builtin);
-        apply(&mut out.alias, raw.alias);
-        apply(&mut out.wrapper, raw.wrapper);
-        apply(&mut out.keyword, raw.keyword);
-        apply(&mut out.subcommand, raw.subcommand);
-        apply(&mut out.invalid, raw.invalid);
-        apply(&mut out.error, raw.error);
-        apply(&mut out.flag, raw.flag);
-        apply(&mut out.variable, raw.variable);
-        apply(&mut out.string, raw.string);
-        apply(&mut out.escape, raw.escape);
-        apply(&mut out.operator, raw.operator);
-        apply(&mut out.redirect, raw.redirect);
-        apply(&mut out.number, raw.number);
-        apply(&mut out.glob, raw.glob);
-        apply(&mut out.url, raw.url);
-        apply(&mut out.comment, raw.comment);
-        apply(&mut out.matching_bracket, raw.matching_bracket);
-        apply(&mut out.ghost, raw.ghost);
+        apply(0, &mut out.plain, raw.plain);
+        apply(1, &mut out.command, raw.command);
+        apply(2, &mut out.builtin, raw.builtin);
+        apply(3, &mut out.alias, raw.alias);
+        apply(4, &mut out.wrapper, raw.wrapper);
+        apply(5, &mut out.keyword, raw.keyword);
+        apply(6, &mut out.subcommand, raw.subcommand);
+        apply(7, &mut out.invalid, raw.invalid);
+        apply(8, &mut out.error, raw.error);
+        apply(9, &mut out.flag, raw.flag);
+        apply(10, &mut out.variable, raw.variable);
+        apply(11, &mut out.string, raw.string);
+        apply(12, &mut out.escape, raw.escape);
+        apply(13, &mut out.operator, raw.operator);
+        apply(14, &mut out.redirect, raw.redirect);
+        apply(15, &mut out.number, raw.number);
+        apply(16, &mut out.glob, raw.glob);
+        apply(17, &mut out.url, raw.url);
+        apply(18, &mut out.comment, raw.comment);
+        apply(19, &mut out.matching_bracket, raw.matching_bracket);
+        apply(20, &mut out.ghost, raw.ghost);
+        apply(21, &mut out.picker_accent, raw.picker_accent);
+        apply(22, &mut out.picker_selection_bg, raw.picker_selection_bg);
+        apply(23, &mut out.picker_border, raw.picker_border);
+        apply(24, &mut out.picker_muted, raw.picker_muted);
+        apply(25, &mut out.picker_preview, raw.picker_preview);
+        apply(26, &mut out.picker_scope_dot, raw.picker_scope_dot);
+        out.explicit_mask = mask;
         out
     }
 }
@@ -369,11 +460,191 @@ fn parse_env_bool(val: &str) -> Option<bool> {
     }
 }
 
+/// Resolve Omarchy's active theme `colors.toml` path if present on disk.
+pub fn default_omarchy_theme_path(
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(xdg)
+            .join("omarchy")
+            .join("current")
+            .join("theme")
+            .join("colors.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(h) = home.filter(|s| !s.is_empty()) {
+        let state_candidate = PathBuf::from(h)
+            .join(".local")
+            .join("state")
+            .join("omarchy")
+            .join("current")
+            .join("theme")
+            .join("colors.toml");
+        if state_candidate.is_file() {
+            return Some(state_candidate);
+        }
+        let legacy_candidate = PathBuf::from(h)
+            .join(".config")
+            .join("omarchy")
+            .join("current")
+            .join("theme")
+            .join("colors.toml");
+        if legacy_candidate.is_file() {
+            return Some(legacy_candidate);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct OmarchyColorsToml {
+    mode: Option<String>,
+    accent: Option<String>,
+    selection: Option<String>,
+    muted: Option<String>,
+    foreground: Option<String>,
+    dark_foreground: Option<String>,
+    red: Option<String>,
+    yellow: Option<String>,
+    orange: Option<String>,
+    green: Option<String>,
+    cyan: Option<String>,
+    blue: Option<String>,
+    magenta: Option<String>,
+    bright_red: Option<String>,
+    bright_yellow: Option<String>,
+    bright_green: Option<String>,
+    bright_cyan: Option<String>,
+    bright_blue: Option<String>,
+    bright_magenta: Option<String>,
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn fg_rgb(raw: Option<&str>) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(raw?)?;
+    Some(format!("38;2;{r};{g};{b}"))
+}
+
+fn fg_styled(prefix: &str, raw: Option<&str>) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(raw?)?;
+    Some(format!("{prefix};38;2;{r};{g};{b}"))
+}
+
+fn bg_rgb(raw: Option<&str>) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(raw?)?;
+    Some(format!("48;2;{r};{g};{b}"))
+}
+
+/// Parse an Omarchy `colors.toml` theme file into a Lumen [`ColorsConfig`] palette.
+pub fn parse_omarchy_colors_toml(raw: &str) -> Option<ColorsConfig> {
+    parse_omarchy_colors_with_mode(raw).map(|(c, _)| c)
+}
+
+/// Parse an Omarchy `colors.toml` theme file into `(ColorsConfig, optional_mode_string)`.
+pub fn parse_omarchy_colors_with_mode(raw: &str) -> Option<(ColorsConfig, Option<String>)> {
+    let parsed: OmarchyColorsToml = toml::from_str(raw).ok()?;
+    let mut colors = ColorsConfig::default();
+    let mut applied_any = false;
+
+    let mut set = |dst: &mut Option<String>, val: Option<String>| {
+        if let Some(v) = val {
+            *dst = Some(v);
+            applied_any = true;
+        }
+    };
+
+    let green = parsed.green.as_deref();
+    let bright_green = parsed.bright_green.as_deref().or(green);
+    let red = parsed.red.as_deref();
+    let bright_red = parsed.bright_red.as_deref().or(red);
+    let yellow = parsed.yellow.as_deref();
+    let orange = parsed
+        .orange
+        .as_deref()
+        .or(parsed.bright_yellow.as_deref())
+        .or(yellow);
+    let cyan = parsed.cyan.as_deref();
+    let bright_cyan = parsed.bright_cyan.as_deref().or(cyan);
+    let blue = parsed.blue.as_deref();
+    let bright_blue = parsed.bright_blue.as_deref().or(blue);
+    let magenta = parsed.magenta.as_deref();
+    let bright_magenta = parsed.bright_magenta.as_deref().or(magenta);
+    let accent = parsed.accent.as_deref().or(bright_cyan).or(blue);
+    let muted_fg = parsed
+        .dark_foreground
+        .as_deref()
+        .or(parsed.muted.as_deref());
+
+    set(&mut colors.command, fg_rgb(green));
+    set(&mut colors.builtin, fg_rgb(bright_green));
+    set(&mut colors.alias, fg_styled("1", bright_cyan.or(accent)));
+    set(&mut colors.wrapper, fg_styled("1", green));
+    set(&mut colors.keyword, fg_styled("1", magenta));
+    set(&mut colors.subcommand, fg_rgb(blue));
+    set(&mut colors.invalid, fg_styled("1", red));
+    set(&mut colors.error, fg_styled("1", bright_red));
+    set(&mut colors.flag, fg_rgb(cyan));
+    set(&mut colors.variable, fg_rgb(bright_magenta));
+    set(&mut colors.string, fg_rgb(yellow));
+    set(&mut colors.escape, fg_styled("1", orange));
+    set(&mut colors.operator, fg_rgb(magenta));
+    set(&mut colors.redirect, fg_rgb(orange));
+    set(&mut colors.number, fg_rgb(bright_cyan));
+    set(&mut colors.glob, fg_styled("1", bright_magenta));
+    set(&mut colors.url, fg_styled("4", bright_blue));
+    set(&mut colors.comment, fg_rgb(muted_fg));
+    set(
+        &mut colors.matching_bracket,
+        fg_styled("1", orange.or(accent)),
+    );
+    set(&mut colors.ghost, fg_rgb(muted_fg));
+
+    set(&mut colors.picker_accent, fg_styled("1", accent));
+    set(
+        &mut colors.picker_selection_bg,
+        bg_rgb(parsed.selection.as_deref()),
+    );
+    set(
+        &mut colors.picker_border,
+        fg_rgb(parsed.muted.as_deref().or(muted_fg)),
+    );
+    set(&mut colors.picker_muted, fg_rgb(muted_fg));
+    set(
+        &mut colors.picker_preview,
+        fg_rgb(parsed.foreground.as_deref()),
+    );
+    set(&mut colors.picker_scope_dot, fg_rgb(green));
+
+    applied_any.then_some((colors, parsed.mode))
+}
+
 /// Apply `LUMEN_*` environment variable overrides onto `cfg` using the given lookup closure.
 pub fn apply_env_overrides<F>(cfg: &mut LumenConfig, get: F)
 where
     F: Fn(&str) -> Option<String>,
 {
+    if let Some(raw_theme) = get("LUMEN_THEME") {
+        match raw_theme.trim().to_ascii_lowercase().as_str() {
+            "auto" => cfg.theme = ThemeMode::Auto,
+            "omarchy" => cfg.theme = ThemeMode::Omarchy,
+            "ansi" | "default" | "none" => cfg.theme = ThemeMode::Ansi,
+            _ => {}
+        }
+    }
     let apply = |name: &str, target: &mut bool| {
         if let Some(raw) = get(name)
             && let Some(b) = parse_env_bool(raw.trim())
@@ -567,5 +838,45 @@ ignore = ["secret-*", "tmp *"]
         apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
         assert!(cfg.history.scrub_secrets);
         assert!(!cfg.history.drop_not_found);
+    }
+
+    #[test]
+    fn parses_omarchy_colors_toml_for_dark_and_light_and_preserves_user_overrides() {
+        let tokyo_night = r##"
+mode = "dark"
+accent = "#7aa2f7"
+selection = "#292e42"
+muted = "#414868"
+background = "#1a1b26"
+foreground = "#a9b1d6"
+dark_foreground = "#565f89"
+red = "#f7768e"
+yellow = "#e0af68"
+orange = "#eb927b"
+green = "#9ece6a"
+cyan = "#449dab"
+blue = "#7aa2f7"
+magenta = "#ad8ee6"
+bright_red = "#ff7a93"
+bright_yellow = "#ff9e64"
+bright_green = "#b9f27c"
+bright_cyan = "#0db9d7"
+bright_blue = "#7da6ff"
+bright_magenta = "#bb9af7"
+"##;
+        let base = parse_omarchy_colors_toml(tokyo_night).expect("omarchy palette");
+        assert_eq!(base.command.as_deref(), Some("38;2;158;206;106"));
+        assert_eq!(base.picker_selection_bg.as_deref(), Some("48;2;41;46;66"));
+        assert_eq!(base.picker_accent.as_deref(), Some("1;38;2;122;162;247"));
+        assert_eq!(base.ghost.as_deref(), Some("38;2;86;95;137"));
+
+        // Explicit user `[colors]` override in config.toml must win on top of Omarchy theme.
+        let mut cfg = parse_config("[colors]\ncommand = \"#ff0000\"\n");
+        cfg.apply_base_palette(&base);
+        assert_eq!(cfg.colors.command.as_deref(), Some("38;2;255;0;0"));
+        assert_eq!(
+            cfg.colors.picker_selection_bg.as_deref(),
+            Some("48;2;41;46;66")
+        );
     }
 }

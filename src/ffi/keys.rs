@@ -271,7 +271,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         }
 
         if let Some((alias_name, alias_val)) = tip {
-            print_alias_tip(sym, &alias_name, &alias_val);
+            print_alias_tip(sym, &alias_name, &alias_val, cfg.colors.ghost.as_deref());
         }
         rc
     }))
@@ -368,7 +368,12 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumenConfig) {
     st.last_submitted_cmd = Some(line.to_string());
 }
 
-unsafe fn print_alias_tip(sym: &Symbols, alias_name: &str, alias_val: &str) {
+unsafe fn print_alias_tip(
+    sym: &Symbols,
+    alias_name: &str,
+    alias_val: &str,
+    muted_sgr: Option<&str>,
+) {
     let outstream = unsafe { *sym.rl_outstream };
     if outstream.is_null() {
         return;
@@ -381,7 +386,8 @@ unsafe fn print_alias_tip(sym: &Symbols, alias_name: &str, alias_val: &str) {
     let msg = if no_color_enabled() {
         format!("{prefix} {alias_name}='{alias_val}'\r\n")
     } else {
-        format!("\x1b[38;5;242m{prefix} {alias_name}='{alias_val}'\x1b[0m\r\n")
+        let sgr = muted_sgr.unwrap_or("38;5;242");
+        format!("\x1b[{sgr}m{prefix} {alias_name}='{alias_val}'\x1b[0m\r\n")
     };
     unsafe {
         let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);

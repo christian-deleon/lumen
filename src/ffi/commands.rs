@@ -313,8 +313,15 @@ fn cmd_doctor() -> c_int {
         .unwrap_or_else(|| "unknown".to_string());
     let hook_ok = sym_opt.is_some_and(|s| s.is_redisplay_hook_active(on_redisplay));
 
-    let (attached, cfg_path, hist_path, stats_path) = {
-        let st = lock_state();
+    let (attached, cfg_path, hist_path, stats_path, theme_info) = {
+        let mut st = lock_state();
+        reload_config(&mut st, false);
+        let cfg = effective_config(&st);
+        let theme_info = match (&st.omarchy_theme_path, &st.omarchy_theme_mode) {
+            (Some(p), Some(m)) => format!("{:?} (omarchy {m}: {})", cfg.theme, p.display()),
+            (Some(p), None) => format!("{:?} (omarchy: {})", cfg.theme, p.display()),
+            (None, _) => format!("{:?} (ansi defaults)", cfg.theme),
+        };
         (
             st.attached,
             st.config_path
@@ -326,6 +333,7 @@ fn cmd_doctor() -> c_int {
             st.stats_path
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+            theme_info,
         )
     };
 
@@ -333,6 +341,7 @@ fn cmd_doctor() -> c_int {
     println!("  bash:            {bash_ver}");
     println!("  readline:        {rl_ver}");
     println!("  term:            {term} (tty={tty}, no_color={no_color})");
+    println!("  theme:           {theme_info}");
     println!("  symbols:         {}", sym_opt.is_some());
     println!("  attached:        {attached} (redisplay_hook_intact={hook_ok})");
     println!("  config:          {cfg_path}");

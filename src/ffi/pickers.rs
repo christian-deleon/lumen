@@ -417,7 +417,8 @@ pub(super) unsafe extern "C" fn on_display_matches(
         let Some(sym) = symbols() else {
             return;
         };
-        if num_matches < 2 || matches.is_null() || !current_effective_config().features.tab_picker {
+        let cfg = current_effective_config();
+        if num_matches < 2 || matches.is_null() || !cfg.features.tab_picker {
             (sym.rl_display_match_list)(matches, num_matches, max_length);
             let _ = (sym.rl_forced_update_display)();
             return;
@@ -441,7 +442,7 @@ pub(super) unsafe extern "C" fn on_display_matches(
 
         let mut picker = PickerState::new_completions(candidates);
         let chosen = with_cooked_tty(sym, || {
-            run_native_picker(&mut picker, None, None, None, |_| {})
+            run_native_picker(&mut picker, None, Some(&cfg.colors), None, |_| {})
         });
 
         if let Some(choice) = chosen {

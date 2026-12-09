@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::{LumenConfig, apply_env_overrides, default_config_path, load_config_file};
+use crate::config::{
+    ColorsConfig, LumenConfig, ThemeMode, apply_env_overrides, default_config_path,
+    default_omarchy_theme_path, load_config_file, parse_omarchy_colors_with_mode,
+};
 use crate::highlight::{CommandKind, HighlightEnv, LsColors};
 use crate::history::HistoryStore;
 use crate::stats::StatsStore;
@@ -58,6 +61,10 @@ pub(super) struct RuntimeState {
     pub(super) config_path: Option<PathBuf>,
     pub(super) config_mtime: Option<SystemTime>,
     pub(super) config_checked_at: Option<Instant>,
+    pub(super) omarchy_theme_path: Option<PathBuf>,
+    pub(super) omarchy_theme_mtime: Option<SystemTime>,
+    pub(super) omarchy_palette: Option<ColorsConfig>,
+    pub(super) omarchy_theme_mode: Option<String>,
     pub(super) last_expanded_prefix: Option<String>,
 }
 
@@ -95,6 +102,7 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
     st.config_checked_at = Some(Instant::now());
     let lumen_config = shell_var(c"LUMEN_CONFIG");
     let xdg_config_home = shell_var(c"XDG_CONFIG_HOME");
+    let xdg_state_home = shell_var(c"XDG_STATE_HOME");
     let home = shell_var(c"HOME");
     let path = default_config_path(
         lumen_config.as_deref(),
@@ -110,6 +118,27 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
         st.config_path = path;
         st.config_mtime = mtime;
     }
+
+    let theme_path = default_omarchy_theme_path(xdg_state_home.as_deref(), home.as_deref());
+    let theme_mtime = theme_path
+        .as_ref()
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    if force || theme_path != st.omarchy_theme_path || theme_mtime != st.omarchy_theme_mtime {
+        let parsed = theme_path
+            .as_deref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| parse_omarchy_colors_with_mode(&raw));
+        if let Some((palette, mode)) = parsed {
+            st.omarchy_palette = Some(palette);
+            st.omarchy_theme_mode = mode;
+        } else {
+            st.omarchy_palette = None;
+            st.omarchy_theme_mode = None;
+        }
+        st.omarchy_theme_path = theme_path;
+        st.omarchy_theme_mtime = theme_mtime;
+    }
 }
 
 pub(super) fn effective_config(st: &RuntimeState) -> LumenConfig {
@@ -117,6 +146,11 @@ pub(super) fn effective_config(st: &RuntimeState) -> LumenConfig {
     apply_env_overrides(&mut cfg, |name| {
         CString::new(name).ok().and_then(|cs| shell_var(&cs))
     });
+    if matches!(cfg.theme, ThemeMode::Auto | ThemeMode::Omarchy)
+        && let Some(ref base) = st.omarchy_palette
+    {
+        cfg.apply_base_palette(base);
+    }
     cfg
 }
 

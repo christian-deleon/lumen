@@ -21,6 +21,42 @@ struct RenderCtx<'a> {
     colors: Option<&'a ColorsConfig>,
 }
 
+impl RenderCtx<'_> {
+    fn accent(&self) -> &str {
+        self.colors
+            .and_then(|c| c.picker_accent.as_deref())
+            .unwrap_or("1;36")
+    }
+
+    fn sel_bg(&self) -> &str {
+        self.colors
+            .and_then(|c| c.picker_selection_bg.as_deref())
+            .unwrap_or("48;5;236")
+    }
+
+    fn border(&self) -> &str {
+        self.colors
+            .and_then(|c| c.picker_border.as_deref())
+            .unwrap_or("38;5;239")
+    }
+
+    fn muted(&self) -> &str {
+        self.colors
+            .and_then(|c| c.picker_muted.as_deref())
+            .unwrap_or("38;5;242")
+    }
+
+    fn preview_fg(&self) -> Option<&str> {
+        self.colors.and_then(|c| c.picker_preview.as_deref())
+    }
+
+    fn scope_dot(&self) -> &str {
+        self.colors
+            .and_then(|c| c.picker_scope_dot.as_deref())
+            .unwrap_or("32")
+    }
+}
+
 /// Format a compact relative age string (e.g. `now`, `4m`, `2h`, `5d`, `3w`, `2mo`).
 pub fn format_relative_age(ts: Option<u64>, now: u64) -> String {
     let Some(t) = ts.filter(|&v| v > 0) else {
@@ -83,13 +119,13 @@ pub fn render_picker_frame(
     let list_rows = height.saturating_sub(2 + preview_rows);
     state.ensure_visible(list_rows);
 
+    let rctx = RenderCtx { width, env, colors };
     let mut out = String::with_capacity(width * height * 2);
     out.push_str("\x1b[?2026h");
 
-    let query_cursor_col = render_header_row(&mut out, state, width);
-    render_hints_row(&mut out, state.source_mode, width);
+    let query_cursor_col = render_header_row(&mut out, state, &rctx);
+    render_hints_row(&mut out, state.source_mode, &rctx);
 
-    let rctx = RenderCtx { width, env, colors };
     let items = state.active_items();
     for row_idx in 0..list_rows {
         out.push_str("\r\n");
@@ -110,7 +146,7 @@ pub fn render_picker_frame(
     }
 
     if !preview_lines.is_empty() {
-        render_preview_strip(&mut out, &preview_lines, width);
+        render_preview_strip(&mut out, &preview_lines, &rctx);
     }
 
     let drawn_rows = 2 + list_rows + preview_rows;
@@ -119,7 +155,8 @@ pub fn render_picker_frame(
     out
 }
 
-fn render_header_row(out: &mut String, state: &PickerState, width: usize) -> usize {
+fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>) -> usize {
+    let width = ctx.width;
     let total = state.active_items().len();
     let matched = state.filtered.len();
     let source_pill = match state.source_mode {
@@ -156,13 +193,13 @@ fn render_header_row(out: &mut String, state: &PickerState, width: usize) -> usi
     let pad = width.saturating_sub(PROMPT_WIDTH + query_w + right_w);
 
     out.push('\r');
-    out.push_str("\x1b[1;36m❯\x1b[0m ");
+    let _ = write!(out, "\x1b[{}m❯\x1b[0m ", ctx.accent());
     out.push_str(&visible_query);
     for _ in 0..pad {
         out.push(' ');
     }
     if right_w < width {
-        let _ = write!(out, "\x1b[38;5;244m{right_plain}\x1b[0m");
+        let _ = write!(out, "\x1b[{}m{right_plain}\x1b[0m", ctx.muted());
     }
     out.push_str("\x1b[K\r\n");
     PROMPT_WIDTH + cursor_offset
@@ -224,7 +261,8 @@ fn visible_query_window(query: &str, cursor_byte: usize, max_cols: usize) -> (St
     (out, cursor_col.min(max_cols))
 }
 
-fn render_hints_row(out: &mut String, source_mode: ItemSource, width: usize) {
+fn render_hints_row(out: &mut String, source_mode: ItemSource, ctx: &RenderCtx<'_>) {
+    let width = ctx.width;
     let hints = match source_mode {
         ItemSource::History => "^S sort  ^D dir  ^T catalog  ^X del  ↵ pick  Esc cancel",
         ItemSource::Catalog => "^T history  ↵ pick  Esc cancel",
@@ -232,7 +270,7 @@ fn render_hints_row(out: &mut String, source_mode: ItemSource, width: usize) {
     };
     let hints_trunc = truncate_plain(hints, width.saturating_sub(2));
     let rem = width.saturating_sub(display_width(&hints_trunc) + 2);
-    out.push_str("\x1b[38;5;239m─ ");
+    let _ = write!(out, "\x1b[{}m─ ", ctx.border());
     out.push_str(&hints_trunc);
     out.push(' ');
     for _ in 0..rem.saturating_sub(1) {
@@ -249,8 +287,13 @@ fn render_list_row(
     is_sel: bool,
     ctx: &RenderCtx<'_>,
 ) {
+    let sel_bg = ctx.sel_bg();
     if is_sel {
-        out.push_str("\x1b[48;5;236m\x1b[1;36m▸ \x1b[0;48;5;236m");
+        let _ = write!(
+            out,
+            "\x1b[{sel_bg}m\x1b[{}m▸ \x1b[0;{sel_bg}m",
+            ctx.accent()
+        );
     } else {
         out.push_str("  ");
     }
@@ -259,9 +302,9 @@ fn render_list_row(
 
     if state.source_mode == ItemSource::History {
         if item.in_current_scope {
-            out.push_str("\x1b[32m●\x1b[0m");
+            let _ = write!(out, "\x1b[{}m●\x1b[0m", ctx.scope_dot());
             if is_sel {
-                out.push_str("\x1b[48;5;236m");
+                let _ = write!(out, "\x1b[{sel_bg}m");
             }
             out.push(' ');
         } else {
@@ -271,9 +314,9 @@ fn render_list_row(
 
         let age = format_relative_age(item.timestamp, state.now);
         let age_col = format!("{age:>4} ");
-        let _ = write!(out, "\x1b[38;5;242m{age_col}\x1b[0m");
+        let _ = write!(out, "\x1b[{}m{age_col}\x1b[0m", ctx.muted());
         if is_sel {
-            out.push_str("\x1b[48;5;236m");
+            let _ = write!(out, "\x1b[{sel_bg}m");
         }
         used_cols += 5;
     }
@@ -289,7 +332,7 @@ fn render_list_row(
         out.push_str(&rendered_cmd);
         let desc_budget = avail.saturating_sub(cmd_w + 2);
         if desc_budget > 3 {
-            out.push_str("  \x1b[38;5;242m");
+            let _ = write!(out, "  \x1b[{}m", ctx.muted());
             out.push_str(&truncate_plain(&item.description, desc_budget));
         }
     } else {
@@ -300,14 +343,22 @@ fn render_list_row(
     out.push_str("\x1b[0m\x1b[K");
 }
 
-fn render_preview_strip(out: &mut String, preview_lines: &[String], width: usize) {
-    out.push_str("\r\n\x1b[38;5;239m");
+fn render_preview_strip(out: &mut String, preview_lines: &[String], ctx: &RenderCtx<'_>) {
+    let width = ctx.width;
+    let _ = write!(out, "\r\n\x1b[{}m", ctx.border());
     for _ in 0..width.saturating_sub(1) {
         out.push('─');
     }
     out.push_str("\x1b[0m\x1b[K");
     for line in preview_lines {
-        let _ = write!(out, "\r\n\x1b[38;5;250m {line}\x1b[0m\x1b[K");
+        match ctx.preview_fg() {
+            Some(fg) => {
+                let _ = write!(out, "\r\n\x1b[{fg}m {line}\x1b[0m\x1b[K");
+            }
+            None => {
+                let _ = write!(out, "\r\n {line}\x1b[K");
+            }
+        }
     }
 }
 
@@ -409,21 +460,22 @@ fn render_styled_command(
             .filter(|s| s.range.start <= byte_idx && byte_idx < s.range.end)
             .and_then(|s| s.style.sgr_with(ctx.colors));
 
+        let sel_bg = ctx.sel_bg();
         if match_positions.contains(&char_idx) {
             if selected {
-                out.push_str("\x1b[1;36;48;5;236m");
+                let _ = write!(out, "\x1b[{};{sel_bg}m", ctx.accent());
             } else {
-                out.push_str("\x1b[1;36m");
+                let _ = write!(out, "\x1b[{}m", ctx.accent());
             }
             out.push(ch);
-            out.push_str(if selected {
-                "\x1b[0;48;5;236m"
+            if selected {
+                let _ = write!(out, "\x1b[0;{sel_bg}m");
             } else {
-                "\x1b[0m"
-            });
+                out.push_str("\x1b[0m");
+            }
         } else if let Some(code) = sgr {
             if selected {
-                let _ = write!(out, "\x1b[0;{code};48;5;236m{ch}\x1b[0;48;5;236m");
+                let _ = write!(out, "\x1b[0;{code};{sel_bg}m{ch}\x1b[0;{sel_bg}m");
             } else {
                 let _ = write!(out, "\x1b[0;{code}m{ch}\x1b[0m");
             }
