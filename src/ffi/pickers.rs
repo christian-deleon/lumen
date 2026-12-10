@@ -429,6 +429,7 @@ fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
     st.history.delete_in_memory(needle);
     st.remove_session_command(needle);
     st.scoped_suggest.remove(needle);
+    st.empty_prompt_prediction = None;
     st.invalidate_history_cache();
     st.stats.remove_line(needle);
     if let Some(ref mut db) = st.db {

@@ -64,6 +64,13 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
     },
     ConfigOption {
         section: Some("features"),
+        key: "predict_next",
+        aliases: &[],
+        default_toml: "true",
+        description: "History-based next-command prediction on empty prompts",
+    },
+    ConfigOption {
+        section: Some("features"),
         key: "fuzzy_suggest",
         aliases: &[],
         default_toml: "true",
