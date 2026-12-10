@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
+use std::ops::Range;
 
 use crate::config::{AliasExpandConfig, LumosConfig};
+use crate::shell::{ArgKind, parse as parse_shell, replace_spans};
 
 /// Result of running Enter-time expansions on a command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,108 +13,6 @@ pub struct ExpandResult {
     pub line: String,
     pub changed: bool,
     pub expanded_alias: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
-    Operator,
-    Word { quoted_or_escaped: bool },
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Token {
-    start: usize,
-    end: usize,
-    kind: TokenKind,
-}
-
-fn tokenize(line: &str) -> Vec<Token> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut tokens = Vec::new();
-
-    while i < len {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if matches!(bytes[i], b';' | b'|' | b'&') {
-            let start = i;
-            if i + 1 < len
-                && ((bytes[i] == b'&' && bytes[i + 1] == b'&')
-                    || (bytes[i] == b'|' && matches!(bytes[i + 1], b'|' | b'&')))
-            {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            tokens.push(Token {
-                start,
-                end: i,
-                kind: TokenKind::Operator,
-            });
-            continue;
-        }
-
-        let start = i;
-        let mut quoted_or_escaped = false;
-        let mut quote: Option<u8> = None;
-        while i < len {
-            let b = bytes[i];
-            match quote {
-                None => {
-                    if b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&') {
-                        break;
-                    }
-                    if b == b'\\' {
-                        quoted_or_escaped = true;
-                        i = (i + 2).min(len);
-                        continue;
-                    }
-                    if b == b'\'' || b == b'"' {
-                        quoted_or_escaped = true;
-                        quote = Some(b);
-                    }
-                    i += 1;
-                }
-                Some(b'\'') => {
-                    if b == b'\'' {
-                        quote = None;
-                    }
-                    i += 1;
-                }
-                Some(_) => {
-                    if b == b'\\' {
-                        i = (i + 2).min(len);
-                        continue;
-                    }
-                    if b == b'"' {
-                        quote = None;
-                    }
-                    i += 1;
-                }
-            }
-        }
-        tokens.push(Token {
-            start,
-            end: i,
-            kind: TokenKind::Word { quoted_or_escaped },
-        });
-    }
-    tokens
-}
-
-fn is_env_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn expandable_alias<'a, S: BuildHasher>(
@@ -165,8 +65,7 @@ pub fn expand_line<S: BuildHasher>(
     aliases: &HashMap<String, String, S>,
     config: &LumosConfig,
 ) -> ExpandResult {
-    let tokens = tokenize(line);
-    if tokens.is_empty() {
+    if line.trim().is_empty() {
         return ExpandResult {
             line: line.to_string(),
             changed: false,
@@ -174,70 +73,48 @@ pub fn expand_line<S: BuildHasher>(
         };
     }
 
-    let mut out = String::with_capacity(line.len() + 32);
-    let mut last_copied = 0usize;
-    let mut cmd_pos = true;
-    let mut after_sudo = false;
-    let mut changed = false;
+    let parsed = parse_shell(line);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut expanded_alias = false;
 
-    for tok in tokens {
-        out.push_str(&line[last_copied..tok.start]);
-        let word = &line[tok.start..tok.end];
-        let mut replacement: Option<String> = None;
-
-        match tok.kind {
-            TokenKind::Operator => {
-                cmd_pos = true;
-                after_sudo = false;
-            }
-            TokenKind::Word {
-                quoted_or_escaped: true,
-            } => {
-                cmd_pos = false;
-                after_sudo = false;
-            }
-            TokenKind::Word {
-                quoted_or_escaped: false,
-            } => {
-                if cmd_pos {
-                    if is_env_assignment(word) {
-                        // Stay in command position for `VAR=val cmd`.
-                    } else if word == "sudo" {
-                        after_sudo = true;
-                    } else if after_sudo && word.starts_with('-') {
-                        // Skip flags like `sudo -E` before the command.
-                    } else {
-                        cmd_pos = false;
-                        after_sudo = false;
-                        if let Some(exp) = expandable_alias(word, aliases, &config.alias_expand) {
-                            replacement = Some(exp.to_string());
-                            expanded_alias = true;
-                        }
-                    }
-                } else if let Some(exp) = config.abbreviations.get(word) {
-                    replacement = Some(exp.clone());
-                } else if config.dot_expand.enabled
-                    && let Some(exp) = expand_dot_path(word)
-                {
-                    replacement = Some(exp);
-                }
-            }
+    for seg in &parsed.segments {
+        if let Some(cmd) = &seg.command
+            && !seg.bypasses_aliases()
+            && let Some(exp) = expandable_alias(&cmd.text, aliases, &config.alias_expand)
+        {
+            edits.push((cmd.range.clone(), exp.to_string()));
+            expanded_alias = true;
         }
 
-        if let Some(rep) = replacement {
-            out.push_str(&rep);
-            changed = true;
-        } else {
-            out.push_str(word);
+        for arg in &seg.args {
+            if !matches!(arg.kind, ArgKind::Plain | ArgKind::RedirectTarget) {
+                continue;
+            }
+            let word = &line[arg.range.clone()];
+            if word.contains(['\'', '"', '\\']) {
+                continue;
+            }
+            if let Some(exp) = config.abbreviations.get(word) {
+                edits.push((arg.range.clone(), exp.clone()));
+            } else if config.dot_expand.enabled
+                && let Some(exp) = expand_dot_path(word)
+            {
+                edits.push((arg.range.clone(), exp));
+            }
         }
-        last_copied = tok.end;
     }
 
-    out.push_str(&line[last_copied..]);
+    if edits.is_empty() {
+        return ExpandResult {
+            line: line.to_string(),
+            changed: false,
+            expanded_alias: false,
+        };
+    }
+
     ExpandResult {
-        line: out,
-        changed,
+        line: replace_spans(line, edits),
+        changed: true,
         expanded_alias,
     }
 }
@@ -253,46 +130,16 @@ pub fn preview_alias_expand<S: BuildHasher>(
         return None;
     }
 
-    let tokens = tokenize(line);
-    let mut cmd_pos = true;
-    let mut after_sudo = false;
-    let mut last_was_expandable: Option<&str> = None;
-
-    for tok in tokens {
-        last_was_expandable = None;
-        let word = &line[tok.start..tok.end];
-        match tok.kind {
-            TokenKind::Operator => {
-                cmd_pos = true;
-                after_sudo = false;
-            }
-            TokenKind::Word {
-                quoted_or_escaped: true,
-            } => {
-                cmd_pos = false;
-                after_sudo = false;
-            }
-            TokenKind::Word {
-                quoted_or_escaped: false,
-            } => {
-                if cmd_pos {
-                    if is_env_assignment(word) {
-                        // Stay in command position.
-                    } else if word == "sudo" {
-                        after_sudo = true;
-                    } else if after_sudo && word.starts_with('-') {
-                        // Stay in command position.
-                    } else {
-                        cmd_pos = false;
-                        after_sudo = false;
-                        last_was_expandable = expandable_alias(word, aliases, config);
-                    }
-                }
-            }
-        }
+    let parsed = parse_shell(line);
+    if parsed.comment_range.is_some() || parsed.unclosed_quote {
+        return None;
     }
-
-    let exp = last_was_expandable?;
+    let seg = parsed.last_segment()?;
+    if !seg.args.is_empty() || seg.bypasses_aliases() {
+        return None;
+    }
+    let cmd = seg.command.as_ref()?;
+    let exp = expandable_alias(&cmd.text, aliases, config)?;
     let sep = if line.ends_with(char::is_whitespace) {
         "→ "
     } else {

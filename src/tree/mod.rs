@@ -178,66 +178,33 @@ pub fn merge_tree_entries(
     discovered
 }
 
-/// Extract the root command, alias resolution, leading prefix (`sudo `), and initial query from `line`.
+/// Extract the root command, alias resolution, leading prefix (`sudo `, env vars), and initial query from `line`.
 pub fn parse_tree_line<S: std::hash::BuildHasher>(
     line: &str,
     aliases: &HashMap<String, String, S>,
 ) -> Option<TreeQuery> {
-    let trimmed_start = line.trim_start();
-    if trimmed_start.is_empty() {
+    if line.trim().is_empty() {
         return None;
     }
 
-    let leading_ws_len = line.len() - trimmed_start.len();
-    let mut leading_prefix = line[..leading_ws_len].to_string();
-    let mut rest = trimmed_start;
-
-    if let Some(after_sudo) = rest.strip_prefix("sudo")
-        && let Some(first_ch) = after_sudo.chars().next()
-        && first_ch.is_ascii_whitespace()
-    {
-        let after_ws = after_sudo.trim_start();
-        let ws_len = after_sudo.len() - after_ws.len();
-        leading_prefix.push_str("sudo");
-        leading_prefix.push_str(&after_sudo[..ws_len]);
-        rest = after_ws;
-    }
-
-    if rest.is_empty() {
-        return None;
-    }
-
-    let (display_cmd, after_cmd) = match rest.find(char::is_whitespace) {
-        Some(idx) => (&rest[..idx], rest[idx..].trim()),
-        None => (rest, ""),
-    };
-
+    let parsed = crate::shell::parse(line);
+    let seg = parsed.segments.first()?;
+    let cmd = seg.command.as_ref()?;
+    let display_cmd = &line[cmd.range.clone()];
     if display_cmd.is_empty() {
         return None;
     }
 
-    // Resolve alias one hop to find the underlying binary and any baked-in subcommand words.
-    let (resolved_cmd, alias_args) = if let Some(val) = aliases.get(display_cmd) {
-        let mut parts = val.split_whitespace();
-        let mut cmd = parts.next().unwrap_or(display_cmd);
-        if cmd == "sudo" {
-            cmd = parts.next().unwrap_or(display_cmd);
-        }
-        let args: Vec<String> = parts
-            .take_while(|p| !p.starts_with('-') && !p.contains('='))
-            .map(ToString::to_string)
-            .collect();
-        (cmd.to_string(), args)
-    } else {
-        (display_cmd.to_string(), Vec::new())
-    };
+    let resolved = crate::shell::resolve_command(seg, aliases)?;
+    let leading_prefix = line[..cmd.range.start].to_string();
+    let initial_query = line[cmd.range.end..].trim().to_string();
 
     Some(TreeQuery {
         leading_prefix,
         display_cmd: display_cmd.to_string(),
-        resolved_cmd,
-        alias_args,
-        initial_query: after_cmd.to_string(),
+        resolved_cmd: resolved.resolved,
+        alias_args: resolved.baked_subcommands,
+        initial_query,
         trailing_space: line.ends_with(char::is_whitespace),
     })
 }

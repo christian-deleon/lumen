@@ -464,7 +464,15 @@ fn compute_display_ghost(
 }
 
 fn first_word_is_live_command(sym: &Symbols, st: &RuntimeState, line: &str) -> bool {
-    let Some(first) = line.split_whitespace().next() else {
+    let parsed = crate::shell::parse(line);
+    let Some(seg) = parsed.last_segment() else {
+        return false;
+    };
+    let first = if let Some(cmd) = &seg.command {
+        cmd.text.as_str()
+    } else if let Some(w) = seg.wrappers.last() {
+        w.name.as_str()
+    } else {
         return false;
     };
     if st.all_commands.contains(first) || st.aliases_map.contains_key(first) {

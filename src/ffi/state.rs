@@ -768,16 +768,21 @@ fn apply_pending_catalog_load(st: &mut RuntimeState) {
 /// Trigger a safe, non-blocking background `--help` probe once per session when the user types
 /// `<cmd> ` for an external `$PATH` binary whose subcommand tree isn't cached yet.
 pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) {
-    let trimmed = line.trim_start();
-    let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+    let parsed = crate::shell::parse(line);
+    let Some(seg) = parsed.last_segment() else {
         return;
     };
-    let first = &trimmed[..ws_idx];
-    let resolved = st
-        .aliases_map
-        .get(first)
-        .and_then(|v| v.split_whitespace().next())
-        .unwrap_or(first);
+    let Some(cmd) = &seg.command else {
+        return;
+    };
+    // Wait until whitespace or arguments follow the command token.
+    if line.len() <= cmd.range.end {
+        return;
+    }
+    let Some(resolved_cmd) = crate::shell::resolve_command(seg, &st.aliases_map) else {
+        return;
+    };
+    let resolved = resolved_cmd.resolved.as_str();
     if resolved.is_empty()
         || !st.path_bins.contains(resolved)
         || st.probed_commands.contains(resolved)

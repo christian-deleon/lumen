@@ -3,7 +3,6 @@
 mod brackets;
 mod lexer;
 mod ls_colors;
-mod scan;
 
 use std::ops::Range;
 

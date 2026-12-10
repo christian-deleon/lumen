@@ -418,61 +418,33 @@ pub fn scope_label(scope: &str) -> &str {
 /// Extract `(command, optional_subcommand, optional_nested_subcommand)` from a command line,
 /// skipping leading env assignments (`FOO=1`) and `sudo` wrappers.
 pub fn extract_cmd_and_subs(line: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
-    let mut tokens = line.split_whitespace().peekable();
-    // Skip leading VAR=val assignments.
-    while let Some(&tok) = tokens.peek() {
-        if is_env_assignment(tok) {
-            tokens.next();
-        } else {
-            break;
-        }
-    }
-    let mut cmd = tokens.next()?;
-    if cmd == "sudo" {
-        // Skip sudo flags like -E, -i, -u root.
-        while let Some(&tok) = tokens.peek() {
-            if tok == "-u" || tok == "-g" {
-                tokens.next();
-                tokens.next();
-            } else if tok.starts_with('-') || is_env_assignment(tok) {
-                tokens.next();
-            } else {
-                break;
-            }
-        }
-        cmd = tokens.next()?;
-    }
-
-    if cmd.is_empty() || is_shell_operator(cmd) {
+    let parsed = crate::shell::parse(line);
+    let seg = parsed.segments.first()?;
+    let cmd_tok = seg.command.as_ref()?;
+    let cmd = &line[cmd_tok.range.clone()];
+    if cmd.is_empty() {
         return None;
     }
 
-    let sub = tokens.next().filter(|t| is_subcommand_token(t));
+    let sub = seg
+        .args
+        .first()
+        .map(|a| &line[a.range.clone()])
+        .filter(|t| is_subcommand_token(t));
     let sub2 = if sub.is_some() {
-        tokens.next().filter(|t| is_subcommand_token(t))
+        seg.args
+            .get(1)
+            .map(|a| &line[a.range.clone()])
+            .filter(|t| is_subcommand_token(t))
     } else {
         None
     };
     Some((cmd, sub, sub2))
 }
 
-fn is_env_assignment(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
-        return false;
-    };
-    !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !name.as_bytes()[0].is_ascii_digit()
-}
-
-fn is_shell_operator(tok: &str) -> bool {
-    matches!(tok, "|" | "||" | "&" | "&&" | ";" | ">" | ">>" | "<" | "2>")
-}
-
 fn is_subcommand_token(tok: &str) -> bool {
     !tok.is_empty()
         && !tok.starts_with('-')
-        && !is_shell_operator(tok)
         && !tok.contains('/')
         && !tok.contains('=')
         && !tok.contains('$')

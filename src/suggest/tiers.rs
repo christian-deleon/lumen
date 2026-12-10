@@ -453,65 +453,19 @@ fn split_path_prefix<'a>(
     }
 }
 
-pub(super) fn resolve_alias_cmd<'a>(cmd: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
-    let Some(val) = aliases.get(cmd) else {
-        return cmd;
-    };
-    let mut parts = val.split_whitespace();
-    let Some(first) = parts.next() else {
-        return cmd;
-    };
-    if first == "sudo" {
-        parts.next().unwrap_or(cmd)
-    } else {
-        first
-    }
+pub(super) fn resolve_alias_cmd(cmd: &str, aliases: &HashMap<String, String>) -> String {
+    crate::shell::resolve_alias_target(cmd, aliases.get(cmd).map(String::as_str)).resolved
 }
 
 /// Slice the buffer after the last unquoted command separator (`;`, `|`, `&&`, `||`).
 pub(super) fn active_segment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut seg_start = 0usize;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            None => match b {
-                b'\\' => i += 1,
-                b'\'' | b'"' => quote = Some(b),
-                b';' => seg_start = i + 1,
-                b'|' => {
-                    if bytes.get(i + 1) == Some(&b'|') {
-                        i += 1;
-                    }
-                    seg_start = i + 1;
-                }
-                b'&' if bytes.get(i + 1) == Some(&b'&') => {
-                    i += 1;
-                    seg_start = i + 1;
-                }
-                _ => {}
-            },
-            Some(b'\'') => {
-                if b == b'\'' {
-                    quote = None;
-                }
-            }
-            Some(_) => match b {
-                b'\\' => i += 1,
-                b'"' => quote = None,
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-
-    if quote.is_some() {
+    let parsed = crate::shell::parse(line);
+    if parsed.unclosed_quote || parsed.comment_range.is_some() {
         return "";
     }
-    line[seg_start..].trim_start()
+    parsed
+        .last_segment()
+        .map_or("", |seg| seg.raw(line).trim_start())
 }
 
 pub(super) fn classify_position(segment: &str) -> CursorRole<'_> {
@@ -519,55 +473,36 @@ pub(super) fn classify_position(segment: &str) -> CursorRole<'_> {
         return CursorRole::None;
     }
 
-    let tokens: Vec<&str> = segment.split_whitespace().collect();
-    if tokens.is_empty() {
+    let parsed = crate::shell::parse(segment);
+    let Some(seg) = parsed.last_segment() else {
         return CursorRole::None;
-    }
-
-    let mut idx = 0usize;
-    while idx + 1 < tokens.len() && is_env_assignment(tokens[idx]) {
-        idx += 1;
-    }
-    if idx + 1 < tokens.len() && tokens[idx] == "sudo" {
-        idx += 1;
-        while idx + 1 < tokens.len()
-            && (tokens[idx].starts_with('-') || is_env_assignment(tokens[idx]))
-        {
-            idx += 1;
-        }
-    }
-
-    let rest = &tokens[idx..];
-    match rest.len() {
-        0 => CursorRole::None,
-        1 => {
-            if is_env_assignment(rest[0]) {
-                CursorRole::None
-            } else {
-                CursorRole::Command(rest[0])
-            }
-        }
-        2 => CursorRole::Subcommand {
-            cmd: rest[0],
-            sub_prefix: rest[1],
-        },
-        3 => CursorRole::NestedSubcommand {
-            cmd: rest[0],
-            sub: rest[1],
-            sub2_prefix: rest[2],
-        },
-        _ => CursorRole::Argument {
-            cmd: rest[0],
-            arg_prefix: rest[rest.len() - 1],
-        },
-    }
-}
-
-fn is_env_assignment(tok: &str) -> bool {
-    let Some((name, _)) = tok.split_once('=') else {
-        return false;
     };
-    !name.is_empty()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        && !name.as_bytes()[0].is_ascii_digit()
+
+    let Some(cmd_tok) = &seg.command else {
+        if let Some(w) = seg.wrappers.last()
+            && w.args.is_empty()
+            && w.range.end == segment.len()
+        {
+            return CursorRole::Command(&segment[w.range.clone()]);
+        }
+        return CursorRole::None;
+    };
+
+    let cmd = &segment[cmd_tok.range.clone()];
+    match seg.args.as_slice() {
+        [] => CursorRole::Command(cmd),
+        [sub] => CursorRole::Subcommand {
+            cmd,
+            sub_prefix: &segment[sub.range.clone()],
+        },
+        [sub, sub2] => CursorRole::NestedSubcommand {
+            cmd,
+            sub: &segment[sub.range.clone()],
+            sub2_prefix: &segment[sub2.range.clone()],
+        },
+        [.., last] => CursorRole::Argument {
+            cmd,
+            arg_prefix: &segment[last.range.clone()],
+        },
+    }
 }
