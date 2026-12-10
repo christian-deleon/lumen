@@ -61,7 +61,7 @@ prefer_session = true
 ignore = []
 
 [suggest]
-failure_ranking = true
+failure_ranking = true     # demote frequently failing commands in suggestions and Ctrl+R
 gate_destructive = true
 destructive_min_chars = 2
 destructive_extra = []

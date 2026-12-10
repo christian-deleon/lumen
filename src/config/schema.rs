@@ -200,7 +200,7 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         key: "failure_ranking",
         aliases: &[],
         default_toml: "true",
-        description: "Penalize commands with high historical non-zero exit rates",
+        description: "Penalize commands with high historical non-zero exit rates in suggestions and Ctrl+R",
     },
     ConfigOption {
         section: Some("suggest"),
