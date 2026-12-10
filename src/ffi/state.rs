@@ -88,6 +88,8 @@ impl ScopedSuggestCache {
         crate::suggest::SuggestScopeStats {
             git_repo: (!self.git_repo.is_empty()).then_some(&self.git_repo),
             directory: (!self.directory.is_empty()).then_some(&self.directory),
+            git_repo_outcomes: None,
+            directory_outcomes: None,
         }
     }
 }

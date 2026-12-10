@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
+use crate::config::SuggestConfig;
 use crate::render::has_terminal_control_chars;
 use crate::stats::{StatEntry, extract_cmd_and_subs};
 
@@ -47,6 +48,8 @@ pub struct PredictContext<'a> {
     pub now: u64,
     pub samples: &'a TransitionSamples,
     pub scope_stats: Option<SuggestScopeStats<'a>>,
+    pub aliases: Option<&'a HashMap<String, String>>,
+    pub suggest_cfg: Option<&'a SuggestConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,22 @@ pub fn predict_next_command(ctx: &PredictContext<'_>) -> Option<String> {
     let bucket = classify_exit_code(ctx.prev_exit_code)?;
     let prev_head = command_head(prev_cmd);
     let prev_base = base_command(prev_cmd);
+    let default_cfg = SuggestConfig::default();
+    let suggest_cfg = ctx.suggest_cfg.unwrap_or(&default_cfg);
+    let empty_aliases = HashMap::new();
+    let aliases = ctx.aliases.unwrap_or(&empty_aliases);
+
+    let is_allowed_next = |next_cmd: &str| {
+        !suggest_cfg.gate_destructive
+            || crate::safety::classify_command(next_cmd, aliases, suggest_cfg).is_none()
+    };
+    let next_exit_weight = |s: &TransitionSample| {
+        if suggest_cfg.failure_ranking && s.next_exit_code.is_some_and(|c| (1..=127).contains(&c)) {
+            0.25
+        } else {
+            1.0
+        }
+    };
 
     // Tier 1: local repo / directory transitions.
     if ctx.git_root.is_some() || ctx.cwd.is_some() {
@@ -81,7 +100,7 @@ pub fn predict_next_command(ctx: &PredictContext<'_>) -> Option<String> {
             .samples
             .local
             .iter()
-            .filter(|s| is_valid_sample(s, bucket, ctx.cwd))
+            .filter(|s| is_valid_sample(s, bucket, ctx.cwd) && is_allowed_next(&s.next_cmd))
             .filter_map(|s| {
                 let scope_boost = if let Some(root) = ctx.git_root {
                     if s.next_git_root.as_deref() != Some(root) {
@@ -102,7 +121,7 @@ pub fn predict_next_command(ctx: &PredictContext<'_>) -> Option<String> {
                     last_seen: s.next_timestamp,
                 }
                 .frecency(ctx.now);
-                Some((s, recency * scope_boost))
+                Some((s, recency * scope_boost * next_exit_weight(s)))
             })
             .collect();
 
@@ -116,7 +135,7 @@ pub fn predict_next_command(ctx: &PredictContext<'_>) -> Option<String> {
         .samples
         .global
         .iter()
-        .filter(|s| is_valid_sample(s, bucket, ctx.cwd))
+        .filter(|s| is_valid_sample(s, bucket, ctx.cwd) && is_allowed_next(&s.next_cmd))
         .filter(|s| is_globally_safe(&s.next_cmd, prev_base, ctx.scope_stats))
         .map(|s| {
             let recency = StatEntry {
@@ -124,7 +143,7 @@ pub fn predict_next_command(ctx: &PredictContext<'_>) -> Option<String> {
                 last_seen: s.next_timestamp,
             }
             .frecency(ctx.now);
-            (s, recency)
+            (s, recency * next_exit_weight(s))
         })
         .collect();
 
@@ -497,6 +516,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(pred.as_deref(), Some("git commit"));
     }
@@ -558,6 +579,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(after_pass.as_deref(), Some("git status"));
 
@@ -569,6 +592,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(after_fail.as_deref(), Some("cargo nextest run"));
     }
@@ -631,6 +656,8 @@ mod tests {
                 now,
                 samples: &samples,
                 scope_stats: None,
+                aliases: None,
+                suggest_cfg: None,
             });
             assert_eq!(pred, None, "exit code {exit_code} must not predict");
         }
@@ -683,6 +710,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(pred.as_deref(), Some("git commit -m "));
     }
@@ -734,6 +763,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(pred, None);
     }
@@ -778,6 +809,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(pred.as_deref(), Some("just install-local"));
 
@@ -815,6 +848,8 @@ mod tests {
             now,
             samples: &stale_samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(stale_pred, None);
     }
@@ -887,6 +922,8 @@ mod tests {
                 now,
                 samples: &close_race,
                 scope_stats: None,
+                aliases: None,
+                suggest_cfg: None,
             }),
             None
         );
@@ -914,6 +951,8 @@ mod tests {
                 now,
                 samples: &one_off,
                 scope_stats: None,
+                aliases: None,
+                suggest_cfg: None,
             }),
             None
         );
@@ -999,7 +1038,11 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&go_repo_stats),
                 directory: None,
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(blocked, None);
 
@@ -1014,7 +1057,11 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&go_repo_stats),
                 directory: None,
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(same_tool.as_deref(), Some("git commit"));
 
@@ -1036,7 +1083,11 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&rust_repo_stats),
                 directory: None,
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(allowed_known.as_deref(), Some("cargo test"));
     }
@@ -1091,6 +1142,8 @@ mod tests {
             now,
             samples: &samples,
             scope_stats: None,
+            aliases: None,
+            suggest_cfg: None,
         });
         assert_eq!(pred.as_deref(), Some("npm test"));
 
@@ -1129,6 +1182,8 @@ mod tests {
                 now,
                 samples: &cd_samples,
                 scope_stats: None,
+                aliases: None,
+                suggest_cfg: None,
             }),
             None
         );
@@ -1169,6 +1224,8 @@ mod tests {
                 now: base_ts + next_off,
                 samples: &prior,
                 scope_stats: None,
+                aliases: None,
+                suggest_cfg: None,
             });
             if let Some(ref p) = pred {
                 predictions += 1;
@@ -1197,5 +1254,173 @@ mod tests {
             "expected >= 4 predictions across cycles 3-4, got {predictions}"
         );
         assert_eq!(hits, predictions, "every emitted prediction should match");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn predict_next_command_blocks_destructive_predictions_and_demotes_failing_followups() {
+        let now = 1_700_000_000;
+        let cfg = SuggestConfig::default();
+
+        // 1. Repeated destructive transitions must never be predicted on an empty prompt.
+        let destructive_samples = TransitionSamples {
+            local: vec![
+                sample(
+                    "cargo build",
+                    Some(0),
+                    now - 200,
+                    Some(500),
+                    "rm -rf target",
+                    now - 190,
+                    "/repos/app",
+                    Some("/repos/app"),
+                ),
+                sample(
+                    "cargo build",
+                    Some(0),
+                    now - 100,
+                    Some(500),
+                    "rm -rf target",
+                    now - 90,
+                    "/repos/app",
+                    Some("/repos/app"),
+                ),
+            ],
+            global: Vec::new(),
+        };
+        assert_eq!(
+            predict_next_command(&PredictContext {
+                prev_cmd: "cargo build",
+                prev_exit_code: 0,
+                cwd: Some("/repos/app"),
+                git_root: Some("/repos/app"),
+                now,
+                samples: &destructive_samples,
+                scope_stats: None,
+                aliases: None,
+                suggest_cfg: Some(&cfg),
+            }),
+            None
+        );
+
+        // 2. Competing failing vs working follow-ups: 3 failing `just broken` must not beat
+        //    2 passing `just check`.
+        let mut s_fail1 = sample(
+            "git pull",
+            Some(0),
+            now - 300,
+            Some(100),
+            "just broken",
+            now - 295,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        s_fail1.next_exit_code = Some(1);
+        let mut s_fail2 = sample(
+            "git pull",
+            Some(0),
+            now - 200,
+            Some(100),
+            "just broken",
+            now - 195,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        s_fail2.next_exit_code = Some(1);
+        let mut s_fail3 = sample(
+            "git pull",
+            Some(0),
+            now - 50,
+            Some(100),
+            "just broken",
+            now - 45,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        s_fail3.next_exit_code = Some(1);
+
+        let s_ok1 = sample(
+            "git pull",
+            Some(0),
+            now - 400,
+            Some(100),
+            "just check",
+            now - 395,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        let s_ok2 = sample(
+            "git pull",
+            Some(0),
+            now - 150,
+            Some(100),
+            "just check",
+            now - 145,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+
+        let competing = TransitionSamples {
+            local: vec![s_ok1, s_fail1, s_fail2, s_ok2, s_fail3],
+            global: Vec::new(),
+        };
+        assert_ne!(
+            predict_next_command(&PredictContext {
+                prev_cmd: "git pull",
+                prev_exit_code: 0,
+                cwd: Some("/repos/app"),
+                git_root: Some("/repos/app"),
+                now,
+                samples: &competing,
+                scope_stats: None,
+                aliases: None,
+                suggest_cfg: Some(&cfg),
+            })
+            .as_deref(),
+            Some("just broken")
+        );
+
+        // 3. Sole repeated TDD re-run still predicts even when the follow-up failed.
+        let mut tdd1 = sample(
+            "cargo nextest run",
+            Some(1),
+            now - 200,
+            Some(100),
+            "cargo nextest run",
+            now - 180,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        tdd1.next_exit_code = Some(1);
+        let mut tdd2 = sample(
+            "cargo nextest run",
+            Some(1),
+            now - 100,
+            Some(100),
+            "cargo nextest run",
+            now - 80,
+            "/repos/app",
+            Some("/repos/app"),
+        );
+        tdd2.next_exit_code = Some(1);
+        let tdd_samples = TransitionSamples {
+            local: vec![tdd1, tdd2],
+            global: Vec::new(),
+        };
+        assert_eq!(
+            predict_next_command(&PredictContext {
+                prev_cmd: "cargo nextest run",
+                prev_exit_code: 1,
+                cwd: Some("/repos/app"),
+                git_root: Some("/repos/app"),
+                now,
+                samples: &tdd_samples,
+                scope_stats: None,
+                aliases: None,
+                suggest_cfg: Some(&cfg),
+            })
+            .as_deref(),
+            Some("cargo nextest run")
+        );
     }
 }

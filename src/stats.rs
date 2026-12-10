@@ -221,6 +221,10 @@ impl StatsStore {
         self.lines.get(line).map(|e| (e.frecency(now), e.last_seen))
     }
 
+    pub fn line_entry(&self, line: &str) -> Option<StatEntry> {
+        self.lines.get(line).copied()
+    }
+
     pub fn record_outcome(&mut self, raw_line: &str, exit_code: Option<i32>) {
         let trimmed = raw_line.trim_end();
         if trimmed.is_empty() {

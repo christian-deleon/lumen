@@ -9,7 +9,8 @@ mod tiers;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::stats::{StatEntry, StatsStore};
+use crate::config::SuggestConfig;
+use crate::stats::{OutcomeStats, StatEntry, StatsStore};
 use crate::tree::TreeIndex;
 
 pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
@@ -26,6 +27,8 @@ use tiers::{
 pub struct SuggestScopeStats<'a> {
     pub git_repo: Option<&'a HashMap<String, StatEntry>>,
     pub directory: Option<&'a HashMap<String, StatEntry>>,
+    pub git_repo_outcomes: Option<&'a HashMap<String, OutcomeStats>>,
+    pub directory_outcomes: Option<&'a HashMap<String, OutcomeStats>>,
 }
 
 /// Inputs needed to compute the best inline ghost suggestion for the current buffer.
@@ -34,6 +37,7 @@ pub struct SuggestContext<'a> {
     pub cursor_byte: usize,
     pub history: &'a [&'a str],
     pub stats: Option<&'a StatsStore>,
+    pub outcomes: Option<&'a HashMap<String, OutcomeStats>>,
     pub trees: Option<&'a TreeIndex>,
     pub now: u64,
     pub commands: &'a HashSet<String>,
@@ -41,6 +45,67 @@ pub struct SuggestContext<'a> {
     pub cwd: Option<&'a Path>,
     pub home: Option<&'a str>,
     pub scope_stats: Option<SuggestScopeStats<'a>>,
+    pub suggest_cfg: Option<&'a SuggestConfig>,
+}
+
+pub(super) fn adjusted_frecency(
+    stat: StatEntry,
+    outcome: Option<OutcomeStats>,
+    now: u64,
+    failure_ranking: bool,
+) -> f64 {
+    if !failure_ranking {
+        return stat.frecency(now);
+    }
+    let Some(out) = outcome else {
+        return stat.frecency(now);
+    };
+    if out.failures == 0 {
+        return stat.frecency(now);
+    }
+    let recency_weight = StatEntry {
+        count: 1,
+        last_seen: stat.last_seen,
+    }
+    .frecency(now);
+    #[allow(clippy::cast_precision_loss)]
+    let effective_count = (out.good_runs() as f64) + 0.25 * (out.failures as f64);
+    #[allow(clippy::cast_precision_loss)]
+    let reliability =
+        (out.successes as f64 + 1.0) / (out.successes as f64 + out.failures as f64 + 1.0);
+    effective_count * recency_weight * reliability
+}
+
+pub(super) fn is_majority_failing(outcome: Option<OutcomeStats>) -> bool {
+    outcome.is_some_and(|o| o.failures > o.good_runs())
+}
+
+pub(super) fn passes_destructive_history_gate(
+    candidate: &str,
+    typed: &str,
+    outcome: Option<OutcomeStats>,
+    fallback_count: u64,
+    aliases: &HashMap<String, String>,
+    cfg: &SuggestConfig,
+) -> bool {
+    if !cfg.gate_destructive {
+        return true;
+    }
+    let Some(level) = crate::safety::classify_command(candidate, aliases, cfg) else {
+        return true;
+    };
+    if !crate::safety::allows_destructive_prefix(typed, candidate, aliases, cfg) {
+        return false;
+    }
+    let (good_runs, failures) = match outcome {
+        Some(out) if out.total > 0 => (out.good_runs(), out.failures),
+        _ => (fallback_count, 0),
+    };
+    let min_good = match level {
+        crate::safety::DestructiveLevel::Destroy => 2,
+        crate::safety::DestructiveLevel::Mutate => 1,
+    };
+    good_runs >= min_good && failures <= good_runs
 }
 
 /// Compute the ghost suffix for `ctx.line` using a 4-tier fallback:
@@ -52,14 +117,19 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
     if ctx.line.is_empty() || ctx.cursor_byte != ctx.line.len() {
         return None;
     }
+    let default_cfg = SuggestConfig::default();
+    let suggest_cfg = ctx.suggest_cfg.unwrap_or(&default_cfg);
+    let effective_outcomes = ctx.outcomes.or_else(|| ctx.stats.map(StatsStore::outcomes));
 
     if let Some(suffix) = match_history_frecency(
         ctx.line,
         ctx.history,
         ctx.stats,
+        effective_outcomes,
         ctx.aliases,
         ctx.scope_stats,
         ctx.now,
+        suggest_cfg,
     ) {
         return Some(suffix);
     }
@@ -69,12 +139,22 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         return None;
     }
 
+    let segment_is_destructive = suggest_cfg.gate_destructive
+        && crate::safety::classify_command(segment, ctx.aliases, suggest_cfg).is_some();
+    let path_allowed = |prefix: &str| {
+        !segment_is_destructive || prefix.chars().count() >= suggest_cfg.destructive_min_chars
+    };
+
     match classify_position(segment) {
         CursorRole::Command(prefix) => {
-            if let Some(suffix) = match_command(prefix, ctx.commands, ctx.stats, ctx.now) {
+            if let Some(suffix) =
+                match_command(prefix, ctx.commands, ctx.stats, ctx.now, suggest_cfg)
+            {
                 return Some(suffix);
             }
-            if prefix.contains('/') || prefix.starts_with('.') || prefix.starts_with('~') {
+            if (prefix.contains('/') || prefix.starts_with('.') || prefix.starts_with('~'))
+                && path_allowed(prefix)
+            {
                 return match_path(prefix, false, ctx.cwd, ctx.home);
             }
             None
@@ -83,12 +163,18 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
             if !sub_prefix.starts_with('-') && !sub_prefix.contains('/') {
                 let resolved = resolve_alias_cmd(cmd, ctx.aliases);
                 if let Some(suffix) = match_subcommand(
-                    &resolved, sub_prefix, ctx.trees, ctx.stats, ctx.now, ctx.cwd,
+                    &resolved,
+                    sub_prefix,
+                    ctx.trees,
+                    ctx.stats,
+                    ctx.now,
+                    ctx.cwd,
+                    suggest_cfg,
                 ) {
                     return Some(suffix);
                 }
             }
-            if !sub_prefix.starts_with('-') {
+            if !sub_prefix.starts_with('-') && path_allowed(sub_prefix) {
                 let dirs_only = cmd == "cd" || cmd == "pushd";
                 return match_path(sub_prefix, dirs_only, ctx.cwd, ctx.home);
             }
@@ -108,18 +194,19 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
                     ctx.trees,
                     ctx.stats,
                     ctx.now,
+                    suggest_cfg,
                 ) {
                     return Some(suffix);
                 }
             }
-            if !sub2_prefix.starts_with('-') {
+            if !sub2_prefix.starts_with('-') && path_allowed(sub2_prefix) {
                 let dirs_only = cmd == "cd" || cmd == "pushd";
                 return match_path(sub2_prefix, dirs_only, ctx.cwd, ctx.home);
             }
             None
         }
         CursorRole::Argument { cmd, arg_prefix } => {
-            if arg_prefix.starts_with('-') {
+            if arg_prefix.starts_with('-') || !path_allowed(arg_prefix) {
                 return None;
             }
             let dirs_only = cmd == "cd" || cmd == "pushd";
@@ -270,6 +357,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -289,6 +378,8 @@ mod tests {
             history: &[],
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -304,6 +395,8 @@ mod tests {
             history: &[],
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -333,6 +426,8 @@ mod tests {
             history: &history,
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -363,6 +458,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: Some(&trees),
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -378,6 +475,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: Some(&trees),
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -389,7 +488,7 @@ mod tests {
 
         let mut stats = StatsStore::new();
         for _ in 0..5 {
-            stats.record("kubectl delete pod foo", now - 60);
+            stats.record("kubectl describe pod foo", now - 60);
         }
         let ctx_freq = SuggestContext {
             line: "k d",
@@ -397,6 +496,8 @@ mod tests {
             history: &[],
             stats: Some(&stats),
             trees: Some(&trees),
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -404,7 +505,7 @@ mod tests {
             home: None,
             scope_stats: None,
         };
-        assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete pod foo"));
+        assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("escribe pod foo"));
 
         let ctx_flux = SuggestContext {
             line: "flux resume kus",
@@ -412,6 +513,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: Some(&trees),
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -427,6 +530,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: Some(&trees),
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -454,6 +559,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -469,6 +576,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -484,6 +593,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -520,6 +631,8 @@ mod tests {
             history,
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,
@@ -542,6 +655,8 @@ mod tests {
             history,
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,
@@ -571,6 +686,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,
@@ -586,6 +703,8 @@ mod tests {
             history: &[],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now: 1_000,
             commands: &commands,
             aliases: &aliases,
@@ -638,6 +757,8 @@ mod tests {
             history: &history,
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -646,6 +767,8 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&git_repo),
                 directory: Some(&directory),
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
         };
         assert_eq!(suggest_ghost(&ctx_repo).as_deref(), Some("repo-app"));
@@ -657,6 +780,8 @@ mod tests {
             history: &history,
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -665,6 +790,8 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: None,
                 directory: Some(&directory),
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
         };
         assert_eq!(suggest_ghost(&ctx_dir).as_deref(), Some("dir-only"));
@@ -676,6 +803,8 @@ mod tests {
             history: &history,
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -684,6 +813,8 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&git_repo),
                 directory: Some(&directory),
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
         };
         assert_eq!(suggest_ghost(&ctx_global).as_deref(), Some("obal-app"));
@@ -722,6 +853,8 @@ mod tests {
             history: &["kubectl get pods -n prod"],
             stats: Some(&stats),
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -730,6 +863,8 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&git_repo),
                 directory: None,
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
         };
         assert_eq!(suggest_ghost(&ctx_frec).as_deref(), Some("staging"));
@@ -741,6 +876,8 @@ mod tests {
             history: &["kubectl get pods -n prod"],
             stats: None,
             trees: None,
+            outcomes: None,
+            suggest_cfg: None,
             now,
             commands: &commands,
             aliases: &aliases,
@@ -749,8 +886,462 @@ mod tests {
             scope_stats: Some(SuggestScopeStats {
                 git_repo: Some(&git_repo),
                 directory: None,
+                git_repo_outcomes: None,
+                directory_outcomes: None,
             }),
         };
         assert_eq!(suggest_ghost(&ctx_recency).as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn suggest_ghost_prefers_working_command_over_recent_repeated_failures() {
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["cargo"]);
+        let aliases = HashMap::new();
+        let cfg = SuggestConfig::default();
+
+        let mut stats = StatsStore::new();
+        stats.record("cargo test -- --nocapture", now - 300);
+        stats.record_outcome("cargo test -- --nocapture", Some(0));
+        for i in 0..5 {
+            stats.record("cargo test --bad-flag", now - 10 + i);
+            stats.record_outcome("cargo test --bad-flag", Some(1));
+        }
+
+        // Global frecency mode: working command beats 5 recent failures.
+        let ctx_global = SuggestContext {
+            line: "cargo test --",
+            cursor_byte: "cargo test --".len(),
+            history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
+            stats: Some(&stats),
+            outcomes: Some(stats.outcomes()),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_global).as_deref(), Some(" --nocapture"));
+
+        // Scoped git_repo mode: working command beats 5 recent failures in the same repo.
+        let git_repo = HashMap::from([
+            (
+                "cargo test -- --nocapture".to_string(),
+                StatEntry {
+                    count: 1,
+                    last_seen: now - 300,
+                },
+            ),
+            (
+                "cargo test --bad-flag".to_string(),
+                StatEntry {
+                    count: 5,
+                    last_seen: now - 5,
+                },
+            ),
+        ]);
+        let git_repo_outcomes = HashMap::from([
+            (
+                "cargo test -- --nocapture".to_string(),
+                OutcomeStats {
+                    total: 1,
+                    successes: 1,
+                    failures: 0,
+                },
+            ),
+            (
+                "cargo test --bad-flag".to_string(),
+                OutcomeStats {
+                    total: 5,
+                    successes: 0,
+                    failures: 5,
+                },
+            ),
+        ]);
+        let ctx_scoped = SuggestContext {
+            line: "cargo test --",
+            cursor_byte: "cargo test --".len(),
+            history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
+            stats: Some(&stats),
+            outcomes: Some(stats.outcomes()),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: Some(&git_repo),
+                directory: None,
+                git_repo_outcomes: Some(&git_repo_outcomes),
+                directory_outcomes: None,
+            }),
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_scoped).as_deref(), Some(" --nocapture"));
+
+        // Recency-only mode (`stats: None`, `LUMOS_FRECENCY=0`): working command still beats
+        // majority-failing recent command.
+        let ctx_recency = SuggestContext {
+            line: "cargo test --",
+            cursor_byte: "cargo test --".len(),
+            history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
+            stats: None,
+            outcomes: Some(stats.outcomes()),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_recency).as_deref(), Some(" --nocapture"));
+    }
+
+    #[test]
+    fn suggest_ghost_keeps_sole_failing_match_and_does_not_penalize_sigint_130() {
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["cargo", "kubectl"]);
+        let aliases = HashMap::new();
+        let cfg = SuggestConfig::default();
+
+        // Sole failing match (red TDD loop) is retained.
+        let mut stats = StatsStore::new();
+        for i in 0..4 {
+            stats.record("cargo nextest run new_filter", now - 20 + i);
+            stats.record_outcome("cargo nextest run new_filter", Some(1));
+        }
+        let ctx_tdd = SuggestContext {
+            line: "cargo nextest run new_",
+            cursor_byte: "cargo nextest run new_".len(),
+            history: &["cargo nextest run new_filter"],
+            stats: Some(&stats),
+            outcomes: Some(stats.outcomes()),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_tdd).as_deref(), Some("filter"));
+
+        // Repeated Ctrl+C (130) exits do NOT penalize interactive followers.
+        stats.record("kubectl logs deploy/other", now - 600);
+        stats.record_outcome("kubectl logs deploy/other", Some(0));
+        for i in 0..5 {
+            stats.record("kubectl logs -f deploy/api", now - 30 + i);
+            stats.record_outcome("kubectl logs -f deploy/api", Some(130));
+        }
+        let ctx_sigint = SuggestContext {
+            line: "kubectl logs ",
+            cursor_byte: "kubectl logs ".len(),
+            history: &["kubectl logs deploy/other", "kubectl logs -f deploy/api"],
+            stats: Some(&stats),
+            outcomes: Some(stats.outcomes()),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_sigint).as_deref(), Some("-f deploy/api"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn suggest_ghost_enforces_split_thresholds_and_target_prefix_for_destructive_commands() {
+        let now = 1_700_000_000;
+        let dir = tempdir().expect("tempdir");
+        fs::write(dir.path().join("foo.txt"), "").expect("write foo.txt");
+
+        let commands = cmd_set(&["rm", "cp", "mv", "make", "git", "kubectl"]);
+        let aliases = HashMap::from([("k".to_string(), "kubectl".to_string())]);
+        let trees =
+            TreeIndex::from_command_paths(["kubectl delete", "kubectl describe", "kubectl get"]);
+        let cfg = SuggestConfig::default();
+
+        // 1. Destroy (`rm -rf target/debug`): blocked after 1 good run even with target prefix.
+        let mut stats_one = StatsStore::new();
+        stats_one.record("rm -rf target/debug", now - 10);
+        stats_one.record_outcome("rm -rf target/debug", Some(0));
+        let ctx_one = SuggestContext {
+            line: "rm -rf ta",
+            cursor_byte: "rm -rf ta".len(),
+            history: &["rm -rf target/debug"],
+            stats: Some(&stats_one),
+            outcomes: Some(stats_one.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_one), None);
+
+        // After 2 good runs: blocked on short/flag-only prefixes, allowed on `rm -rf ta`.
+        let mut stats_two = stats_one.clone();
+        stats_two.record("rm -rf target/debug", now - 5);
+        stats_two.record_outcome("rm -rf target/debug", Some(0));
+        for blocked in ["r", "rm", "rm ", "rm -rf "] {
+            let ctx = SuggestContext {
+                line: blocked,
+                cursor_byte: blocked.len(),
+                history: &["rm -rf target/debug"],
+                stats: Some(&stats_two),
+                outcomes: Some(stats_two.outcomes()),
+                trees: Some(&trees),
+                now,
+                commands: &commands,
+                aliases: &aliases,
+                cwd: Some(dir.path()),
+                home: None,
+                scope_stats: None,
+                suggest_cfg: Some(&cfg),
+            };
+            assert_eq!(
+                suggest_ghost(&ctx),
+                None,
+                "expected None for `{blocked}` against rm -rf target/debug"
+            );
+        }
+        let ctx_allowed = SuggestContext {
+            line: "rm -rf ta",
+            cursor_byte: "rm -rf ta".len(),
+            history: &["rm -rf target/debug"],
+            stats: Some(&stats_two),
+            outcomes: Some(stats_two.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_allowed).as_deref(), Some("rget/debug"));
+
+        // Destroy with failures > good_runs is blocked even with target prefix.
+        let mut stats_bad_rm = stats_two.clone();
+        for i in 0..3 {
+            stats_bad_rm.record("rm -rf target/debug", now - 3 + i);
+            stats_bad_rm.record_outcome("rm -rf target/debug", Some(1));
+        }
+        let ctx_bad_rm = SuggestContext {
+            line: "rm -rf ta",
+            cursor_byte: "rm -rf ta".len(),
+            history: &["rm -rf target/debug"],
+            stats: Some(&stats_bad_rm),
+            outcomes: Some(stats_bad_rm.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_bad_rm), None);
+
+        // 2. Mutate (`cp .env.example .env`): allowed after 1 good run once target prefix >= 2.
+        let mut stats_cp = StatsStore::new();
+        stats_cp.record("cp .env.example .env", now - 10);
+        stats_cp.record_outcome("cp .env.example .env", Some(0));
+        for blocked in ["c", "cp", "cp "] {
+            let ctx = SuggestContext {
+                line: blocked,
+                cursor_byte: blocked.len(),
+                history: &["cp .env.example .env"],
+                stats: Some(&stats_cp),
+                outcomes: Some(stats_cp.outcomes()),
+                trees: Some(&trees),
+                now,
+                commands: &commands,
+                aliases: &aliases,
+                cwd: Some(dir.path()),
+                home: None,
+                scope_stats: None,
+                suggest_cfg: Some(&cfg),
+            };
+            assert_eq!(suggest_ghost(&ctx), None, "expected None for `{blocked}`");
+        }
+        let ctx_cp_ok = SuggestContext {
+            line: "cp .e",
+            cursor_byte: "cp .e".len(),
+            history: &["cp .env.example .env"],
+            stats: Some(&stats_cp),
+            outcomes: Some(stats_cp.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(
+            suggest_ghost(&ctx_cp_ok).as_deref(),
+            Some("nv.example .env")
+        );
+
+        // Mutate fails gate if its only run failed.
+        let mut stats_cp_fail = StatsStore::new();
+        stats_cp_fail.record("cp .env.example .env", now - 10);
+        stats_cp_fail.record_outcome("cp .env.example .env", Some(1));
+        let ctx_cp_fail = SuggestContext {
+            line: "cp .e",
+            cursor_byte: "cp .e".len(),
+            history: &["cp .env.example .env"],
+            stats: Some(&stats_cp_fail),
+            outcomes: Some(stats_cp_fail.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_cp_fail), None);
+
+        // 3. Chains, VCS force-push, kubectl alias subcommand, and Tier 4 local path gating.
+        let mut stats_misc = StatsStore::new();
+        for _ in 0..3 {
+            stats_misc.record("make build && rm -rf dist", now - 20);
+            stats_misc.record_outcome("make build && rm -rf dist", Some(0));
+            stats_misc.record("git push -f origin main", now - 10);
+            stats_misc.record_outcome("git push -f origin main", Some(0));
+            stats_misc.record("kubectl delete pod foo", now - 10);
+            stats_misc.record_outcome("kubectl delete pod foo", Some(0));
+        }
+        stats_misc.record("git push -u origin main", now - 100);
+        stats_misc.record_outcome("git push -u origin main", Some(0));
+
+        let ctx_chain = SuggestContext {
+            line: "make build",
+            cursor_byte: "make build".len(),
+            history: &["make build && rm -rf dist"],
+            stats: Some(&stats_misc),
+            outcomes: Some(stats_misc.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_chain), None);
+
+        for prefix in ["git push ", "git push -"] {
+            let expected = if prefix.ends_with('-') {
+                "u origin main"
+            } else {
+                "-u origin main"
+            };
+            let ctx = SuggestContext {
+                line: prefix,
+                cursor_byte: prefix.len(),
+                history: &["git push -u origin main", "git push -f origin main"],
+                stats: Some(&stats_misc),
+                outcomes: Some(stats_misc.outcomes()),
+                trees: Some(&trees),
+                now,
+                commands: &commands,
+                aliases: &aliases,
+                cwd: Some(dir.path()),
+                home: None,
+                scope_stats: None,
+                suggest_cfg: Some(&cfg),
+            };
+            assert_eq!(suggest_ghost(&ctx).as_deref(), Some(expected));
+        }
+
+        let ctx_kd = SuggestContext {
+            line: "k d",
+            cursor_byte: 3,
+            history: &["kubectl delete pod foo"],
+            stats: Some(&stats_misc),
+            outcomes: Some(stats_misc.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_kd).as_deref(), Some("escribe"));
+
+        let ctx_kdel_po = SuggestContext {
+            line: "k delete po",
+            cursor_byte: "k delete po".len(),
+            history: &["kubectl delete pod foo"],
+            stats: Some(&stats_misc),
+            outcomes: Some(stats_misc.outcomes()),
+            trees: Some(&trees),
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_kdel_po).as_deref(), Some("d foo"));
+
+        // Tier 4 local path ghost on `rm f` vs `rm fo`.
+        let ctx_rm_f = SuggestContext {
+            line: "rm f",
+            cursor_byte: 4,
+            history: &[],
+            stats: None,
+            outcomes: None,
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_rm_f), None);
+
+        let ctx_rm_fo = SuggestContext {
+            line: "rm fo",
+            cursor_byte: 5,
+            history: &[],
+            stats: None,
+            outcomes: None,
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: Some(dir.path()),
+            home: None,
+            scope_stats: None,
+            suggest_cfg: Some(&cfg),
+        };
+        assert_eq!(suggest_ghost(&ctx_rm_fo).as_deref(), Some("o.txt"));
     }
 }

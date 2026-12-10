@@ -428,6 +428,8 @@ fn update_empty_prompt_prediction(
         now: now_epoch(),
         samples: &samples,
         scope_stats: Some(scope_stats),
+        aliases: None,
+        suggest_cfg: None,
     })
     .filter(|g| !g.is_empty() && !has_terminal_control_chars(g));
 }
@@ -473,6 +475,7 @@ fn compute_display_ghost(
             cursor_byte,
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
+            outcomes: None,
             trees: Some(&st.tree_index),
             now,
             commands: &st.all_commands,
@@ -480,6 +483,7 @@ fn compute_display_ghost(
             cwd,
             home,
             scope_stats: Some(st.scoped_suggest.as_scope_stats()),
+            suggest_cfg: None,
         })
         .filter(|g| !has_terminal_control_chars(g))
     } else if line.is_empty()
@@ -571,6 +575,7 @@ fn compute_display_ghost(
                 cursor_byte,
                 history: &hist_refs,
                 stats: want_frecency.then_some(&st.stats),
+                outcomes: None,
                 trees: Some(&st.tree_index),
                 now,
                 commands: &st.all_commands,
@@ -579,6 +584,7 @@ fn compute_display_ghost(
                 cwd,
                 first_word_valid,
                 limit: 8,
+                suggest_cfg: None,
             })
             .into_iter()
             .filter(|m| !has_terminal_control_chars(m))
