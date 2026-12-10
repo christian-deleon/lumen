@@ -9,25 +9,25 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 
 - **Ghost & fuzzy autosuggestions** — frecency-ranked inline ghost text across history, aliases, commands, dynamically discovered subcommands (`--help` tree cache + local `justfile`/`Makefile`), and paths, plus inline fuzzy replacement when no exact prefix matches.
 - **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
-- **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search, multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
+- **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search (with `Ctrl+D` scope cycling across global, session, directory, git repo, and host), multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
-- **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix; `Alt+S` toggles a leading `sudo ` without moving your cursor.
+- **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix (preferring the current session before falling back to shared history); `Alt+S` toggles a leading `sudo ` without moving your cursor.
 - **Structured SQLite history & frecency store** — persists per-execution metadata (`timestamp`, `duration_ms`, `exit_code`, `cwd`, `git_root`, `host`, `session_id`, `actor`/`agent`, `raw_cmd`, `expanded_cmd`) in a bundled WAL-mode SQLite database (`~/.local/state/lumos/lumos.db`, mode `0600`), syncs across open shells at prompt boundaries via `PRAGMA data_version`, auto-migrates legacy `history.tsv`/`stats.tsv`/`.bash_history`, scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
 
 ## Keybindings
 
-| Key                          | Action                                                                                                    |
-| ---------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `→` / `End` / `Ctrl+F`       | Accept full ghost or fuzzy suggestion (at end of line)                                                    |
-| `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of ghost suggestion                                                                      |
-| `Alt+N` / `Alt+P`            | Cycle inline fuzzy suggestions                                                                            |
-| `Ctrl+R`                     | Fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` scope, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
-| `Tab`                        | Complete (opens inline fuzzy picker when multiple candidates match)                                       |
-| `Shift+Tab`                  | Fuzzy subcommand-tree picker for the current command                                                      |
-| `↑` / `↓`                    | Prefix-filtered history navigation                                                                        |
-| `Alt+S`                      | Toggle leading `sudo `                                                                                    |
-| `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                     |
-| `Enter`                      | Expand and execute                                                                                        |
+| Key                          | Action                                                                                                                                  |
+| ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `→` / `End` / `Ctrl+F`       | Accept full ghost or fuzzy suggestion (at end of line)                                                                                  |
+| `Alt+→` / `Ctrl+→` / `Alt+F` | Accept next word of ghost suggestion                                                                                                    |
+| `Alt+N` / `Alt+P`            | Cycle inline fuzzy suggestions                                                                                                          |
+| `Ctrl+R`                     | Fuzzy history & catalog picker (`Ctrl+S` sort, `Ctrl+D` scope: global/session/dir/repo/host, `Ctrl+T` catalog, `Ctrl+X`/`Alt+D` delete) |
+| `Tab`                        | Complete (opens inline fuzzy picker when multiple candidates match)                                                                     |
+| `Shift+Tab`                  | Fuzzy subcommand-tree picker for the current command                                                                                    |
+| `↑` / `↓`                    | Prefix-filtered history navigation (prefers current session, then shared history)                                                       |
+| `Alt+S`                      | Toggle leading `sudo `                                                                                                                  |
+| `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                                                   |
+| `Enter`                      | Expand and execute                                                                                                                      |
 
 ## Installation
 
