@@ -376,6 +376,7 @@ pub struct FeaturesConfig {
     pub history_picker: bool,
     pub sudo_toggle: bool,
     pub alias_remind: bool,
+    pub typo_fix: bool,
 }
 
 impl Default for FeaturesConfig {
@@ -393,6 +394,7 @@ impl Default for FeaturesConfig {
             history_picker: true,
             sudo_toggle: true,
             alias_remind: true,
+            typo_fix: true,
         }
     }
 }
@@ -709,6 +711,7 @@ where
     apply("LUMOS_HISTORY_PICKER", &mut cfg.features.history_picker);
     apply("LUMOS_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
     apply("LUMOS_ALIAS_TIP", &mut cfg.features.alias_remind);
+    apply("LUMOS_TYPO_FIX", &mut cfg.features.typo_fix);
     apply("LUMOS_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
     apply("LUMOS_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
     apply("LUMOS_DOT_EXPAND", &mut cfg.dot_expand.enabled);

@@ -188,6 +188,10 @@ pub(super) struct RuntimeState {
     pub(super) repo_cache: Option<(PathBuf, Instant, Option<String>, String)>,
     pub(super) scoped_suggest: ScopedSuggestCache,
     pub(super) empty_prompt_prediction: Option<String>,
+    pub(super) typo_scratch: crate::typo::TypoScratch,
+    pub(super) typo_query: String,
+    pub(super) typo_suggestion: Option<String>,
+    pub(super) post_fail_typo_fix: Option<String>,
 }
 
 impl RuntimeState {
@@ -197,6 +201,8 @@ impl RuntimeState {
         self.fuzzy_query.clear();
         self.fuzzy_matches.clear();
         self.fuzzy_index = 0;
+        self.typo_query.clear();
+        self.typo_suggestion = None;
         self.prefix_search.reset();
     }
 

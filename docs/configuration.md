@@ -33,6 +33,7 @@ history_search = true
 history_picker = true
 sudo_toggle = true
 alias_remind = true
+typo_fix = true
 
 [alias_expand]
 enabled = true
@@ -74,6 +75,7 @@ ignore = []
 # wrapper = "1;32"
 # keyword = "1;35"
 # subcommand = "94"
+# invalid_subcommand = "4;33"
 # invalid = "1;31"
 # error = "1;91"
 # flag = "36"
@@ -129,6 +131,7 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `LUMOS_HISTORY_PICKER`              | `features.history_picker`                                          |
 | `LUMOS_SUDO_TOGGLE`                 | `features.sudo_toggle`                                             |
 | `LUMOS_ALIAS_TIP`                   | `features.alias_remind`                                            |
+| `LUMOS_TYPO_FIX`                    | `features.typo_fix`                                                |
 | `LUMOS_ALIAS_EXPAND`                | `alias_expand.enabled`                                             |
 | `LUMOS_ALIAS_PREVIEW`               | `alias_expand.preview`                                             |
 | `LUMOS_DOT_EXPAND`                  | `dot_expand.enabled`                                               |

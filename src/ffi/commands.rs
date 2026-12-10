@@ -19,7 +19,7 @@ use crate::stats::{StatsStore, now_epoch};
 use super::keys::{
     on_accept_line, on_end_or_accept, on_expand_line, on_forward_or_accept,
     on_forward_word_or_accept, on_fuzzy_next, on_fuzzy_prev, on_history_down, on_history_up,
-    on_toggle_sudo,
+    on_toggle_sudo, on_typo_fix,
 };
 use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
@@ -110,6 +110,7 @@ fn bind_readline_keys(sym: &Symbols, cfg: &LumosConfig) {
         }
         sym.bind_keyseq_in_map(map, c"\x1bs", on_toggle_sudo);
         sym.bind_keyseq_in_map(map, c"\x1be", on_expand_line);
+        sym.bind_keyseq_in_map(map, c"\x1bx", on_typo_fix);
         sym.bind_keyseq_in_map(map, c"\x1bn", on_fuzzy_next);
         sym.bind_keyseq_in_map(map, c"\x1bp", on_fuzzy_prev);
 
@@ -144,6 +145,7 @@ fn bind_readline_keys(sym: &Symbols, cfg: &LumosConfig) {
     sym.bind_keyseq_in_map(vi_cmd, c"\x1b[Z", on_subcommand_tree);
     sym.bind_keyseq_in_map(vi_cmd, c"\x1bs", on_toggle_sudo);
     sym.bind_keyseq_in_map(vi_cmd, c"\x1be", on_expand_line);
+    sym.bind_keyseq_in_map(vi_cmd, c"\x1bx", on_typo_fix);
 }
 
 fn restore_readline_keys(sym: &Symbols) {
@@ -365,7 +367,7 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumos {} (symbols={}, attached={}, config={}, ghost={}, predict_next={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumos {} (symbols={}, attached={}, config={}, ghost={}, predict_next={}, fuzzy={}, typo_fix={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
@@ -373,6 +375,7 @@ fn cmd_status() -> c_int {
         cfg.features.suggest,
         cfg.features.predict_next,
         cfg.features.fuzzy_suggest,
+        cfg.features.typo_fix,
         cfg.features.history_picker,
         history_count,
         cfg.features.frecency,
