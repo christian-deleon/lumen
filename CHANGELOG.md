@@ -2,6 +2,11 @@
 
 All notable changes to Lumos are documented in this file.
 
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/2.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
 ## [0.5.0] - 2026-12-10
 
 ### Added
@@ -57,7 +62,7 @@ Includes all security hardening and opt-in default changes from `0.3.0` (whose C
 
 ## [0.2.0] - 2026-12-09
 
-### Performance
+### Changed
 
 - **Async `$PATH` & catalog loading**: moved `$PATH` scanning (with mtime directory caching) and initial catalog loading off the interactive startup path, and switched frecency stats persistence to append-only deltas.
 - **Lower per-keystroke latency**: cached filesystem, config, and history lookups per keystroke, skipped slow-mount probes, and skipped redisplay overlays while keyboard input is pending.
@@ -73,7 +78,7 @@ Includes all security hardening and opt-in default changes from `0.3.0` (whose C
 
 Initial public release of **Lumos** — a native Bash 5+ line-editor plugin (`enable -f`) written in Rust.
 
-### Highlights
+### Added
 
 - **Ghost & inline fuzzy autosuggestions** ranked by directory-scoped frecency across history, aliases, `$PATH` commands, dynamically discovered `--help` subcommand trees, local `justfile`/`Makefile` recipes, and filesystem paths.
 - **Live syntax highlighting & Omarchy theme sync** (`theme = "auto" | "omarchy" | "ansi"`, `LUMOS_THEME`) following `~/.local/state/omarchy/current/theme/colors.toml` live across dark and light themes, with per-token overrides in `~/.config/lumos/config.toml`.
@@ -82,3 +87,11 @@ Initial public release of **Lumos** — a native Bash 5+ line-editor plugin (`en
 - **Structured, cross-shell history store** (`~/.local/state/lumos/history.tsv`, mode `0600`) with secret scrubbing, exit-`127` typo dropping, and `HISTCONTROL`/`HISTIGNORE` support.
 - **Shell & environment hardening**: safe `enable -d lumos` unload (`lumos_builtin_unload` + `RTLD_NODELETE`), full Emacs + Vi (`vi-insert` / `vi-command`) keymap support, `lumos doctor` diagnostics, `TERM=dumb`/`TERM=linux`/`NO_COLOR` guards, and glibc `2.28` release compatibility.
 - **Packaging**: `install.sh` (SHA-256 verified), `share/lumos.bash` loader, AUR `PKGBUILD`s (`lumos-bin` and `lumos-git`), Homebrew formula (`christian-deleon/tap/lumos`), and Nix flake (`flake.nix`).
+
+[Unreleased]: https://github.com/christian-deleon/lumos/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/christian-deleon/lumos/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/christian-deleon/lumos/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/christian-deleon/lumos/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/christian-deleon/lumos/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/christian-deleon/lumos/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/christian-deleon/lumos/releases/tag/v0.1.0
