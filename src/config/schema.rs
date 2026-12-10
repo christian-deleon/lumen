@@ -133,6 +133,13 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         description: "Print alias tip when a command matches an existing alias",
     },
     ConfigOption {
+        section: Some("features"),
+        key: "typo_fix",
+        aliases: &[],
+        default_toml: "true",
+        description: "Offline command/subcommand typo suggestions (inline preview, post-failure hint, Alt+X)",
+    },
+    ConfigOption {
         section: Some("history"),
         key: "enabled",
         aliases: &[],

@@ -188,6 +188,10 @@ pub(super) struct RuntimeState {
     pub(super) repo_cache: Option<(PathBuf, Instant, Option<String>, String)>,
     pub(super) scoped_suggest: ScopedSuggestCache,
     pub(super) empty_prompt_prediction: Option<String>,
+    pub(super) typo_scratch: crate::typo::TypoScratch,
+    pub(super) typo_query: String,
+    pub(super) typo_suggestion: Option<String>,
+    pub(super) post_fail_typo_fix: Option<String>,
 }
 
 impl RuntimeState {
@@ -197,6 +201,8 @@ impl RuntimeState {
         self.fuzzy_query.clear();
         self.fuzzy_matches.clear();
         self.fuzzy_index = 0;
+        self.typo_query.clear();
+        self.typo_suggestion = None;
         self.prefix_search.reset();
     }
 
@@ -768,16 +774,21 @@ fn apply_pending_catalog_load(st: &mut RuntimeState) {
 /// Trigger a safe, non-blocking background `--help` probe once per session when the user types
 /// `<cmd> ` for an external `$PATH` binary whose subcommand tree isn't cached yet.
 pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) {
-    let trimmed = line.trim_start();
-    let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+    let parsed = crate::shell::parse(line);
+    let Some(seg) = parsed.last_segment() else {
         return;
     };
-    let first = &trimmed[..ws_idx];
-    let resolved = st
-        .aliases_map
-        .get(first)
-        .and_then(|v| v.split_whitespace().next())
-        .unwrap_or(first);
+    let Some(cmd) = &seg.command else {
+        return;
+    };
+    // Wait until whitespace or arguments follow the command token.
+    if line.len() <= cmd.range.end {
+        return;
+    }
+    let Some(resolved_cmd) = crate::shell::resolve_command(seg, &st.aliases_map) else {
+        return;
+    };
+    let resolved = resolved_cmd.resolved.as_str();
     if resolved.is_empty()
         || !st.path_bins.contains(resolved)
         || st.probed_commands.contains(resolved)
@@ -915,8 +926,77 @@ impl HighlightEnv for LiveEnv<'_> {
                 return true;
             }
         }
+        // Recognize `<cmd>-<word>` plugin executables on $PATH (e.g. `cargo-nextest`, `git-lfs`).
+        if self.path_bins.contains(&format!("{resolved_cmd}-{word}")) {
+            return true;
+        }
         self.stats
             .is_some_and(|stats| stats.has_subcommand(resolved_cmd, word))
+    }
+
+    fn has_subcommand_vocabulary(&self, resolved_cmd: &str) -> bool {
+        if self
+            .trees
+            .is_some_and(|t| !t.subcommands(resolved_cmd).is_empty())
+        {
+            return true;
+        }
+        if let Some(dir) = self.cwd
+            && matches!(resolved_cmd, "just" | "make")
+            && !is_slow_path_dir(dir)
+        {
+            if let Some(ref cache_cell) = self.local_subcmds_cache {
+                let mut cache = cache_cell.borrow_mut();
+                let list = cache
+                    .entry(resolved_cmd.to_string())
+                    .or_insert_with(|| dynamic_local_subcommands(resolved_cmd, dir));
+                if !list.is_empty() {
+                    return true;
+                }
+            } else if !dynamic_local_subcommands(resolved_cmd, dir).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_subcommand_prefix(&self, resolved_cmd: &str, prefix: &str) -> bool {
+        if self.trees.is_some_and(|t| {
+            t.subcommands(resolved_cmd)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) {
+            return true;
+        }
+        if let Some(dir) = self.cwd
+            && matches!(resolved_cmd, "just" | "make")
+            && !is_slow_path_dir(dir)
+        {
+            if let Some(ref cache_cell) = self.local_subcmds_cache {
+                let mut cache = cache_cell.borrow_mut();
+                let list = cache
+                    .entry(resolved_cmd.to_string())
+                    .or_insert_with(|| dynamic_local_subcommands(resolved_cmd, dir));
+                if list.iter().any(|s| s.starts_with(prefix)) {
+                    return true;
+                }
+            } else if dynamic_local_subcommands(resolved_cmd, dir)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+            {
+                return true;
+            }
+        }
+        if self.stats.is_some_and(|stats| {
+            stats
+                .learned_subcommands(resolved_cmd)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) {
+            return true;
+        }
+        let plugin_prefix = format!("{resolved_cmd}-{prefix}");
+        self.path_bins.iter().any(|b| b.starts_with(&plugin_prefix))
     }
 
     fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
@@ -927,6 +1007,24 @@ impl HighlightEnv for LiveEnv<'_> {
         }) || self
             .stats
             .is_some_and(|stats| stats.has_nested_subcommand(resolved_cmd, sub, word))
+    }
+
+    fn has_nested_subcommand_vocabulary(&self, resolved_cmd: &str, sub: &str) -> bool {
+        self.trees
+            .is_some_and(|t| !t.nested_subcommands(resolved_cmd, sub).is_empty())
+    }
+
+    fn is_nested_subcommand_prefix(&self, resolved_cmd: &str, sub: &str, prefix: &str) -> bool {
+        self.trees.is_some_and(|t| {
+            t.nested_subcommands(resolved_cmd, sub)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) || self.stats.is_some_and(|stats| {
+            stats
+                .learned_nested_subcommands(resolved_cmd, sub)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        })
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {

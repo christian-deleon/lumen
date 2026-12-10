@@ -15,14 +15,15 @@ use crate::expand::expand_line;
 use crate::history::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
-use crate::render::sanitize_for_terminal;
+use crate::render::{has_terminal_control_chars, sanitize_for_terminal};
 use crate::stats::now_epoch;
 use crate::suggest::next_suggestion_word;
+use crate::typo::{TypoContext, suggest_typo_fix};
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{
     PendingExecution, current_effective_config, effective_config, ensure_history_lines_cache,
-    is_attached, lock_state, try_lock_state,
+    is_attached, lock_state, refresh_caches, try_lock_state,
 };
 use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
 
@@ -293,6 +294,72 @@ pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_
     .unwrap_or(0)
 }
 
+pub(super) unsafe extern "C" fn on_typo_fix(_count: c_int, _key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        if !is_attached()
+            || !sym.is_primary_prompt()
+            || !current_effective_config().features.typo_fix
+        {
+            return 0;
+        }
+        let Some((line, _)) = sym.current_buffer() else {
+            return 0;
+        };
+
+        let replacement = {
+            let mut st = lock_state();
+            if line.is_empty() {
+                st.post_fail_typo_fix.take()
+            } else if st.typo_query == line && st.typo_suggestion.is_some() {
+                st.typo_suggestion.take()
+            } else {
+                let cfg = effective_config(&st);
+                refresh_caches(sym, &mut st, false);
+                ensure_history_lines_cache(sym, &mut st, &cfg);
+                let cwd = std::env::current_dir().ok();
+                let now = now_epoch();
+                let st_ref = &mut *st;
+                let hist_refs: Vec<&str> = st_ref
+                    .history_lines_cache
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                suggest_typo_fix(
+                    &TypoContext {
+                        line: &line,
+                        cursor_byte: None,
+                        commands: &st_ref.all_commands,
+                        aliases: &st_ref.aliases_map,
+                        trees: Some(&st_ref.tree_index),
+                        stats: cfg.features.frecency.then_some(&st_ref.stats),
+                        scope_stats: st_ref.scoped_suggest.as_scope_stats(),
+                        history: &hist_refs,
+                        cwd: cwd.as_deref(),
+                        now,
+                    },
+                    &mut st_ref.typo_scratch,
+                )
+                .map(|f| f.fixed_line)
+                .filter(|s| !has_terminal_control_chars(s))
+            }
+        };
+
+        if let Some(fixed) = replacement
+            && sym.replace_line_to_end(&fixed)
+        {
+            let mut st = lock_state();
+            st.clear_suggestions();
+            st.empty_prompt_prediction = None;
+            st.post_fail_typo_fix = None;
+        }
+        0
+    }))
+    .unwrap_or(0)
+}
+
 pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
@@ -317,6 +384,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
             let mut st = lock_state();
             st.clear_suggestions();
             st.empty_prompt_prediction = None;
+            st.post_fail_typo_fix = None;
             st.synced_this_prompt = false;
             st.last_expanded_prefix.take()
         };

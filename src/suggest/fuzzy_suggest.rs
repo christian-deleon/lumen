@@ -134,13 +134,13 @@ fn is_valid_subcommand(cmd: &str, sub: &str, ctx: &FuzzySuggestContext<'_>) -> b
     let resolved = resolve_alias_cmd(cmd, ctx.aliases);
     if ctx
         .trees
-        .is_some_and(|t| t.subcommands(resolved).iter().any(|s| s == sub))
+        .is_some_and(|t| t.subcommands(&resolved).iter().any(|s| s == sub))
     {
         return true;
     }
     if let Some(dir) = ctx.cwd
-        && matches!(resolved, "just" | "make")
-        && dynamic_local_subcommands(resolved, dir)
+        && matches!(resolved.as_str(), "just" | "make")
+        && dynamic_local_subcommands(&resolved, dir)
             .iter()
             .any(|s| s == sub)
     {

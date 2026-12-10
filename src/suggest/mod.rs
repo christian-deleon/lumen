@@ -82,9 +82,9 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         CursorRole::Subcommand { cmd, sub_prefix } => {
             if !sub_prefix.starts_with('-') && !sub_prefix.contains('/') {
                 let resolved = resolve_alias_cmd(cmd, ctx.aliases);
-                if let Some(suffix) =
-                    match_subcommand(resolved, sub_prefix, ctx.trees, ctx.stats, ctx.now, ctx.cwd)
-                {
+                if let Some(suffix) = match_subcommand(
+                    &resolved, sub_prefix, ctx.trees, ctx.stats, ctx.now, ctx.cwd,
+                ) {
                     return Some(suffix);
                 }
             }
@@ -102,7 +102,7 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
             if !sub2_prefix.starts_with('-') && !sub2_prefix.contains('/') {
                 let resolved = resolve_alias_cmd(cmd, ctx.aliases);
                 if let Some(suffix) = match_nested_subcommand(
-                    resolved,
+                    &resolved,
                     sub,
                     sub2_prefix,
                     ctx.trees,

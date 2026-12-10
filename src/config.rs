@@ -85,6 +85,7 @@ pub struct ColorsConfig {
     pub wrapper: Option<String>,
     pub keyword: Option<String>,
     pub subcommand: Option<String>,
+    pub invalid_subcommand: Option<String>,
     pub invalid: Option<String>,
     pub error: Option<String>,
     pub flag: Option<String>,
@@ -106,7 +107,7 @@ pub struct ColorsConfig {
     pub picker_preview: Option<String>,
     pub picker_scope_dot: Option<String>,
     /// Bitmask of fields explicitly configured by the user in `config.toml`.
-    pub(crate) explicit_mask: u32,
+    pub(crate) explicit_mask: u64,
 }
 
 impl Default for ColorsConfig {
@@ -119,6 +120,7 @@ impl Default for ColorsConfig {
             wrapper: Some("1;32".to_string()),
             keyword: Some("1;35".to_string()),
             subcommand: Some("94".to_string()),
+            invalid_subcommand: Some("4;33".to_string()),
             invalid: Some("1;31".to_string()),
             error: Some("1;91".to_string()),
             flag: Some("36".to_string()),
@@ -149,7 +151,7 @@ impl ColorsConfig {
     pub fn apply_base_palette(&mut self, base: &Self) {
         let mask = self.explicit_mask;
         let set_if_unset = |bit: u32, dst: &mut Option<String>, src: &Option<String>| {
-            if (mask & (1u32 << bit)) == 0 {
+            if (mask & (1u64 << bit)) == 0 {
                 dst.clone_from(src);
             }
         };
@@ -180,6 +182,7 @@ impl ColorsConfig {
         set_if_unset(24, &mut self.picker_muted, &base.picker_muted);
         set_if_unset(25, &mut self.picker_preview, &base.picker_preview);
         set_if_unset(26, &mut self.picker_scope_dot, &base.picker_scope_dot);
+        set_if_unset(27, &mut self.invalid_subcommand, &base.invalid_subcommand);
     }
 }
 
@@ -193,6 +196,7 @@ struct RawColorsConfig {
     wrapper: Option<String>,
     keyword: Option<String>,
     subcommand: Option<String>,
+    invalid_subcommand: Option<String>,
     invalid: Option<String>,
     error: Option<String>,
     flag: Option<String>,
@@ -218,13 +222,13 @@ struct RawColorsConfig {
 impl From<RawColorsConfig> for ColorsConfig {
     fn from(raw: RawColorsConfig) -> Self {
         let mut out = Self::default();
-        let mut mask = 0u32;
+        let mut mask = 0u64;
         let mut apply = |bit: u32, slot: &mut Option<String>, val: Option<String>| {
             if let Some(s) = val
                 && let Some(parsed) = parse_color_spec(&s)
             {
                 *slot = parsed;
-                mask |= 1u32 << bit;
+                mask |= 1u64 << bit;
             }
         };
         apply(0, &mut out.plain, raw.plain);
@@ -254,6 +258,7 @@ impl From<RawColorsConfig> for ColorsConfig {
         apply(24, &mut out.picker_muted, raw.picker_muted);
         apply(25, &mut out.picker_preview, raw.picker_preview);
         apply(26, &mut out.picker_scope_dot, raw.picker_scope_dot);
+        apply(27, &mut out.invalid_subcommand, raw.invalid_subcommand);
         out.explicit_mask = mask;
         out
     }
@@ -371,6 +376,7 @@ pub struct FeaturesConfig {
     pub history_picker: bool,
     pub sudo_toggle: bool,
     pub alias_remind: bool,
+    pub typo_fix: bool,
 }
 
 impl Default for FeaturesConfig {
@@ -388,6 +394,7 @@ impl Default for FeaturesConfig {
             history_picker: true,
             sudo_toggle: true,
             alias_remind: true,
+            typo_fix: true,
         }
     }
 }
@@ -632,6 +639,7 @@ pub fn parse_omarchy_colors_with_mode(raw: &str) -> Option<(ColorsConfig, Option
     set(&mut colors.wrapper, fg_styled("1", green));
     set(&mut colors.keyword, fg_styled("1", magenta));
     set(&mut colors.subcommand, fg_rgb(blue));
+    set(&mut colors.invalid_subcommand, fg_styled("4", orange));
     set(&mut colors.invalid, fg_styled("1", red));
     set(&mut colors.error, fg_styled("1", bright_red));
     set(&mut colors.flag, fg_rgb(cyan));
@@ -703,6 +711,7 @@ where
     apply("LUMOS_HISTORY_PICKER", &mut cfg.features.history_picker);
     apply("LUMOS_SUDO_TOGGLE", &mut cfg.features.sudo_toggle);
     apply("LUMOS_ALIAS_TIP", &mut cfg.features.alias_remind);
+    apply("LUMOS_TYPO_FIX", &mut cfg.features.typo_fix);
     apply("LUMOS_ALIAS_EXPAND", &mut cfg.alias_expand.enabled);
     apply("LUMOS_ALIAS_PREVIEW", &mut cfg.alias_expand.preview);
     apply("LUMOS_DOT_EXPAND", &mut cfg.dot_expand.enabled);

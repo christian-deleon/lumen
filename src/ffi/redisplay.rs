@@ -12,12 +12,14 @@ use crate::expand::preview_alias_expand;
 use crate::highlight::highlight_line;
 use crate::render::{
     FrameParams, compose_frame, has_terminal_control_chars, prompt_last_line_cols,
+    sanitize_for_terminal,
 };
 use crate::stats::now_epoch;
 use crate::suggest::{
     FuzzySuggestContext, PredictContext, SuggestContext, predict_next_command, suggest_fuzzy,
     suggest_ghost,
 };
+use crate::typo::{TypoContext, suggest_typo_fix};
 
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
@@ -90,6 +92,10 @@ pub(super) unsafe extern "C" fn on_redisplay() {
             return;
         }
 
+        if !in_sigwinch && should_overpaint(sym, false) {
+            maybe_finalize_before_prompt(sym, outstream);
+        }
+
         if use_sync && !in_sigwinch && !outstream.is_null() {
             let _ = libc::fwrite(c"\x1b[?2026h".as_ptr().cast(), 1, 8, outstream);
         }
@@ -154,6 +160,104 @@ unsafe fn should_overpaint(sym: &Symbols, in_sigwinch: bool) -> bool {
     !custom_prompt
 }
 
+struct FinalizedCommand {
+    cmd: String,
+    exit_code: i32,
+    dropped_not_found: bool,
+}
+
+unsafe fn maybe_finalize_before_prompt(sym: &Symbols, outstream: *mut libc::FILE) {
+    let in_sighandler = (unsafe { *sym.rl_readline_state } & RL_STATE_SIGHANDLER) != 0;
+    if in_sighandler {
+        return;
+    }
+    let Some(mut st) = try_lock_state() else {
+        return;
+    };
+    if st.suppress_ghost || st.pending_execution.is_none() {
+        return;
+    }
+    let cwd = std::env::current_dir().ok();
+    let cfg = refresh_effective_config(&mut st);
+    let Some(finalized) = finalize_previous_command(sym, &mut st, &cfg) else {
+        return;
+    };
+    if !st.synced_this_prompt {
+        let db_changed = sync_hot_cache_from_db(&mut st);
+        sync_scoped_suggest_cache(&mut st, &cfg, cwd.as_deref(), db_changed);
+        st.synced_this_prompt = true;
+    }
+    if finalized.exit_code == 0 {
+        st.post_fail_typo_fix = None;
+    } else if cfg.features.typo_fix {
+        refresh_caches(sym, &mut st, false);
+        ensure_history_lines_cache(sym, &mut st, &cfg);
+        let now = now_epoch();
+        let st_ref = &mut *st;
+        let hist_refs: Vec<&str> = st_ref
+            .history_lines_cache
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let fix = suggest_typo_fix(
+            &TypoContext {
+                line: &finalized.cmd,
+                cursor_byte: None,
+                commands: &st_ref.all_commands,
+                aliases: &st_ref.aliases_map,
+                trees: Some(&st_ref.tree_index),
+                stats: cfg.features.frecency.then_some(&st_ref.stats),
+                scope_stats: st_ref.scoped_suggest.as_scope_stats(),
+                history: &hist_refs,
+                cwd: cwd.as_deref(),
+                now,
+            },
+            &mut st_ref.typo_scratch,
+        )
+        .map(|f| f.fixed_line)
+        .filter(|s| !has_terminal_control_chars(s));
+
+        if let Some(ref fixed) = fix {
+            unsafe { print_typo_hint(outstream, fixed, cfg.colors.ghost.as_deref()) };
+        }
+        st.post_fail_typo_fix = fix;
+    } else {
+        st.post_fail_typo_fix = None;
+    }
+
+    if !finalized.dropped_not_found {
+        update_empty_prompt_prediction(
+            &mut st,
+            &cfg,
+            &finalized.cmd,
+            finalized.exit_code,
+            cwd.as_deref(),
+        );
+    }
+}
+
+unsafe fn print_typo_hint(outstream: *mut libc::FILE, fixed_cmd: &str, muted_sgr: Option<&str>) {
+    if outstream.is_null() {
+        return;
+    }
+    let prefix = if term_is_linux() {
+        "did you mean:"
+    } else {
+        "💡 did you mean:"
+    };
+    let safe_cmd = sanitize_for_terminal(fixed_cmd);
+    let msg = if no_color_enabled() {
+        format!("{prefix} {safe_cmd}  (Alt+X)\r\n")
+    } else {
+        let sgr = muted_sgr.unwrap_or("38;5;242");
+        format!("\x1b[{sgr}m{prefix} {safe_cmd}  (Alt+X)\x1b[0m\r\n")
+    };
+    unsafe {
+        let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);
+        let _ = libc::fflush(outstream);
+    }
+}
+
 unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, cursor_byte: usize) {
     let in_sighandler = (unsafe { *sym.rl_readline_state } & RL_STATE_SIGHANDLER) != 0;
     let Some(mut st) = try_lock_state() else {
@@ -162,28 +266,11 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     let cwd = std::env::current_dir().ok();
     if in_sighandler {
         st.synced_this_prompt = false;
-    } else if !st.suppress_ghost {
-        let mut finalized_cmd = None;
-        if st.pending_execution.is_some() {
-            let cfg = refresh_effective_config(&mut st);
-            finalized_cmd = finalize_previous_command(sym, &mut st, &cfg);
-        }
-        if !st.synced_this_prompt {
-            let db_changed = sync_hot_cache_from_db(&mut st);
-            let cfg = effective_config(&st);
-            sync_scoped_suggest_cache(&mut st, &cfg, cwd.as_deref(), db_changed);
-            st.synced_this_prompt = true;
-        }
-        if let Some((prev_cmd, prev_exit_code)) = finalized_cmd {
-            let cfg = effective_config(&st);
-            update_empty_prompt_prediction(
-                &mut st,
-                &cfg,
-                &prev_cmd,
-                prev_exit_code,
-                cwd.as_deref(),
-            );
-        }
+    } else if !st.suppress_ghost && !st.synced_this_prompt {
+        let db_changed = sync_hot_cache_from_db(&mut st);
+        let cfg = effective_config(&st);
+        sync_scoped_suggest_cache(&mut st, &cfg, cwd.as_deref(), db_changed);
+        st.synced_this_prompt = true;
     }
     if !st.suppress_ghost && has_pending_input(sym) {
         st.last_ghost.clear();
@@ -265,7 +352,7 @@ fn finalize_previous_command(
     sym: &Symbols,
     st: &mut RuntimeState,
     cfg: &LumosConfig,
-) -> Option<(String, i32)> {
+) -> Option<FinalizedCommand> {
     if st.suppress_ghost {
         return None;
     }
@@ -285,7 +372,11 @@ fn finalize_previous_command(
             let _ = db.delete_command(&pending.expanded_cmd);
         }
         sym.remove_from_bash_history_list(&pending.expanded_cmd);
-        return None;
+        return Some(FinalizedCommand {
+            cmd: pending.expanded_cmd,
+            exit_code,
+            dropped_not_found: true,
+        });
     }
     if cfg.history.enabled {
         st.history
@@ -300,7 +391,11 @@ fn finalize_previous_command(
             );
         }
     }
-    Some((pending.expanded_cmd, exit_code))
+    Some(FinalizedCommand {
+        cmd: pending.expanded_cmd,
+        exit_code,
+        dropped_not_found: false,
+    })
 }
 
 fn update_empty_prompt_prediction(
@@ -408,8 +503,57 @@ fn compute_display_ghost(
     }
 
     let browsing_history = st.prefix_search.is_showing(line);
+    let typo_preview = if preview_opt.is_none()
+        && ghost_opt.is_none()
+        && !browsing_history
+        && want_ghost
+        && cfg.features.typo_fix
+        && at_eol
+        && !line.is_empty()
+    {
+        if st.typo_query != line {
+            if !history_synced {
+                ensure_history_lines_cache(sym, st, cfg);
+                history_synced = true;
+            }
+            let now = now_epoch();
+            let st_ref = &mut *st;
+            let hist_refs: Vec<&str> = st_ref
+                .history_lines_cache
+                .iter()
+                .map(String::as_str)
+                .collect();
+            st_ref.typo_suggestion = suggest_typo_fix(
+                &TypoContext {
+                    line,
+                    cursor_byte: Some(cursor_byte),
+                    commands: &st_ref.all_commands,
+                    aliases: &st_ref.aliases_map,
+                    trees: Some(&st_ref.tree_index),
+                    stats: want_frecency.then_some(&st_ref.stats),
+                    scope_stats: st_ref.scoped_suggest.as_scope_stats(),
+                    history: &hist_refs,
+                    cwd,
+                    now,
+                },
+                &mut st_ref.typo_scratch,
+            )
+            .map(|f| f.fixed_line)
+            .filter(|s| !has_terminal_control_chars(s));
+            st_ref.typo_query = line.to_string();
+        }
+        st.typo_suggestion
+            .as_deref()
+            .map(|fixed| format!(" → {fixed}"))
+    } else {
+        st.typo_query.clear();
+        st.typo_suggestion = None;
+        None
+    };
+
     let fuzzy_preview = if preview_opt.is_none()
         && ghost_opt.is_none()
+        && typo_preview.is_none()
         && !browsing_history
         && want_ghost
         && cfg.features.fuzzy_suggest
@@ -460,11 +604,19 @@ fn compute_display_ghost(
         None
     };
 
-    preview_opt.or(ghost_opt).or(fuzzy_preview)
+    preview_opt.or(ghost_opt).or(typo_preview).or(fuzzy_preview)
 }
 
 fn first_word_is_live_command(sym: &Symbols, st: &RuntimeState, line: &str) -> bool {
-    let Some(first) = line.split_whitespace().next() else {
+    let parsed = crate::shell::parse(line);
+    let Some(seg) = parsed.last_segment() else {
+        return false;
+    };
+    let first = if let Some(cmd) = &seg.command {
+        cmd.text.as_str()
+    } else if let Some(w) = seg.wrappers.last() {
+        w.name.as_str()
+    } else {
         return false;
     };
     if st.all_commands.contains(first) || st.aliases_map.contains_key(first) {

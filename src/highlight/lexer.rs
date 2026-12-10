@@ -2,13 +2,14 @@
 
 use std::ops::Range;
 
-use super::scan::{
-    find_matching_paren, is_bracket_byte, is_chain_keyword, is_env_assignment, is_escaped_at,
-    is_glob, is_number, is_plain_subcommand_token, is_shell_keyword, is_url, is_wrapper_command,
-    scan_ansi_c_quote, scan_double_quote, scan_operator_or_redirect, scan_single_quote,
-    scan_standalone_quoted, scan_variable_ref, scan_word, unescape_backslashes,
-};
 use super::{CommandKind, HighlightEnv, Span, Style};
+use crate::shell::{
+    ControlKind, find_matching_paren, is_bracket_byte, is_chain_keyword, is_env_assignment,
+    is_escaped_at, is_glob, is_number, is_plain_subcommand_token, is_shell_keyword, is_url,
+    is_wrapper_command, redirect_expects_target, resolve_alias_target, scan_ansi_c_quote,
+    scan_double_quote, scan_operator_or_redirect, scan_single_quote, scan_standalone_quoted,
+    scan_variable_ref, scan_word, unescape_backslashes, wrapper_flag_takes_value,
+};
 
 const MAX_NESTING_DEPTH: u8 = 8;
 
@@ -17,45 +18,34 @@ struct SegmentCmd {
     root: Option<String>,
     sub: Option<String>,
     done: bool,
+    prev_was_bare_flag: bool,
+    expect_redir_target: bool,
 }
 
 impl SegmentCmd {
     fn from_command(word: &str, alias_value: Option<&str>) -> Self {
-        let Some(raw_alias) = alias_value else {
-            return Self {
-                root: Some(word.to_string()),
-                sub: None,
-                done: false,
-            };
-        };
-        let mut parts = raw_alias
-            .split_whitespace()
-            .skip_while(|tok| is_env_assignment(tok) || is_wrapper_command(tok));
-        let Some(root) = parts.next() else {
-            return Self {
-                root: Some(word.to_string()),
-                sub: None,
-                done: false,
-            };
-        };
-        let non_flags: Vec<&str> = parts
-            .filter(|tok| !tok.starts_with('-') && !tok.contains('='))
-            .collect();
-        match non_flags.as_slice() {
+        let resolved = resolve_alias_target(word, alias_value);
+        match resolved.baked_subcommands.as_slice() {
             [] => Self {
-                root: Some(root.to_string()),
+                root: Some(resolved.resolved),
                 sub: None,
                 done: false,
+                prev_was_bare_flag: false,
+                expect_redir_target: false,
             },
             [sub1] => Self {
-                root: Some(root.to_string()),
-                sub: Some((*sub1).to_string()),
+                root: Some(resolved.resolved),
+                sub: Some(sub1.clone()),
                 done: false,
+                prev_was_bare_flag: false,
+                expect_redir_target: false,
             },
             [sub1, ..] => Self {
-                root: Some(root.to_string()),
-                sub: Some((*sub1).to_string()),
+                root: Some(resolved.resolved),
+                sub: Some(sub1.clone()),
                 done: true,
+                prev_was_bare_flag: false,
+                expect_redir_target: false,
             },
         }
     }
@@ -63,6 +53,7 @@ impl SegmentCmd {
 
 pub(super) struct Lexer<'a> {
     line: &'a str,
+    cursor_byte: Option<usize>,
     env: &'a dyn HighlightEnv,
     pub(super) brackets: Vec<(usize, u8)>,
     pub(super) saw_case: bool,
@@ -70,9 +61,14 @@ pub(super) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub(super) fn new(line: &'a str, env: &'a dyn HighlightEnv) -> Self {
+    pub(super) fn new(
+        line: &'a str,
+        cursor_byte: Option<usize>,
+        env: &'a dyn HighlightEnv,
+    ) -> Self {
         Self {
             line,
+            cursor_byte,
             env,
             brackets: Vec::new(),
             saw_case: false,
@@ -96,7 +92,8 @@ impl<'a> Lexer<'a> {
         let end = range.end;
         let mut pos = range.start;
         let mut expect_cmd = true;
-        let mut in_wrapper = false;
+        let mut active_wrapper: Option<&'a str> = None;
+        let mut wrapper_expects_value = false;
         let mut seg_cmd = SegmentCmd::default();
 
         while pos < end {
@@ -129,22 +126,31 @@ impl<'a> Lexer<'a> {
             if matches!(b, b'<' | b'>') && pos + 1 < end && bytes[pos + 1] == b'(' {
                 pos = self.emit_subst_block(pos, end, depth, true);
                 expect_cmd = false;
-                in_wrapper = false;
+                active_wrapper = None;
+                wrapper_expects_value = false;
                 continue;
             }
 
-            if let Some((op_end, style, resets_cmd)) = scan_operator_or_redirect(bytes, pos, end) {
+            if let Some((op_end, kind)) = scan_operator_or_redirect(bytes, pos, end) {
                 if op_end - pos == 1 && is_bracket_byte(b) {
                     self.brackets.push((pos, b));
                 }
+                let style = match kind {
+                    ControlKind::Operator | ControlKind::CloseParen => Style::Operator,
+                    ControlKind::Redirect => Style::Redirect,
+                };
                 self.spans.push(Span {
                     range: pos..op_end,
                     style,
                 });
-                if resets_cmd {
+                if kind.resets_command() {
                     expect_cmd = true;
-                    in_wrapper = false;
+                    active_wrapper = None;
+                    wrapper_expects_value = false;
                     seg_cmd = SegmentCmd::default();
+                } else if kind == ControlKind::Redirect {
+                    seg_cmd.prev_was_bare_flag = false;
+                    seg_cmd.expect_redir_target = redirect_expects_target(&self.line[pos..op_end]);
                 }
                 pos = op_end;
                 continue;
@@ -152,20 +158,28 @@ impl<'a> Lexer<'a> {
 
             if let Some(q_end) = scan_standalone_quoted(bytes, pos, end) {
                 self.emit_quoted_spans(pos..q_end, depth);
-                expect_cmd = false;
-                in_wrapper = false;
+                seg_cmd.prev_was_bare_flag = false;
+                seg_cmd.expect_redir_target = false;
+                if expect_cmd && wrapper_expects_value {
+                    wrapper_expects_value = false;
+                } else {
+                    expect_cmd = false;
+                    active_wrapper = None;
+                    wrapper_expects_value = false;
+                }
                 pos = q_end;
                 continue;
             }
 
             let start = pos;
-            pos = scan_word(bytes, start, end, &mut self.brackets);
+            pos = scan_word(bytes, start, end, Some(&mut self.brackets));
             if expect_cmd {
                 self.highlight_command_position(
                     start..pos,
                     depth,
                     &mut expect_cmd,
-                    &mut in_wrapper,
+                    &mut active_wrapper,
+                    &mut wrapper_expects_value,
                     &mut seg_cmd,
                 );
             } else {
@@ -179,10 +193,17 @@ impl<'a> Lexer<'a> {
         range: Range<usize>,
         depth: u8,
         expect_cmd: &mut bool,
-        in_wrapper: &mut bool,
+        active_wrapper: &mut Option<&'a str>,
+        wrapper_expects_value: &mut bool,
         seg_cmd: &mut SegmentCmd,
     ) {
         let word = &self.line[range.clone()];
+        if *wrapper_expects_value {
+            *wrapper_expects_value = false;
+            self.emit_arg_value_spans(range, depth);
+            return;
+        }
+
         if is_env_assignment(word) {
             if let Some(eq_rel) = word.find('=') {
                 let eq_abs = range.start + eq_rel;
@@ -199,13 +220,19 @@ impl<'a> Lexer<'a> {
             return;
         }
 
-        if *in_wrapper && word.starts_with('-') && word.len() > 1 {
+        if let Some(wrapper) = *active_wrapper
+            && word.starts_with('-')
+            && word.len() > 1
+        {
+            if !word.contains('=') && wrapper_flag_takes_value(wrapper, word) {
+                *wrapper_expects_value = true;
+            }
             self.emit_flag_spans(range, depth);
             return;
         }
 
         if is_wrapper_command(word) && self.env.is_valid_command(word) {
-            *in_wrapper = true;
+            *active_wrapper = Some(word);
             self.spans.push(Span {
                 range,
                 style: Style::Wrapper,
@@ -213,7 +240,7 @@ impl<'a> Lexer<'a> {
             return;
         }
 
-        *in_wrapper = false;
+        *active_wrapper = None;
         if is_chain_keyword(word) {
             self.spans.push(Span {
                 range,
@@ -247,32 +274,78 @@ impl<'a> Lexer<'a> {
         seg_cmd: &mut SegmentCmd,
     ) {
         let word = &self.line[range.clone()];
+        if seg_cmd.expect_redir_target {
+            seg_cmd.expect_redir_target = false;
+            seg_cmd.prev_was_bare_flag = false;
+            self.emit_arg_value_spans(range, depth);
+            return;
+        }
+
         if word.starts_with('-') && word.len() > 1 {
+            seg_cmd.prev_was_bare_flag = !word.contains('=');
             self.emit_flag_spans(range, depth);
             return;
         }
+
+        let after_bare_flag = seg_cmd.prev_was_bare_flag;
+        seg_cmd.prev_was_bare_flag = false;
 
         if !seg_cmd.done
             && is_plain_subcommand_token(word)
             && let Some(ref root) = seg_cmd.root
         {
-            if seg_cmd.sub.is_none() && self.env.is_subcommand(root, word) {
-                seg_cmd.sub = Some(word.to_string());
-                self.spans.push(Span {
-                    range,
-                    style: Style::Subcommand,
-                });
-                return;
-            }
-            if let Some(ref sub) = seg_cmd.sub
-                && self.env.is_nested_subcommand(root, sub, word)
-            {
-                seg_cmd.done = true;
-                self.spans.push(Span {
-                    range,
-                    style: Style::Subcommand,
-                });
-                return;
+            if seg_cmd.sub.is_none() {
+                if self.env.is_subcommand(root, word) {
+                    seg_cmd.sub = Some(word.to_string());
+                    self.spans.push(Span {
+                        range,
+                        style: Style::Subcommand,
+                    });
+                    return;
+                }
+                if !after_bare_flag
+                    && self.env.has_subcommand_vocabulary(root)
+                    && !is_url(word)
+                    && !is_glob(word)
+                    && !is_number(word)
+                    && self.env.classify_path(word).is_none()
+                {
+                    let actively_typing = self.cursor_byte == Some(range.end);
+                    if !(actively_typing && self.env.is_subcommand_prefix(root, word)) {
+                        seg_cmd.done = true;
+                        self.spans.push(Span {
+                            range,
+                            style: Style::InvalidSubcommand,
+                        });
+                        return;
+                    }
+                }
+            } else if let Some(ref sub) = seg_cmd.sub {
+                if self.env.is_nested_subcommand(root, sub, word) {
+                    seg_cmd.done = true;
+                    self.spans.push(Span {
+                        range,
+                        style: Style::Subcommand,
+                    });
+                    return;
+                }
+                if !after_bare_flag
+                    && self.env.has_nested_subcommand_vocabulary(root, sub)
+                    && !is_url(word)
+                    && !is_glob(word)
+                    && !is_number(word)
+                    && self.env.classify_path(word).is_none()
+                {
+                    let actively_typing = self.cursor_byte == Some(range.end);
+                    if !(actively_typing && self.env.is_nested_subcommand_prefix(root, sub, word)) {
+                        seg_cmd.done = true;
+                        self.spans.push(Span {
+                            range,
+                            style: Style::InvalidSubcommand,
+                        });
+                        return;
+                    }
+                }
             }
         }
 

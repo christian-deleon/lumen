@@ -8,7 +8,8 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 ## Features
 
 - **Ghost & fuzzy autosuggestions** — scope- and frecency-ranked inline ghost text (preferring the current git repository, then current directory, then global history) across history, aliases, commands, dynamically discovered subcommands (`--help` tree cache + local `justfile`/`Makefile`), and paths, history-based next-command prediction on empty prompts, plus inline fuzzy replacement when no exact prefix matches.
-- **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
+- **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, unrecognized subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
+- **Offline typo fix ("did you mean")** — detects mistyped commands and subcommands offline using `$PATH`, builtins, aliases, discovered subcommands, and frecency; shows a dim inline `→ <fix>` preview while typing and a muted `did you mean:` hint after failed commands, applied on demand with `Alt+X` without auto-executing.
 - **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search (with `Ctrl+D` scope cycling across global, session, directory, git repo, and host), multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
 - **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix (preferring the current session before falling back to shared history); `Alt+S` toggles a leading `sudo ` without moving your cursor.
@@ -27,6 +28,7 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 | `↑` / `↓`                    | Prefix-filtered history navigation (prefers current session, then shared history)                                                       |
 | `Alt+S`                      | Toggle leading `sudo `                                                                                                                  |
 | `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                                                   |
+| `Alt+X`                      | Apply suggested typo fix (on the current line, or insert the last failed command's fix on an empty prompt)                              |
 | `Enter`                      | Expand and execute                                                                                                                      |
 
 ## Installation
