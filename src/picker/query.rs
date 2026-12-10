@@ -147,6 +147,13 @@ impl ParsedPickerQuery {
     }
 
     #[must_use]
+    pub(super) fn has_exit_filter(&self) -> bool {
+        self.filters
+            .iter()
+            .any(|f| matches!(f, HistoryFilter::Exit(_)))
+    }
+
+    #[must_use]
     pub(super) fn has_positive_text(&self) -> bool {
         self.text_query.has_positive_terms()
     }

@@ -30,6 +30,30 @@ pub struct LumosConfig {
     pub abbreviations: HashMap<String, String>,
     pub colors: ColorsConfig,
     pub history: HistoryConfig,
+    pub suggest: SuggestConfig,
+}
+
+/// Configuration for failure-aware suggestion ranking and destructive command gating.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SuggestConfig {
+    pub failure_ranking: bool,
+    pub gate_destructive: bool,
+    pub destructive_min_chars: usize,
+    pub destructive_extra: Vec<String>,
+    pub destructive_ignore: Vec<String>,
+}
+
+impl Default for SuggestConfig {
+    fn default() -> Self {
+        Self {
+            failure_ranking: true,
+            gate_destructive: true,
+            destructive_min_chars: 2,
+            destructive_extra: Vec::new(),
+            destructive_ignore: Vec::new(),
+        }
+    }
 }
 
 impl LumosConfig {
@@ -736,6 +760,19 @@ where
         "LUMOS_HISTORY_PREFER_SESSION",
         &mut cfg.history.prefer_session,
     );
+    apply(
+        "LUMOS_SUGGEST_FAILURE_RANKING",
+        &mut cfg.suggest.failure_ranking,
+    );
+    apply(
+        "LUMOS_SUGGEST_GATE_DESTRUCTIVE",
+        &mut cfg.suggest.gate_destructive,
+    );
+    if let Some(raw) = get("LUMOS_SUGGEST_DESTRUCTIVE_MIN_CHARS")
+        && let Ok(n) = raw.trim().parse::<usize>()
+    {
+        cfg.suggest.destructive_min_chars = n.min(64);
+    }
 }
 
 #[cfg(test)]
@@ -993,5 +1030,42 @@ bright_magenta = "#bb9af7"
         );
         std::fs::write(&path, huge).expect("write huge");
         assert_eq!(load_config_file(Some(&path)), LumosConfig::default());
+    }
+
+    #[test]
+    fn suggest_config_parses_toml_env_overrides_and_syncs_schema() {
+        let mut cfg = parse_config(
+            r#"
+[suggest]
+failure_ranking = false
+gate_destructive = false
+destructive_min_chars = 4
+destructive_extra = ["just nuke"]
+destructive_ignore = ["cp"]
+"#,
+        );
+        assert!(!cfg.suggest.failure_ranking);
+        assert!(!cfg.suggest.gate_destructive);
+        assert_eq!(cfg.suggest.destructive_min_chars, 4);
+        assert_eq!(cfg.suggest.destructive_extra, vec!["just nuke"]);
+        assert_eq!(cfg.suggest.destructive_ignore, vec!["cp"]);
+
+        let env: HashMap<&str, &str> = HashMap::from([
+            ("LUMOS_SUGGEST_FAILURE_RANKING", "1"),
+            ("LUMOS_SUGGEST_GATE_DESTRUCTIVE", "true"),
+            ("LUMOS_SUGGEST_DESTRUCTIVE_MIN_CHARS", "3"),
+        ]);
+        apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.suggest.failure_ranking);
+        assert!(cfg.suggest.gate_destructive);
+        assert_eq!(cfg.suggest.destructive_min_chars, 3);
+
+        let rendered = schema::render_default_config();
+        assert!(rendered.contains("[suggest]"));
+        assert!(rendered.contains("# failure_ranking = true"));
+        assert!(rendered.contains("# gate_destructive = true"));
+        assert!(rendered.contains("# destructive_min_chars = 2"));
+        assert!(rendered.contains("# destructive_extra = []"));
+        assert!(rendered.contains("# destructive_ignore = []"));
     }
 }

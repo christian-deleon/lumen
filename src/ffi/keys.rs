@@ -537,6 +537,8 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
         expanded_cmd: line.to_string(),
         timestamp: now,
         started_at,
+        cwd,
+        git_root,
     });
 }
 

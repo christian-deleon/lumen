@@ -5,13 +5,18 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::SuggestConfig;
 use crate::edit::{QuoteContext, quote_filename_for_shell};
 use crate::path_cache::is_slow_path_dir;
-use crate::stats::{StatEntry, StatsStore};
+use crate::safety::{is_destructive_command_word, is_destructive_subcommand_word};
+use crate::stats::{OutcomeStats, StatEntry, StatsStore};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::TreeIndex;
 
-use super::{SuggestScopeStats, expand_leading_alias_prefix};
+use super::{
+    SuggestScopeStats, adjusted_frecency, expand_leading_alias_prefix, is_majority_failing,
+    passes_destructive_history_gate,
+};
 
 const MAX_DIR_ENTRIES: usize = 500;
 
@@ -51,67 +56,143 @@ fn history_suffix<'a>(
     None
 }
 
+fn match_recency_history(
+    line: &str,
+    expanded_prefix: Option<&str>,
+    history: &[&str],
+    outcomes: Option<&HashMap<String, OutcomeStats>>,
+    aliases: &HashMap<String, String>,
+    suggest_cfg: &SuggestConfig,
+) -> Option<String> {
+    let mut fallback_failing: Option<&str> = None;
+    for &entry in history.iter().rev() {
+        let Some(suffix) = history_suffix(entry, line, expanded_prefix) else {
+            continue;
+        };
+        let outcome = outcomes.and_then(|m| m.get(entry)).copied();
+        if !passes_destructive_history_gate(entry, line, outcome, 1, aliases, suggest_cfg) {
+            continue;
+        }
+        if suggest_cfg.failure_ranking && is_majority_failing(outcome) {
+            if fallback_failing.is_none() {
+                fallback_failing = Some(suffix);
+            }
+            continue;
+        }
+        return Some(suffix.to_string());
+    }
+    fallback_failing.map(str::to_string)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_scoped_tiers(
+    line: &str,
+    exp: Option<&str>,
+    scopes: SuggestScopeStats<'_>,
+    outcomes: Option<&HashMap<String, OutcomeStats>>,
+    aliases: &HashMap<String, String>,
+    use_frecency: bool,
+    now: u64,
+    suggest_cfg: &SuggestConfig,
+) -> Option<String> {
+    if let Some(git_repo) = scopes.git_repo
+        && let Some(suffix) = match_scoped_history(
+            line,
+            exp,
+            git_repo,
+            scopes.directory,
+            scopes.git_repo_outcomes,
+            outcomes,
+            aliases,
+            use_frecency,
+            now,
+            suggest_cfg,
+        )
+    {
+        return Some(suffix);
+    }
+    if let Some(directory) = scopes.directory {
+        return match_scoped_history(
+            line,
+            exp,
+            directory,
+            None,
+            scopes.directory_outcomes,
+            outcomes,
+            aliases,
+            use_frecency,
+            now,
+            suggest_cfg,
+        );
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn match_history_frecency(
     line: &str,
     history: &[&str],
     stats: Option<&StatsStore>,
+    outcomes: Option<&HashMap<String, OutcomeStats>>,
     aliases: &HashMap<String, String>,
     scope_stats: Option<SuggestScopeStats<'_>>,
     now: u64,
+    suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
     let expanded_prefix = expand_leading_alias_prefix(line, aliases);
+    let exp = expanded_prefix.as_deref();
     let use_frecency = stats.is_some();
 
-    if let Some(scopes) = scope_stats {
-        if let Some(git_repo) = scopes.git_repo
-            && let Some(suffix) = match_scoped_history(
-                line,
-                expanded_prefix.as_deref(),
-                git_repo,
-                scopes.directory,
-                use_frecency,
-                now,
-            )
-        {
-            return Some(suffix);
-        }
-        if let Some(directory) = scopes.directory
-            && let Some(suffix) = match_scoped_history(
-                line,
-                expanded_prefix.as_deref(),
-                directory,
-                None,
-                use_frecency,
-                now,
-            )
-        {
-            return Some(suffix);
-        }
+    if let Some(scopes) = scope_stats
+        && let Some(suffix) = match_scoped_tiers(
+            line,
+            exp,
+            scopes,
+            outcomes,
+            aliases,
+            use_frecency,
+            now,
+            suggest_cfg,
+        )
+    {
+        return Some(suffix);
     }
 
     let Some(stats_store) = stats else {
-        return history
-            .iter()
-            .rev()
-            .find_map(|&entry| history_suffix(entry, line, expanded_prefix.as_deref()))
-            .map(str::to_string);
+        return match_recency_history(line, exp, history, outcomes, aliases, suggest_cfg);
     };
 
     let mut best: Option<(&str, f64, u64, usize)> = None;
     let mut seen: HashSet<&str> = HashSet::new();
 
     for (rev_idx, &entry) in history.iter().rev().enumerate() {
-        let Some(suffix) = history_suffix(entry, line, expanded_prefix.as_deref()) else {
+        let Some(suffix) = history_suffix(entry, line, exp) else {
             continue;
         };
         if !seen.insert(entry) {
             continue;
         }
+        let outcome = outcomes.and_then(|m| m.get(entry)).copied();
+        let entry_stat = stats_store.line_entry(entry);
+        let fallback_count = entry_stat.map_or(1, |s| s.count);
+        if !passes_destructive_history_gate(
+            entry,
+            line,
+            outcome,
+            fallback_count,
+            aliases,
+            suggest_cfg,
+        ) {
+            continue;
+        }
         #[allow(clippy::cast_precision_loss)]
         let fallback_score = 1.0 / (rev_idx as f64 + 2.0);
-        let (score, last_seen) = stats_store
-            .line_score(entry, now)
-            .unwrap_or((fallback_score, 0));
+        let (score, last_seen) = entry_stat.map_or((fallback_score, 0), |st| {
+            (
+                adjusted_frecency(st, outcome, now, suggest_cfg.failure_ranking),
+                st.last_seen,
+            )
+        });
         let rank = (suffix, score, last_seen, usize::MAX - rev_idx);
         if best.is_none_or(|b| is_better_history(rank, b)) {
             best = Some(rank);
@@ -119,13 +200,19 @@ pub(super) fn match_history_frecency(
     }
 
     for (entry, stat) in stats_store.iter_lines() {
-        let Some(suffix) = history_suffix(entry, line, expanded_prefix.as_deref()) else {
+        let Some(suffix) = history_suffix(entry, line, exp) else {
             continue;
         };
         if !seen.insert(entry) {
             continue;
         }
-        let rank = (suffix, stat.frecency(now), stat.last_seen, 0);
+        let outcome = outcomes.and_then(|m| m.get(entry)).copied();
+        if !passes_destructive_history_gate(entry, line, outcome, stat.count, aliases, suggest_cfg)
+        {
+            continue;
+        }
+        let score = adjusted_frecency(stat, outcome, now, suggest_cfg.failure_ranking);
+        let rank = (suffix, score, stat.last_seen, 0);
         if best.is_none_or(|b| is_better_history(rank, b)) {
             best = Some(rank);
         }
@@ -134,25 +221,39 @@ pub(super) fn match_history_frecency(
     best.map(|(suffix, _, _, _)| suffix.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_scoped_history(
     line: &str,
     expanded_prefix: Option<&str>,
     scope_map: &HashMap<String, StatEntry>,
     dir_tiebreak: Option<&HashMap<String, StatEntry>>,
+    scope_outcomes: Option<&HashMap<String, OutcomeStats>>,
+    global_outcomes: Option<&HashMap<String, OutcomeStats>>,
+    aliases: &HashMap<String, String>,
     use_frecency: bool,
     now: u64,
+    suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
-    // Tuple: (entry, suffix, score, last_seen, count, in_dir_tiebreak)
-    let mut best: Option<(&str, &str, f64, u64, u64, bool)> = None;
+    // Tuple: (entry, suffix, score, last_seen, count, in_dir_tiebreak, healthy)
+    let mut best: Option<(&str, &str, f64, u64, u64, bool, bool)> = None;
     for (entry, &stat) in scope_map {
         let Some(suffix) = history_suffix(entry, line, expanded_prefix) else {
             continue;
         };
+        let outcome = scope_outcomes
+            .and_then(|m| m.get(entry))
+            .copied()
+            .or_else(|| global_outcomes.and_then(|m| m.get(entry)).copied());
+        if !passes_destructive_history_gate(entry, line, outcome, stat.count, aliases, suggest_cfg)
+        {
+            continue;
+        }
         let score = if use_frecency {
-            stat.frecency(now)
+            adjusted_frecency(stat, outcome, now, suggest_cfg.failure_ranking)
         } else {
             0.0
         };
+        let healthy = !suggest_cfg.failure_ranking || !is_majority_failing(outcome);
         let in_dir = dir_tiebreak.is_some_and(|d| d.contains_key(entry));
         let cand = (
             entry.as_str(),
@@ -161,6 +262,7 @@ fn match_scoped_history(
             stat.last_seen,
             stat.count,
             in_dir,
+            healthy,
         );
         let is_better = match best {
             None => true,
@@ -176,7 +278,7 @@ fn match_scoped_history(
                         },
                     }
                 } else {
-                    match (cand.3, cand.4, cand.5).cmp(&(cur.3, cur.4, cur.5)) {
+                    match (cand.6, cand.3, cand.4, cand.5).cmp(&(cur.6, cur.3, cur.4, cur.5)) {
                         Ordering::Greater => true,
                         Ordering::Less => false,
                         Ordering::Equal => cand.0 < cur.0,
@@ -188,7 +290,7 @@ fn match_scoped_history(
             best = Some(cand);
         }
     }
-    best.map(|(_, suffix, _, _, _, _)| suffix.to_string())
+    best.map(|(_, suffix, _, _, _, _, _)| suffix.to_string())
 }
 
 fn is_better_history(a: (&str, f64, u64, usize), b: (&str, f64, u64, usize)) -> bool {
@@ -204,14 +306,22 @@ pub(super) fn match_command(
     commands: &HashSet<String>,
     stats: Option<&StatsStore>,
     now: u64,
+    suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
     if prefix.is_empty() || prefix.contains('/') {
         return None;
     }
+    let prefix_chars = prefix.chars().count();
 
     let mut best: Option<(&str, f64, u64)> = None;
     for cmd in commands {
         if cmd.len() <= prefix.len() || !cmd.starts_with(prefix) {
+            continue;
+        }
+        if suggest_cfg.gate_destructive
+            && prefix_chars < 3
+            && is_destructive_command_word(cmd, suggest_cfg).is_some()
+        {
             continue;
         }
         let (score, last_seen) = stats
@@ -272,10 +382,15 @@ pub(super) fn match_subcommand(
     stats: Option<&StatsStore>,
     now: u64,
     cwd: Option<&Path>,
+    suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
     if cmd.is_empty() || sub_prefix.is_empty() {
         return None;
     }
+    let short_prefix = suggest_cfg.gate_destructive && sub_prefix.chars().count() < 3;
+    let is_allowed_sub = |item: &str| {
+        !short_prefix || is_destructive_subcommand_word(cmd, item, suggest_cfg).is_none()
+    };
 
     let mut candidates: Vec<(String, usize)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -284,6 +399,7 @@ pub(super) fn match_subcommand(
         for (idx, item) in dynamic_local_subcommands(cmd, dir).into_iter().enumerate() {
             if item.len() > sub_prefix.len()
                 && item.starts_with(sub_prefix)
+                && is_allowed_sub(&item)
                 && seen.insert(item.clone())
             {
                 candidates.push((item, idx));
@@ -296,6 +412,7 @@ pub(super) fn match_subcommand(
         for (idx, item) in index.subcommands(cmd).iter().enumerate() {
             if item.len() > sub_prefix.len()
                 && item.starts_with(sub_prefix)
+                && is_allowed_sub(item)
                 && seen.insert(item.clone())
             {
                 candidates.push((item.clone(), base_offset + idx));
@@ -308,6 +425,7 @@ pub(super) fn match_subcommand(
         for (idx, item) in store.learned_subcommands(cmd).into_iter().enumerate() {
             if item.len() > sub_prefix.len()
                 && item.starts_with(sub_prefix)
+                && is_allowed_sub(item)
                 && seen.insert(item.to_string())
             {
                 candidates.push((item.to_string(), learned_offset + idx));
@@ -330,10 +448,15 @@ pub(super) fn match_nested_subcommand(
     trees: Option<&TreeIndex>,
     stats: Option<&StatsStore>,
     now: u64,
+    suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
     if cmd.is_empty() || sub.is_empty() || sub2_prefix.is_empty() {
         return None;
     }
+    let short_prefix = suggest_cfg.gate_destructive && sub2_prefix.chars().count() < 3;
+    let is_allowed_sub2 = |item: &str| {
+        !short_prefix || is_destructive_subcommand_word(cmd, item, suggest_cfg).is_none()
+    };
 
     let mut candidates: Vec<(String, usize)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -342,6 +465,7 @@ pub(super) fn match_nested_subcommand(
         for (idx, item) in index.nested_subcommands(cmd, sub).iter().enumerate() {
             if item.len() > sub2_prefix.len()
                 && item.starts_with(sub2_prefix)
+                && is_allowed_sub2(item)
                 && seen.insert(item.clone())
             {
                 candidates.push((item.clone(), idx));
@@ -358,6 +482,7 @@ pub(super) fn match_nested_subcommand(
         {
             if item.len() > sub2_prefix.len()
                 && item.starts_with(sub2_prefix)
+                && is_allowed_sub2(item)
                 && seen.insert(item.to_string())
             {
                 candidates.push((item.to_string(), learned_offset + idx));

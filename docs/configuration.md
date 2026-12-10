@@ -60,6 +60,13 @@ dedup_bash_histfile = false
 prefer_session = true
 ignore = []
 
+[suggest]
+failure_ranking = true     # demote frequently failing commands in suggestions and Ctrl+R
+gate_destructive = true
+destructive_min_chars = 2
+destructive_extra = []
+destructive_ignore = []
+
 [colors]
 # Optional palette overrides. Each field accepts:
 #   - raw SGR params: "1;36", "38;5;208"
@@ -113,32 +120,35 @@ Two features default to `false` to follow a conservative security posture out of
 
 Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 
-| Variable                            | Overrides                                                          |
-| ----------------------------------- | ------------------------------------------------------------------ |
-| `LUMOS_CONFIG`                      | Config file path                                                   |
-| `LUMOS_STATE_DIR`                   | State directory (default: `~/.local/state/lumos`)                  |
-| `LUMOS_THEME`                       | `theme` (`auto`, `omarchy`, or `ansi`)                             |
-| `NO_COLOR`                          | Standard no-color flag (disables syntax/tip colors when non-empty) |
-| `LUMOS_HIGHLIGHT`                   | `features.highlight`                                               |
-| `LUMOS_GHOST`                       | `features.suggest`                                                 |
-| `LUMOS_PREDICT_NEXT`                | `features.predict_next`                                            |
-| `LUMOS_FUZZY_SUGGEST`               | `features.fuzzy_suggest`                                           |
-| `LUMOS_FRECENCY`                    | `features.frecency`                                                |
-| `LUMOS_TAB_PICKER`                  | `features.tab_picker` (`LUMOS_FZF_TAB` also supported)             |
-| `LUMOS_SUBCOMMAND_TREE`             | `features.subcommand_tree`                                         |
-| `LUMOS_AUTO_PROBE`                  | `features.auto_probe`                                              |
-| `LUMOS_HISTORY_SEARCH`              | `features.history_search`                                          |
-| `LUMOS_HISTORY_PICKER`              | `features.history_picker`                                          |
-| `LUMOS_SUDO_TOGGLE`                 | `features.sudo_toggle`                                             |
-| `LUMOS_ALIAS_TIP`                   | `features.alias_remind`                                            |
-| `LUMOS_TYPO_FIX`                    | `features.typo_fix`                                                |
-| `LUMOS_ALIAS_EXPAND`                | `alias_expand.enabled`                                             |
-| `LUMOS_ALIAS_PREVIEW`               | `alias_expand.preview`                                             |
-| `LUMOS_DOT_EXPAND`                  | `dot_expand.enabled`                                               |
-| `LUMOS_HISTORY_STORE`               | `history.enabled`                                                  |
-| `LUMOS_HISTORY_SCRUB_SECRETS`       | `history.scrub_secrets`                                            |
-| `LUMOS_HISTORY_DROP_NOT_FOUND`      | `history.drop_not_found`                                           |
-| `LUMOS_HISTORY_EXPAND_HISTORICAL`   | `history.expand_historical`                                        |
-| `LUMOS_HISTORY_DEDUP_BASH_HISTFILE` | `history.dedup_bash_histfile`                                      |
-| `LUMOS_HISTORY_PREFER_SESSION`      | `history.prefer_session`                                           |
-| `LUMOS_REQUIRE_ATTESTATION`         | Require `gh attestation verify` in `install.sh` when set to `1`    |
+| Variable                              | Overrides                                                          |
+| ------------------------------------- | ------------------------------------------------------------------ |
+| `LUMOS_CONFIG`                        | Config file path                                                   |
+| `LUMOS_STATE_DIR`                     | State directory (default: `~/.local/state/lumos`)                  |
+| `LUMOS_THEME`                         | `theme` (`auto`, `omarchy`, or `ansi`)                             |
+| `NO_COLOR`                            | Standard no-color flag (disables syntax/tip colors when non-empty) |
+| `LUMOS_HIGHLIGHT`                     | `features.highlight`                                               |
+| `LUMOS_GHOST`                         | `features.suggest`                                                 |
+| `LUMOS_PREDICT_NEXT`                  | `features.predict_next`                                            |
+| `LUMOS_FUZZY_SUGGEST`                 | `features.fuzzy_suggest`                                           |
+| `LUMOS_FRECENCY`                      | `features.frecency`                                                |
+| `LUMOS_TAB_PICKER`                    | `features.tab_picker` (`LUMOS_FZF_TAB` also supported)             |
+| `LUMOS_SUBCOMMAND_TREE`               | `features.subcommand_tree`                                         |
+| `LUMOS_AUTO_PROBE`                    | `features.auto_probe`                                              |
+| `LUMOS_HISTORY_SEARCH`                | `features.history_search`                                          |
+| `LUMOS_HISTORY_PICKER`                | `features.history_picker`                                          |
+| `LUMOS_SUDO_TOGGLE`                   | `features.sudo_toggle`                                             |
+| `LUMOS_ALIAS_TIP`                     | `features.alias_remind`                                            |
+| `LUMOS_TYPO_FIX`                      | `features.typo_fix`                                                |
+| `LUMOS_ALIAS_EXPAND`                  | `alias_expand.enabled`                                             |
+| `LUMOS_ALIAS_PREVIEW`                 | `alias_expand.preview`                                             |
+| `LUMOS_DOT_EXPAND`                    | `dot_expand.enabled`                                               |
+| `LUMOS_HISTORY_STORE`                 | `history.enabled`                                                  |
+| `LUMOS_HISTORY_SCRUB_SECRETS`         | `history.scrub_secrets`                                            |
+| `LUMOS_HISTORY_DROP_NOT_FOUND`        | `history.drop_not_found`                                           |
+| `LUMOS_HISTORY_EXPAND_HISTORICAL`     | `history.expand_historical`                                        |
+| `LUMOS_HISTORY_DEDUP_BASH_HISTFILE`   | `history.dedup_bash_histfile`                                      |
+| `LUMOS_HISTORY_PREFER_SESSION`        | `history.prefer_session`                                           |
+| `LUMOS_SUGGEST_FAILURE_RANKING`       | `suggest.failure_ranking`                                          |
+| `LUMOS_SUGGEST_GATE_DESTRUCTIVE`      | `suggest.gate_destructive`                                         |
+| `LUMOS_SUGGEST_DESTRUCTIVE_MIN_CHARS` | `suggest.destructive_min_chars` (clamped to `0..=64`)              |
+| `LUMOS_REQUIRE_ATTESTATION`           | Require `gh attestation verify` in `install.sh` when set to `1`    |

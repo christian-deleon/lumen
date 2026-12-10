@@ -30,7 +30,7 @@ use crate::stats::{
 };
 use crate::suggest::{TransitionSample, TransitionSamples};
 
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 const BUSY_TIMEOUT_MS: u64 = 250;
 const MAX_SCOPES_PER_ENTRY: usize = 8;
 const PRUNE_BATCH_SLACK: usize = 250;
@@ -127,11 +127,13 @@ pub struct PickerHistorySnapshot {
     pub executions: HashMap<String, Vec<PickerExecution>>,
 }
 
-/// Per-command `(count, last_seen)` aggregates for the current git repository and directory.
+/// Per-command `(count, last_seen)` and outcome aggregates for the current git repository and directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SuggestScopeMaps {
     pub git_repo: HashMap<String, StatEntry>,
     pub directory: HashMap<String, StatEntry>,
+    pub git_repo_outcomes: HashMap<String, crate::stats::OutcomeStats>,
+    pub directory_outcomes: HashMap<String, crate::stats::OutcomeStats>,
 }
 
 /// Inputs for one-time auto-migration from legacy TSV files and `.bash_history`.
@@ -847,31 +849,40 @@ impl StateDb {
         })
     }
 
-    /// Aggregate `(count, last_seen)` per command for the current git repository and working
-    /// directory in a single WAL read snapshot for the prompt-boundary ghost-suggestion cache.
+    /// Aggregate `(count, last_seen)` and pass/fail outcomes per command for the current git
+    /// repository and working directory in a single WAL read snapshot for the prompt-boundary
+    /// ghost-suggestion cache.
     pub fn load_suggest_scope_stats(
         &mut self,
         cwd: &str,
         git_root: Option<&str>,
     ) -> Result<SuggestScopeMaps, DbError> {
         let tx = self.conn.transaction()?;
-        let git_repo = match git_root.filter(|s| !s.is_empty()) {
-            Some(root) => query_scoped_stats(
+        let (git_repo, git_repo_outcomes) = match git_root.filter(|s| !s.is_empty()) {
+            Some(root) => query_scoped_stats_with_outcomes(
                 &tx,
-                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                "SELECT expanded_cmd,
+                        COUNT(*),
+                        MAX(timestamp),
+                        SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN exit_code BETWEEN 1 AND 127 THEN 1 ELSE 0 END)
                  FROM history_events
                  WHERE git_root = ?1
                  GROUP BY expanded_cmd",
                 root,
             )?,
-            None => HashMap::new(),
+            None => (HashMap::new(), HashMap::new()),
         };
-        let directory = if cwd.is_empty() {
-            HashMap::new()
+        let (directory, directory_outcomes) = if cwd.is_empty() {
+            (HashMap::new(), HashMap::new())
         } else {
-            query_scoped_stats(
+            query_scoped_stats_with_outcomes(
                 &tx,
-                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                "SELECT expanded_cmd,
+                        COUNT(*),
+                        MAX(timestamp),
+                        SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN exit_code BETWEEN 1 AND 127 THEN 1 ELSE 0 END)
                  FROM history_events
                  WHERE cwd = ?1
                  GROUP BY expanded_cmd",
@@ -882,6 +893,8 @@ impl StateDb {
         Ok(SuggestScopeMaps {
             git_repo,
             directory,
+            git_repo_outcomes,
+            directory_outcomes,
         })
     }
 
@@ -897,7 +910,7 @@ impl StateDb {
             query_local_transitions(
                 &tx,
                 "WITH recent_local AS (
-                     SELECT id, session_id, timestamp, cwd, git_root, expanded_cmd
+                     SELECT id, session_id, timestamp, exit_code, cwd, git_root, expanded_cmd
                      FROM history_events
                      WHERE git_root = ?1
                        AND session_id != ''
@@ -913,7 +926,8 @@ impl StateDb {
                      n.expanded_cmd,
                      n.timestamp,
                      n.cwd,
-                     n.git_root
+                     n.git_root,
+                     n.exit_code
                  FROM recent_local n
                  JOIN history_events p
                    ON p.id = (
@@ -930,7 +944,7 @@ impl StateDb {
             query_local_transitions(
                 &tx,
                 "WITH recent_local AS (
-                     SELECT id, session_id, timestamp, cwd, git_root, expanded_cmd
+                     SELECT id, session_id, timestamp, exit_code, cwd, git_root, expanded_cmd
                      FROM history_events
                      WHERE cwd = ?1
                        AND session_id != ''
@@ -946,7 +960,8 @@ impl StateDb {
                      n.expanded_cmd,
                      n.timestamp,
                      n.cwd,
-                     n.git_root
+                     n.git_root,
+                     n.exit_code
                  FROM recent_local n
                  JOIN history_events p
                    ON p.id = (
@@ -979,6 +994,7 @@ fn map_transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionSam
         prev_timestamp: u64::try_from(prev_ts).unwrap_or(0),
         prev_duration_ms: prev_dur.map(|d| u64::try_from(d).unwrap_or(0)),
         next_cmd: row.get(4)?,
+        next_exit_code: row.get(8)?,
         next_timestamp: u64::try_from(next_ts).unwrap_or(0),
         next_cwd: row.get(6)?,
         next_git_root: row.get(7)?,
@@ -1021,6 +1037,7 @@ fn query_global_transitions(
                  LAG(actor) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_actor,
                  actor AS next_actor,
                  expanded_cmd AS next_cmd,
+                 exit_code AS next_exit_code,
                  timestamp AS next_timestamp,
                  cwd AS next_cwd,
                  git_root AS next_git_root
@@ -1034,7 +1051,8 @@ fn query_global_transitions(
              next_cmd,
              next_timestamp,
              next_cwd,
-             next_git_root
+             next_git_root,
+             next_exit_code
          FROM paired
          WHERE prev_cmd IS NOT NULL
            AND prev_actor = 'human'
@@ -1079,6 +1097,49 @@ fn bump_scoped_stat(map: &mut HashMap<String, StatEntry>, cmd: &str, timestamp: 
             },
         );
     }
+}
+
+type ScopedStatsWithOutcomes = (
+    HashMap<String, StatEntry>,
+    HashMap<String, crate::stats::OutcomeStats>,
+);
+
+fn query_scoped_stats_with_outcomes(
+    conn: &Connection,
+    sql: &str,
+    param: &str,
+) -> Result<ScopedStatsWithOutcomes, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([param], |row| {
+        let cmd: String = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        let last_seen: i64 = row.get(2)?;
+        let successes: i64 = row.get(3)?;
+        let failures: i64 = row.get(4)?;
+        let total = u64::try_from(count).unwrap_or(0);
+        Ok((
+            cmd,
+            StatEntry {
+                count: total,
+                last_seen: u64::try_from(last_seen).unwrap_or(0),
+            },
+            crate::stats::OutcomeStats {
+                total,
+                successes: u64::try_from(successes).unwrap_or(0),
+                failures: u64::try_from(failures).unwrap_or(0),
+            },
+        ))
+    })?;
+    let mut stats = HashMap::new();
+    let mut outcomes = HashMap::new();
+    for item in rows {
+        let (cmd, entry, outcome) = item?;
+        if !cmd.is_empty() && entry.count > 0 {
+            outcomes.insert(cmd.clone(), outcome);
+            stats.insert(cmd, entry);
+        }
+    }
+    Ok((stats, outcomes))
 }
 
 fn query_scoped_stats(
@@ -1292,6 +1353,35 @@ fn load_stats_store(conn: &Connection) -> Result<StatsStore, DbError> {
             },
         );
     }
+
+    let mut outcome_stmt = conn.prepare(
+        "SELECT expanded_cmd,
+                COUNT(*),
+                SUM(CASE WHEN exit_code = 0 THEN 1 ELSE 0 END),
+                SUM(CASE WHEN exit_code BETWEEN 1 AND 127 THEN 1 ELSE 0 END)
+         FROM history_events
+         GROUP BY expanded_cmd",
+    )?;
+    let outcome_rows = outcome_stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    for r in outcome_rows {
+        let (cmd, total, successes, failures) = r?;
+        store.insert_loaded_outcome(
+            &cmd,
+            crate::stats::OutcomeStats {
+                total: u64::try_from(total).unwrap_or(0),
+                successes: u64::try_from(successes).unwrap_or(0),
+                failures: u64::try_from(failures).unwrap_or(0),
+            },
+        );
+    }
+
     Ok(store)
 }
 
@@ -2380,7 +2470,7 @@ mod tests {
         }
 
         let db = StateDb::open(&db_path).expect("upgrade to v3");
-        assert_eq!(db.schema_version().expect("schema_version"), 3);
+        assert_eq!(db.schema_version().expect("schema_version"), SCHEMA_VERSION);
         let has_seq_idx: i64 = db
             .conn
             .query_row(
@@ -2521,5 +2611,211 @@ mod tests {
                 .iter()
                 .any(|s| s.next_cmd == "git status")
         );
+    }
+
+    #[test]
+    fn migrates_v3_database_to_v4_preserving_existing_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lumos.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE history_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp INTEGER NOT NULL,
+                    duration_ms INTEGER,
+                    exit_code INTEGER,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    git_root TEXT,
+                    host TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT 'human',
+                    agent TEXT,
+                    raw_cmd TEXT,
+                    expanded_cmd TEXT NOT NULL
+                );
+                INSERT INTO history_events (timestamp, exit_code, cwd, expanded_cmd)
+                VALUES (1000, 0, '/tmp', 'echo preserved');
+                PRAGMA user_version = 3;",
+            )
+            .expect("seed v3");
+        }
+
+        let db = StateDb::open(&db_path).expect("upgrade to v4");
+        assert_eq!(db.schema_version().expect("schema_version"), 4);
+        let has_idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_history_events_cmd_exit'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query sqlite_master");
+        assert_eq!(has_idx, 1);
+        assert_eq!(db.event_count().expect("event_count"), 1);
+    }
+
+    #[test]
+    fn load_hot_cache_aggregates_outcomes_and_treats_signals_and_nulls_as_neutral() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        let codes = [
+            Some(0),
+            Some(1),
+            Some(126),
+            Some(127),
+            Some(130),
+            Some(143),
+            None,
+        ];
+        for (idx, code) in codes.into_iter().enumerate() {
+            db.record_execution(
+                &ExecutionRecord {
+                    timestamp: 1000 + idx as u64,
+                    duration_ms: Some(10),
+                    exit_code: code,
+                    cwd: "/repos/app",
+                    git_root: Some("/repos/app"),
+                    host: "host-a",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: None,
+                    expanded_cmd: "mycmd run",
+                    scope: "/repos/app",
+                },
+                true,
+                true,
+                1000,
+            )
+            .expect("record");
+        }
+
+        let (_, stats) = db.load_hot_cache().expect("load_hot_cache");
+        assert_eq!(
+            stats.line_outcome("mycmd run"),
+            Some(crate::stats::OutcomeStats {
+                total: 7,
+                successes: 1,
+                failures: 3,
+            })
+        );
+
+        // Deleting a command clears its outcomes on the next reload.
+        assert!(db.delete_command("mycmd run").expect("delete"));
+        let (_, after_delete) = db.load_hot_cache().expect("reload");
+        assert_eq!(after_delete.line_outcome("mycmd run"), None);
+    }
+
+    #[test]
+    fn load_suggest_scope_stats_isolates_outcomes_by_git_repo_and_directory() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        for (ts, cwd, repo, code) in [
+            (1000, "/repos/a/sub", Some("/repos/a"), Some(0)),
+            (1001, "/repos/a/sub", Some("/repos/a"), Some(0)),
+            (1002, "/repos/b/sub", Some("/repos/b"), Some(1)),
+            (1003, "/repos/b/sub", Some("/repos/b"), Some(2)),
+        ] {
+            db.record_execution(
+                &ExecutionRecord {
+                    timestamp: ts,
+                    duration_ms: Some(10),
+                    exit_code: code,
+                    cwd,
+                    git_root: repo,
+                    host: "host-a",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: None,
+                    expanded_cmd: "just check",
+                    scope: repo.unwrap_or(cwd),
+                },
+                true,
+                true,
+                1000,
+            )
+            .expect("record");
+        }
+
+        let scope_a = db
+            .load_suggest_scope_stats("/repos/a/sub", Some("/repos/a"))
+            .expect("scope a");
+        assert_eq!(
+            scope_a.git_repo_outcomes.get("just check"),
+            Some(&crate::stats::OutcomeStats {
+                total: 2,
+                successes: 2,
+                failures: 0,
+            })
+        );
+        assert_eq!(
+            scope_a.directory_outcomes.get("just check"),
+            Some(&crate::stats::OutcomeStats {
+                total: 2,
+                successes: 2,
+                failures: 0,
+            })
+        );
+
+        let scope_b = db
+            .load_suggest_scope_stats("/repos/b/sub", Some("/repos/b"))
+            .expect("scope b");
+        assert_eq!(
+            scope_b.git_repo_outcomes.get("just check"),
+            Some(&crate::stats::OutcomeStats {
+                total: 2,
+                successes: 0,
+                failures: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn load_transition_samples_includes_next_command_exit_code() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        for (ts, cmd, code) in [
+            (1000, "git pull", Some(0)),
+            (1005, "just broken", Some(1)),
+            (1010, "just check", Some(0)),
+        ] {
+            db.record_execution(
+                &ExecutionRecord {
+                    timestamp: ts,
+                    duration_ms: Some(10),
+                    exit_code: code,
+                    cwd: "/repos/app",
+                    git_root: Some("/repos/app"),
+                    host: "host-a",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: None,
+                    expanded_cmd: cmd,
+                    scope: "/repos/app",
+                },
+                true,
+                true,
+                1000,
+            )
+            .expect("record");
+        }
+
+        let samples = db
+            .load_transition_samples("/repos/app", Some("/repos/app"))
+            .expect("load transitions");
+        let local_broken = samples
+            .local
+            .iter()
+            .find(|s| s.prev_cmd == "git pull" && s.next_cmd == "just broken")
+            .expect("local broken transition");
+        assert_eq!(local_broken.next_exit_code, Some(1));
+
+        let global_ok = samples
+            .global
+            .iter()
+            .find(|s| s.prev_cmd == "just broken" && s.next_cmd == "just check")
+            .expect("global ok transition");
+        assert_eq!(global_ok.next_exit_code, Some(0));
     }
 }

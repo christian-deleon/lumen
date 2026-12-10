@@ -18,7 +18,7 @@ use crate::history::{contains_secret, delete_history_entry_file};
 use crate::picker::{
     ItemScopeEntry, ItemScopes, ItemSource, PickerExecution, PickerItem, PickerState, ScopeLabels,
 };
-use crate::stats::{StatEntry, now_epoch, scope_label};
+use crate::stats::{OutcomeStats, StatEntry, now_epoch, scope_label};
 use crate::tree::{
     MAX_FANOUT_FOR_DEEP_CRAWL, TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
     merge_tree_entries, parse_tree_line, scope_tree_query,
@@ -84,7 +84,9 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             (!cwd_str.is_empty()).then_some(cwd_str),
             home,
             tz_offset_secs,
-        );
+        )
+        .with_failure_ranking(cfg.suggest.failure_ranking)
+        .with_fallback_outcomes(snapshot.fallback_outcomes);
         let chosen = with_cooked_tty(sym, || {
             run_native_picker(
                 &mut picker,
@@ -112,6 +114,7 @@ struct HistoryPickerSnapshot {
     catalog_items: Vec<PickerItem>,
     scope_labels: ScopeLabels,
     cwd_pool: Vec<String>,
+    fallback_outcomes: HashMap<String, OutcomeStats>,
     path_bins: HashSet<String>,
     aliases_map: HashMap<String, String>,
     ls_colors: LsColors,
@@ -189,12 +192,18 @@ fn collect_history_picker_snapshot(
         &mut db_snap.executions,
         now,
     );
+    let fallback_outcomes = if cfg.history.enabled && !st.history.is_empty() {
+        HashMap::new()
+    } else {
+        st.stats.outcomes().clone()
+    };
     let cat_items = build_catalog_items(&st);
     HistoryPickerSnapshot {
         history_items: hist_items,
         catalog_items: cat_items,
         scope_labels,
         cwd_pool: db_snap.cwd_pool,
+        fallback_outcomes,
         path_bins: st.path_bins.clone(),
         aliases_map: st.aliases_map.clone(),
         ls_colors: st.ls_colors.clone(),
@@ -320,15 +329,17 @@ fn build_structured_history_items(
             || legacy_in_scope
             || dir_opt.is_some();
         let item_executions = executions.remove(&entry.cmd).unwrap_or_default();
+        let entry_frec = StatEntry {
+            count: entry.count,
+            last_seen: entry.timestamp,
+        }
+        .frecency(now);
         hist_items.push(PickerItem {
             text: entry.cmd.clone(),
             description: String::new(),
             recency_rank: rank,
             timestamp,
-            frecency: frec.max(
-                #[allow(clippy::cast_precision_loss)]
-                (entry.count as f64),
-            ),
+            frecency: frec.max(entry_frec),
             dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
             in_current_scope: in_scope,
             scopes,
