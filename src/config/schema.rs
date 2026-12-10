@@ -169,6 +169,13 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
     },
     ConfigOption {
         section: Some("history"),
+        key: "prefer_session",
+        aliases: &[],
+        default_toml: "true",
+        description: "Prefer current-session history before shared history on Up-arrow",
+    },
+    ConfigOption {
+        section: Some("history"),
         key: "ignore",
         aliases: &[],
         default_toml: "[]",
