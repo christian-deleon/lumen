@@ -147,11 +147,7 @@ fn is_valid_sample(sample: &TransitionSample, bucket: ExitBucket, cwd: Option<&s
         return false;
     }
     let next_cmd = sample.next_cmd.trim();
-    if next_cmd.is_empty() || has_terminal_control_chars(next_cmd) || is_redundant_cd(next_cmd, cwd)
-    {
-        return false;
-    }
-    true
+    !next_cmd.is_empty() && !has_terminal_control_chars(next_cmd) && !is_redundant_cd(next_cmd, cwd)
 }
 
 fn is_globally_safe(
