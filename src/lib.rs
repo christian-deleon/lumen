@@ -18,3 +18,4 @@ pub mod stats;
 pub mod subcommands;
 pub mod suggest;
 pub mod tree;
+pub mod typo;
