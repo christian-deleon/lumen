@@ -35,6 +35,8 @@ CREATE INDEX IF NOT EXISTS idx_history_events_cwd
     ON history_events(cwd, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_history_events_git_root
     ON history_events(git_root, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_history_events_host
+    ON history_events(host, timestamp DESC);
 
 CREATE TABLE IF NOT EXISTS commands (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -87,6 +89,11 @@ CREATE TABLE IF NOT EXISTS frecency_stats (
 ) WITHOUT ROWID;
 ";
 
+const SCHEMA_V2_UPGRADE: &str = "
+CREATE INDEX IF NOT EXISTS idx_history_events_host
+    ON history_events(host, timestamp DESC);
+";
+
 pub(super) fn migrate_schema(conn: &mut Connection) -> Result<(), DbError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
@@ -97,6 +104,10 @@ pub(super) fn migrate_schema(conn: &mut Connection) -> Result<(), DbError> {
     let locked_version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if locked_version < 1 {
         tx.execute_batch(SCHEMA_V1)?;
+    } else if locked_version < 2 {
+        tx.execute_batch(SCHEMA_V2_UPGRADE)?;
+    }
+    if locked_version < SCHEMA_VERSION {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
