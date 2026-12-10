@@ -1742,18 +1742,39 @@ fn offline_typo_fix_inline_preview_right_arrow_guard_and_post_failure_alt_x() {
     let lib = shared_lib_path();
     let tmp = tempfile::tempdir().expect("tempdir");
     let state_dir = tmp.path().join("state");
-    fs::create_dir_all(&state_dir).expect("mkdir state");
+    let trees_dir = state_dir.join("trees");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&trees_dir).expect("mkdir trees");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::write(
+        trees_dir.join("demo_cli.tsv"),
+        "# v2 mtime=1 size=10 cmd=demo_cli\napply\tApply changes\nplan\tPlan changes\n",
+    )
+    .expect("write demo_cli tree");
+    let demo_cli = bin_dir.join("demo_cli");
+    fs::write(
+        &demo_cli,
+        "#!/bin/sh\nif [ \"$1\" = \"apply\" ]; then echo applied_ok; exit 0; fi\necho \"unknown: $1\" >&2\nexit 1\n",
+    )
+    .expect("write demo_cli");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&demo_cli, fs::Permissions::from_mode(0o755)).expect("chmod demo_cli");
+    }
 
     let rc = tmp.path().join("bashrc_typo");
     fs::write(
         &rc,
         format!(
-            "export LUMOS_STATE_DIR='{}'\n\
+            "export PATH='{}:$PATH'\n\
+             export LUMOS_STATE_DIR='{}'\n\
              export HISTFILE='{}'\n\
              export PS1='TYPO> '\n\
              enable -f '{}' lumos\n\
              lumos init\n\
              lumos status\n",
+            bin_dir.display(),
             state_dir.display(),
             tmp.path().join("bash_history").display(),
             lib.display()
@@ -1803,6 +1824,24 @@ fn offline_typo_fix_inline_preview_right_arrow_guard_and_post_failure_alt_x() {
         .write_all(b"\x1bx\r")
         .expect("alt+x applies inline typo fix");
     expect_out(&mut master, &mut t, "typo_inline_ok\r\n");
+    expect_out(&mut master, &mut t, "TYPO> ");
+
+    // 4. A mistyped subcommand that exits non-zero (not 127) must still trigger post-failure
+    //    `did you mean:` even though `on_accept_line` recorded it in StatsStore.
+    t.clear();
+    master
+        .write_all(b"demo_cli appyl\r")
+        .expect("run mistyped subcommand");
+    expect_out(&mut master, &mut t, "unknown: appyl");
+    expect_out(&mut master, &mut t, "did you mean: demo_cli apply");
+    expect_out(&mut master, &mut t, "(Alt+X)");
+    expect_out(&mut master, &mut t, "TYPO> ");
+
+    t.clear();
+    master
+        .write_all(b"\x1bx\r")
+        .expect("alt+x applies subcommand post-fail fix");
+    expect_out(&mut master, &mut t, "applied_ok\r\n");
     expect_out(&mut master, &mut t, "TYPO> ");
 
     let _ = master.write_all(b"exit\r");

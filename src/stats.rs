@@ -219,6 +219,11 @@ impl StatsStore {
             .map(|e| (e.frecency(now), e.last_seen))
     }
 
+    pub fn subcommand_count(&self, cmd: &str, sub: &str) -> u64 {
+        let key = format!("{cmd} {sub}");
+        self.subcommands.get(&key).map_or(0, |e| e.count)
+    }
+
     pub fn nested_subcommand_score(
         &self,
         cmd: &str,

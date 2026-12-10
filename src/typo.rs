@@ -169,8 +169,8 @@ fn fix_subcommand_tokens(
     let resolved = resolve_alias_target(effective_cmd, alias_val);
     let root = resolved.resolved.as_str();
 
-    let (auth_subs, learned_subs) = collect_subcommand_candidates(ctx, root);
-    if auth_subs.is_empty() && learned_subs.is_empty() {
+    let candidates = collect_subcommand_candidates(ctx, root);
+    if candidates.auth.is_empty() && candidates.learned.is_empty() {
         return;
     }
 
@@ -183,16 +183,21 @@ fn fix_subcommand_tokens(
     };
 
     let is_valid_sub = |word: &str| {
-        auth_subs.iter().any(|s| s == word)
-            || learned_subs.iter().any(|(s, _)| s == word)
+        candidates.auth.iter().any(|s| s == word)
+            || (!candidates.has_authoritative_tree
+                && candidates.learned.iter().any(|(s, _)| s == word))
             || ctx.commands.contains(&format!("{root}-{word}"))
     };
     let is_valid_nested = |sub: &str, word: &str| {
-        ctx.trees
-            .is_some_and(|t| t.nested_subcommands(root, sub).iter().any(|s| s == word))
-            || ctx
-                .stats
+        let auth_nested = ctx
+            .trees
+            .map_or(&[][..], |t| t.nested_subcommands(root, sub));
+        if auth_nested.is_empty() {
+            ctx.stats
                 .is_some_and(|s| s.has_nested_subcommand(root, sub, word))
+        } else {
+            auth_nested.iter().any(|s| s == word)
+        }
     };
 
     let slots = find_subcommand_slots(
@@ -210,9 +215,8 @@ fn fix_subcommand_tokens(
         if is_valid_sub(word) {
             active_sub = Some(word.to_string());
         } else if is_subcommand_typo_eligible(word)
-            && !is_active_sub_prefix(ctx, root, word, prim_range.end, &auth_subs, &learned_subs)
-            && let Some(fixed_sub) =
-                find_best_subcommand(ctx, root, word, &auth_subs, &learned_subs, scratch)
+            && !is_active_sub_prefix(ctx, root, word, prim_range.end, &candidates)
+            && let Some(fixed_sub) = find_best_subcommand(ctx, root, word, &candidates, scratch)
         {
             edits.push((prim_range.clone(), fixed_sub.clone()));
             active_sub = Some(fixed_sub);
@@ -262,19 +266,25 @@ fn is_active_command_prefix(ctx: &TypoContext<'_>, word: &str, token_end: usize)
         || ctx.aliases.keys().any(|a| a.starts_with(word))
 }
 
+struct SubcommandCandidates {
+    auth: Vec<String>,
+    has_authoritative_tree: bool,
+    learned: Vec<(String, u64)>,
+}
+
 fn is_active_sub_prefix(
     ctx: &TypoContext<'_>,
     root: &str,
     word: &str,
     token_end: usize,
-    auth_subs: &[String],
-    learned_subs: &[(String, u64)],
+    candidates: &SubcommandCandidates,
 ) -> bool {
     if ctx.cursor_byte != Some(token_end) {
         return false;
     }
-    if auth_subs.iter().any(|s| s.starts_with(word))
-        || learned_subs.iter().any(|(s, _)| s.starts_with(word))
+    if candidates.auth.iter().any(|s| s.starts_with(word))
+        || (!candidates.has_authoritative_tree
+            && candidates.learned.iter().any(|(s, _)| s.starts_with(word)))
     {
         return true;
     }
@@ -282,15 +292,14 @@ fn is_active_sub_prefix(
     ctx.commands.iter().any(|b| b.starts_with(&plugin_prefix))
 }
 
-fn collect_subcommand_candidates(
-    ctx: &TypoContext<'_>,
-    root: &str,
-) -> (Vec<String>, Vec<(String, u64)>) {
+fn collect_subcommand_candidates(ctx: &TypoContext<'_>, root: &str) -> SubcommandCandidates {
     let mut auth = Vec::new();
     let mut seen = HashSet::new();
+    let mut has_authoritative_tree = false;
 
     if let Some(trees) = ctx.trees {
         for sub in trees.subcommands(root) {
+            has_authoritative_tree = true;
             if seen.insert(sub.clone()) {
                 auth.push(sub.clone());
             }
@@ -301,6 +310,7 @@ fn collect_subcommand_candidates(
         && !is_slow_path_dir(dir)
     {
         for sub in dynamic_local_subcommands(root, dir) {
+            has_authoritative_tree = true;
             if seen.insert(sub.clone()) {
                 auth.push(sub);
             }
@@ -318,18 +328,22 @@ fn collect_subcommand_candidates(
     }
 
     let mut learned: Vec<(String, u64)> = Vec::new();
-    if let Some(stats) = ctx.stats {
+    if !has_authoritative_tree && let Some(stats) = ctx.stats {
         for sub in stats.learned_subcommands(root) {
             if seen.insert(sub.to_string()) {
-                let count = stats
-                    .subcommand_score(root, sub, ctx.now)
-                    .map_or(0, |(_, c)| c);
-                learned.push((sub.to_string(), count));
+                let count = stats.subcommand_count(root, sub);
+                if count >= 2 {
+                    learned.push((sub.to_string(), count));
+                }
             }
         }
     }
 
-    (auth, learned)
+    SubcommandCandidates {
+        auth,
+        has_authoritative_tree,
+        learned,
+    }
 }
 
 fn find_best_command<'a>(
@@ -383,8 +397,7 @@ fn find_best_subcommand(
     ctx: &TypoContext<'_>,
     root: &str,
     word: &str,
-    auth_subs: &[String],
-    learned_subs: &[(String, u64)],
+    candidates: &SubcommandCandidates,
     scratch: &mut TypoScratch,
 ) -> Option<String> {
     let max_dist = max_edit_distance(word.len());
@@ -394,7 +407,7 @@ fn find_best_subcommand(
 
     let mut best: Option<(i32, &str)> = None;
 
-    for cand in auth_subs {
+    for cand in &candidates.auth {
         if cand.len() < 2 || cand.eq_ignore_ascii_case(word) {
             continue;
         }
@@ -418,10 +431,9 @@ fn find_best_subcommand(
     }
 
     // Also consider learned subcommands with repeated usage (>= 2) when no authoritative
-    // TreeIndex / local recipe matched tightly (e.g. `git` has `git-lfs` plugin on $PATH
-    // even before `git --help` has been probed).
+    // TreeIndex / local recipe exists for `root`.
     let learned_max = max_dist.min(if word.len() >= 5 { 2 } else { 1 });
-    for (cand, count) in learned_subs {
+    for (cand, count) in &candidates.learned {
         if *count < 2 || cand.len() < 2 || cand.eq_ignore_ascii_case(word) {
             continue;
         }
@@ -956,6 +968,66 @@ mod tests {
         };
         assert_eq!(
             suggest_typo_fix(&ctx2, &mut scratch).map(|f| f.fixed_line),
+            Some("git status".to_string())
+        );
+    }
+
+    #[test]
+    fn stats_recorded_failed_subcommand_does_not_suppress_typo_fix() {
+        let mut cmds = base_commands();
+        cmds.insert("tofu".to_string());
+        let aliases = HashMap::new();
+        let trees = TreeIndex::from_command_paths(["tofu apply", "tofu plan", "kubectl get pods"]);
+        let mut stats = StatsStore::default();
+        // `on_accept_line` records commands before execution, so a mistyped subcommand
+        // that exits non-zero (not 127) is already present in `StatsStore` when
+        // post-failure `did you mean:` runs—and even across repeated typos.
+        stats.record("tofu appyl", 1000);
+        stats.record("tofu appyl", 1005);
+        stats.record("kubectl get pdos", 1006);
+        stats.record("git status", 1000);
+        stats.record("git status", 1002);
+        stats.record("git stauts", 1008);
+        let mut scratch = TypoScratch::default();
+
+        // 1. Authoritative TreeIndex exists for `tofu`: learned stats must not mark `appyl` valid.
+        let tofu_ctx = TypoContext {
+            line: "tofu appyl",
+            cursor_byte: None,
+            commands: &cmds,
+            aliases: &aliases,
+            trees: Some(&trees),
+            stats: Some(&stats),
+            scope_stats: SuggestScopeStats::default(),
+            history: &[],
+            cwd: None,
+            now: 1010,
+        };
+        assert_eq!(
+            suggest_typo_fix(&tofu_ctx, &mut scratch).map(|f| f.fixed_line),
+            Some("tofu apply".to_string())
+        );
+
+        // 2. Authoritative nested TreeIndex exists for `kubectl get`: learned stats must not
+        //    mark `pdos` valid.
+        let nested_ctx = TypoContext {
+            line: "kubectl get pdos",
+            ..tofu_ctx
+        };
+        assert_eq!(
+            suggest_typo_fix(&nested_ctx, &mut scratch).map(|f| f.fixed_line),
+            Some("kubectl get pods".to_string())
+        );
+
+        // 3. No TreeIndex for `git`: a single-use learned subcommand (`git stauts`, count=1)
+        //    must not be treated as valid, so `git status` (count=2) is suggested.
+        let uncached_ctx = TypoContext {
+            line: "git stauts",
+            trees: None,
+            ..tofu_ctx
+        };
+        assert_eq!(
+            suggest_typo_fix(&uncached_ctx, &mut scratch).map(|f| f.fixed_line),
             Some("git status".to_string())
         );
     }
