@@ -13,6 +13,7 @@ pub mod history;
 pub mod path_cache;
 pub mod picker;
 pub mod render;
+pub mod safety;
 pub mod shell;
 pub mod stats;
 pub mod subcommands;
