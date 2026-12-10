@@ -378,6 +378,14 @@ fn finalize_previous_command(
             dropped_not_found: true,
         });
     }
+    st.stats
+        .record_outcome(&pending.expanded_cmd, Some(exit_code));
+    st.scoped_suggest.record_outcome(
+        &pending.expanded_cmd,
+        pending.cwd.as_deref(),
+        pending.git_root.as_deref(),
+        exit_code,
+    );
     if cfg.history.enabled {
         st.history
             .update_exit_code_in_memory(&pending.expanded_cmd, pending.timestamp, exit_code);
@@ -428,8 +436,8 @@ fn update_empty_prompt_prediction(
         now: now_epoch(),
         samples: &samples,
         scope_stats: Some(scope_stats),
-        aliases: None,
-        suggest_cfg: None,
+        aliases: Some(&st.aliases_map),
+        suggest_cfg: Some(&cfg.suggest),
     })
     .filter(|g| !g.is_empty() && !has_terminal_control_chars(g));
 }
@@ -475,7 +483,7 @@ fn compute_display_ghost(
             cursor_byte,
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
-            outcomes: None,
+            outcomes: Some(st.stats.outcomes()),
             trees: Some(&st.tree_index),
             now,
             commands: &st.all_commands,
@@ -483,7 +491,7 @@ fn compute_display_ghost(
             cwd,
             home,
             scope_stats: Some(st.scoped_suggest.as_scope_stats()),
-            suggest_cfg: None,
+            suggest_cfg: Some(&cfg.suggest),
         })
         .filter(|g| !has_terminal_control_chars(g))
     } else if line.is_empty()
@@ -575,7 +583,7 @@ fn compute_display_ghost(
                 cursor_byte,
                 history: &hist_refs,
                 stats: want_frecency.then_some(&st.stats),
-                outcomes: None,
+                outcomes: Some(st.stats.outcomes()),
                 trees: Some(&st.tree_index),
                 now,
                 commands: &st.all_commands,
@@ -584,7 +592,7 @@ fn compute_display_ghost(
                 cwd,
                 first_word_valid,
                 limit: 8,
-                suggest_cfg: None,
+                suggest_cfg: Some(&cfg.suggest),
             })
             .into_iter()
             .filter(|m| !has_terminal_control_chars(m))

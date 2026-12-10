@@ -1849,3 +1849,188 @@ fn offline_typo_fix_inline_preview_right_arrow_guard_and_post_failure_alt_x() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn live_shell_demotes_failing_commands_preserves_sigint_and_gates_destructive_ghosts() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::write(tmp.path().join("src_one.txt"), "hello\n").expect("write src_one.txt");
+    fs::write(tmp.path().join("target_one.txt"), "bye\n").expect("write target_one.txt");
+
+    let mycmd = bin_dir.join("mycmd");
+    fs::write(
+        &mycmd,
+        "#!/bin/sh\n\
+         case \"$1\" in\n\
+           --working) echo RUN_WORKING; exit 0 ;;\n\
+           --failing) echo RUN_FAILING; exit 1 ;;\n\
+           -f-once)   echo RUN_ONCE; exit 0 ;;\n\
+           -f-follow) echo RUN_FOLLOW; exit 130 ;;\n\
+         esac\n",
+    )
+    .expect("write mycmd");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mycmd, fs::Permissions::from_mode(0o755)).expect("chmod mycmd");
+    }
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "cd '{}'\n\
+             export PATH='{}':\"$PATH\"\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             export HISTFILE='{}'\n\
+             export PS1='SAFE> '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n\
+             lumos status\n",
+            tmp.path().display(),
+            bin_dir.display(),
+            state_dir.display(),
+            tmp.path().join("bash_history").display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut t = String::new();
+    expect_out(&mut master, &mut t, "failure_ranking=true");
+    expect_out(&mut master, &mut t, "gate_destructive=true");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // 1. Failing command demotion: 1 pass (`mycmd --working`) beats 3 recent fails (`mycmd --failing`).
+    for (cmd, marker) in [
+        ("mycmd --working", "RUN_WORKING\r\n"),
+        ("mycmd --failing", "RUN_FAILING\r\n"),
+        ("mycmd --failing", "RUN_FAILING\r\n"),
+        ("mycmd --failing", "RUN_FAILING\r\n"),
+    ] {
+        t.clear();
+        master
+            .write_all(format!("{cmd}\r").as_bytes())
+            .expect("run cmd");
+        expect_out(&mut master, &mut t, marker);
+        expect_out(&mut master, &mut t, "SAFE> ");
+    }
+
+    t.clear();
+    master.write_all(b"mycmd --").expect("type prefix");
+    expect_out(&mut master, &mut t, "working");
+    master.write_all(b"\x1b[C\r").expect("accept + enter");
+    expect_out(&mut master, &mut t, "RUN_WORKING\r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // 2. Exit 130 (SIGINT) is neutral and not penalized against an older passing sibling.
+    for (cmd, marker) in [
+        ("mycmd -f-once", "RUN_ONCE\r\n"),
+        ("mycmd -f-follow", "RUN_FOLLOW\r\n"),
+        ("mycmd -f-follow", "RUN_FOLLOW\r\n"),
+        ("mycmd -f-follow", "RUN_FOLLOW\r\n"),
+    ] {
+        t.clear();
+        master
+            .write_all(format!("{cmd}\r").as_bytes())
+            .expect("run sigint cmd");
+        expect_out(&mut master, &mut t, marker);
+        expect_out(&mut master, &mut t, "SAFE> ");
+    }
+
+    t.clear();
+    master.write_all(b"mycmd -f-").expect("type sigint prefix");
+    expect_out(&mut master, &mut t, "follow");
+    master
+        .write_all(b"\x1b[C\r")
+        .expect("accept sigint + enter");
+    expect_out(&mut master, &mut t, "RUN_FOLLOW\r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // 3. Destructive gating: Mutate (`cp`) after 1 run, Destroy (`rm -f`) after 2 runs.
+    for cmd in ["cp src_one.txt dst_one.txt", "rm -f target_one.txt"] {
+        t.clear();
+        master
+            .write_all(format!("{cmd}\r").as_bytes())
+            .expect("run destructive seed");
+        expect_out(&mut master, &mut t, "SAFE> ");
+    }
+
+    // `cp ` stays un-ghosted (0 target chars).
+    t.clear();
+    master.write_all(b"cp ").expect("type cp space");
+    expect_out(&mut master, &mut t, "cp ");
+    master
+        .write_all(b"\x1b[C\x01echo 'BUF=\x05'\r")
+        .expect("inspect cp space buffer");
+    expect_out(&mut master, &mut t, "BUF=cp \r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // `cp sr` completes after 1 good run.
+    t.clear();
+    master.write_all(b"cp sr").expect("type cp sr");
+    expect_out(&mut master, &mut t, "c_one.txt dst_one.txt");
+    master
+        .write_all(b"\x1b[C\x01echo 'BUF=\x05'\r")
+        .expect("inspect cp sr buffer");
+    expect_out(&mut master, &mut t, "BUF=cp src_one.txt dst_one.txt\r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // `rm `, `rm -f `, and (after only 1 run) `rm -f ta` all stay un-ghosted.
+    for blocked in ["rm ", "rm -f ", "rm -f ta"] {
+        t.clear();
+        master.write_all(blocked.as_bytes()).expect("type blocked");
+        expect_out(&mut master, &mut t, blocked);
+        master
+            .write_all(b"\x1b[C\x01echo 'BUF=\x05'\r")
+            .expect("inspect blocked buffer");
+        expect_out(&mut master, &mut t, &format!("BUF={blocked}\r\n"));
+        expect_out(&mut master, &mut t, "SAFE> ");
+    }
+
+    // After a 2nd successful `rm -f target_one.txt`, `rm -f ta` completes.
+    t.clear();
+    master
+        .write_all(b"rm -f target_one.txt\r")
+        .expect("2nd rm run");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    t.clear();
+    master.write_all(b"rm -f ta").expect("type rm -f ta");
+    expect_out(&mut master, &mut t, "rget_one.txt");
+    master
+        .write_all(b"\x1b[C\x01echo 'BUF=\x05'\r")
+        .expect("inspect allowed rm buffer");
+    expect_out(&mut master, &mut t, "BUF=rm -f target_one.txt\r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    // Turning off the destructive gate via env var lifts it immediately on the next prompt.
+    t.clear();
+    master
+        .write_all(b"export LUMOS_SUGGEST_GATE_DESTRUCTIVE=0\r")
+        .expect("disable destructive gate");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    t.clear();
+    master.write_all(b"rm ").expect("type rm with gate off");
+    expect_out(&mut master, &mut t, "-f target_one.txt");
+    master
+        .write_all(b"\x1b[C\x01echo 'BUF=\x05'\r")
+        .expect("inspect ungated rm buffer");
+    expect_out(&mut master, &mut t, "BUF=rm -f target_one.txt\r\n");
+    expect_out(&mut master, &mut t, "SAFE> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

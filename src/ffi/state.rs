@@ -19,7 +19,7 @@ use crate::expand::expand_line;
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
 use crate::history::{HistoryStore, contains_secret, trim_trailing_unescaped_whitespace};
 use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
-use crate::stats::{StatEntry, StatsStore, resolve_git_root};
+use crate::stats::{OutcomeStats, StatEntry, StatsStore, resolve_git_root};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
@@ -36,6 +36,8 @@ pub(super) struct PendingExecution {
     pub(super) expanded_cmd: String,
     pub(super) timestamp: u64,
     pub(super) started_at: Instant,
+    pub(super) cwd: Option<PathBuf>,
+    pub(super) git_root: Option<String>,
 }
 
 #[derive(Default)]
@@ -44,6 +46,8 @@ pub(super) struct ScopedSuggestCache {
     pub(super) git_root: Option<String>,
     pub(super) git_repo: HashMap<String, StatEntry>,
     pub(super) directory: HashMap<String, StatEntry>,
+    pub(super) git_repo_outcomes: HashMap<String, OutcomeStats>,
+    pub(super) directory_outcomes: HashMap<String, OutcomeStats>,
     pub(super) dirty: bool,
 }
 
@@ -75,6 +79,31 @@ impl ScopedSuggestCache {
         }
     }
 
+    pub(super) fn record_outcome(
+        &mut self,
+        cmd: &str,
+        cwd: Option<&Path>,
+        git_root: Option<&str>,
+        exit_code: i32,
+    ) {
+        let clean = trim_trailing_unescaped_whitespace(cmd);
+        if clean.is_empty() {
+            return;
+        }
+        if git_root.is_some() && self.git_root.as_deref() == git_root {
+            self.git_repo_outcomes
+                .entry(clean.to_string())
+                .or_default()
+                .record(Some(exit_code));
+        }
+        if cwd.is_some() && self.cwd.as_deref() == cwd {
+            self.directory_outcomes
+                .entry(clean.to_string())
+                .or_default()
+                .record(Some(exit_code));
+        }
+    }
+
     pub(super) fn remove(&mut self, cmd: &str) {
         let clean = trim_trailing_unescaped_whitespace(cmd);
         if clean.is_empty() {
@@ -82,14 +111,18 @@ impl ScopedSuggestCache {
         }
         self.git_repo.remove(clean);
         self.directory.remove(clean);
+        self.git_repo_outcomes.remove(clean);
+        self.directory_outcomes.remove(clean);
     }
 
     pub(super) fn as_scope_stats(&self) -> crate::suggest::SuggestScopeStats<'_> {
         crate::suggest::SuggestScopeStats {
             git_repo: (!self.git_repo.is_empty()).then_some(&self.git_repo),
             directory: (!self.directory.is_empty()).then_some(&self.directory),
-            git_repo_outcomes: None,
-            directory_outcomes: None,
+            git_repo_outcomes: (!self.git_repo_outcomes.is_empty())
+                .then_some(&self.git_repo_outcomes),
+            directory_outcomes: (!self.directory_outcomes.is_empty())
+                .then_some(&self.directory_outcomes),
         }
     }
 }
@@ -388,18 +421,25 @@ pub(super) fn sync_scoped_suggest_cache(
         st.scoped_suggest.git_root = None;
         st.scoped_suggest.git_repo.clear();
         st.scoped_suggest.directory.clear();
+        st.scoped_suggest.git_repo_outcomes.clear();
+        st.scoped_suggest.directory_outcomes.clear();
         st.scoped_suggest.dirty = false;
         return;
     };
 
     let cwd_str = dir.to_string_lossy();
-    let (git_repo_map, dir_map) = if cfg.history.enabled
+    let (git_repo_map, dir_map, git_repo_outcomes, dir_outcomes) = if cfg.history.enabled
         && let Some(ref mut db) = st.db
     {
         let maps = db
             .load_suggest_scope_stats(&cwd_str, git_root.as_deref())
             .unwrap_or_default();
-        (maps.git_repo, maps.directory)
+        (
+            maps.git_repo,
+            maps.directory,
+            maps.git_repo_outcomes,
+            maps.directory_outcomes,
+        )
     } else {
         let repo_map = git_root
             .as_deref()
@@ -418,13 +458,15 @@ pub(super) fn sync_scoped_suggest_cache(
                 .map(|(k, v)| (k.to_string(), v))
                 .collect()
         };
-        (repo_map, d_map)
+        (repo_map, d_map, HashMap::new(), HashMap::new())
     };
 
     st.scoped_suggest.cwd = Some(dir.to_path_buf());
     st.scoped_suggest.git_root = git_root;
     st.scoped_suggest.git_repo = git_repo_map;
     st.scoped_suggest.directory = dir_map;
+    st.scoped_suggest.git_repo_outcomes = git_repo_outcomes;
+    st.scoped_suggest.directory_outcomes = dir_outcomes;
     st.scoped_suggest.dirty = false;
 }
 
