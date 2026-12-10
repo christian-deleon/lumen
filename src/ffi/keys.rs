@@ -185,7 +185,18 @@ pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int
             let aliases = st.aliases_map.clone();
             let mut prefix_search = std::mem::take(&mut st.prefix_search);
             let hist_refs: Vec<&str> = st.history_lines_cache.iter().map(String::as_str).collect();
-            let found = prefix_search.step_up_with_aliases(&line, &hist_refs, &aliases);
+            let found = if cfg.history.prefer_session {
+                let session_refs: Vec<&str> =
+                    st.session_history.iter().map(String::as_str).collect();
+                prefix_search.step_up_with_session_and_aliases(
+                    &line,
+                    &session_refs,
+                    &hist_refs,
+                    &aliases,
+                )
+            } else {
+                prefix_search.step_up_with_aliases(&line, &hist_refs, &aliases)
+            };
             st.prefix_search = prefix_search;
             found
         };
@@ -404,6 +415,7 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
         .as_deref()
         .map_or_else(|| (None, String::new()), |d| st.cached_repo_context_for(d));
 
+    st.record_session_command(line, now);
     if cfg.history.enabled {
         st.history
             .record_in_memory(line, raw_if_different, &scope, now, 0);

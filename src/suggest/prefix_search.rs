@@ -42,6 +42,18 @@ impl PrefixSearch {
         history: &[&str],
         aliases: &HashMap<String, String>,
     ) -> Option<String> {
+        self.step_up_with_session_and_aliases(current_line, &[], history, aliases)
+    }
+
+    /// Step backward (older) through current-session history first, then fall back to shared
+    /// history, deduplicating entries while matching `current_line` or its leading alias expansion.
+    pub fn step_up_with_session_and_aliases(
+        &mut self,
+        current_line: &str,
+        session_history: &[&str],
+        shared_history: &[&str],
+        aliases: &HashMap<String, String>,
+    ) -> Option<String> {
         let needs_init = match &self.active {
             None => true,
             Some(state) => {
@@ -57,7 +69,11 @@ impl PrefixSearch {
             let expanded_prefix = expand_leading_alias_prefix(current_line, aliases);
             let mut seen = HashSet::new();
             let mut matches = Vec::new();
-            for &entry in history.iter().rev() {
+            for &entry in session_history
+                .iter()
+                .rev()
+                .chain(shared_history.iter().rev())
+            {
                 let direct_match = entry.starts_with(current_line) && entry != current_line;
                 let alias_match = expanded_prefix
                     .as_deref()
@@ -168,5 +184,55 @@ mod tests {
             nav.step_up("cargo ", &history).as_deref(),
             Some("cargo test")
         );
+    }
+
+    #[test]
+    fn prefix_search_prefers_session_history_before_shared_fallback_and_dedups() {
+        let session = ["git status", "git diff"];
+        let shared = ["git log", "git diff", "git commit -m other_pane"];
+        let aliases = HashMap::from([("g".to_string(), "git".to_string())]);
+        let mut nav = PrefixSearch::new();
+
+        assert_eq!(
+            nav.step_up_with_session_and_aliases("g ", &session, &shared, &aliases)
+                .as_deref(),
+            Some("git diff")
+        );
+        assert_eq!(
+            nav.step_up_with_session_and_aliases("git diff", &session, &shared, &aliases)
+                .as_deref(),
+            Some("git status")
+        );
+        assert_eq!(
+            nav.step_up_with_session_and_aliases("git status", &session, &shared, &aliases)
+                .as_deref(),
+            Some("git commit -m other_pane")
+        );
+        assert_eq!(
+            nav.step_up_with_session_and_aliases(
+                "git commit -m other_pane",
+                &session,
+                &shared,
+                &aliases
+            )
+            .as_deref(),
+            Some("git log")
+        );
+        assert_eq!(
+            nav.step_up_with_session_and_aliases("git log", &session, &shared, &aliases),
+            None
+        );
+
+        assert_eq!(
+            nav.step_down("git log").as_deref(),
+            Some("git commit -m other_pane")
+        );
+        assert_eq!(
+            nav.step_down("git commit -m other_pane").as_deref(),
+            Some("git status")
+        );
+        assert_eq!(nav.step_down("git status").as_deref(), Some("git diff"));
+        assert_eq!(nav.step_down("git diff").as_deref(), Some("g "));
+        assert_eq!(nav.step_down("g "), None);
     }
 }

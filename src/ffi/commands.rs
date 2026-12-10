@@ -338,6 +338,7 @@ fn cmd_reload() -> c_int {
             st.stats = stats;
             st.invalidate_history_cache();
         }
+        st.expand_session_commands(&aliases_snapshot, &cfg);
     }
     EXECUTION_SUCCESS
 }

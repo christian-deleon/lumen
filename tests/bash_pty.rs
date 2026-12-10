@@ -1228,3 +1228,193 @@ fn shared_library_hides_sqlite_symbols_and_avoids_dynamic_sqlite_or_readline() {
         assert!(!otool_out.contains("libreadline"));
     }
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ctrl_r_cycles_scopes_and_up_arrow_prefers_current_session() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: Bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let repo_dir = tmp.path().join("demo_repo");
+    let sub_dir = repo_dir.join("sub_dir");
+    let outside_dir = tmp.path().join("outside_dir");
+    fs::create_dir_all(repo_dir.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(&sub_dir).expect("mkdir sub_dir");
+    fs::create_dir_all(&outside_dir).expect("mkdir outside_dir");
+
+    // Pre-seed lumos.db with a command from another host so Host scope filters it out.
+    {
+        let mut db = lumos::db::StateDb::open(&state_dir.join("lumos.db")).expect("seed db");
+        let _ = db
+            .record_execution(
+                &lumos::db::ExecutionRecord {
+                    timestamp: 1_700_000_000,
+                    duration_ms: Some(5),
+                    exit_code: Some(0),
+                    cwd: "/remote/dir",
+                    git_root: None,
+                    scope: "/remote/dir",
+                    host: "foreign-host-xyz",
+                    session_id: "foreign-session",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("echo foreign_host_cmd"),
+                    expanded_cmd: "echo foreign_host_cmd",
+                },
+                true,
+                true,
+                100_000,
+            )
+            .expect("record foreign");
+    }
+
+    let make_rc = |name: &str, start_dir: &Path| {
+        let rc = tmp.path().join(name);
+        fs::write(
+            &rc,
+            format!(
+                "PS1='SCOPE_PROMPT> '\n\
+                 HISTFILE='{}'\n\
+                 export LUMOS_STATE_DIR='{}'\n\
+                 cd '{}'\n\
+                 enable -f '{}' lumos\n\
+                 lumos init\n",
+                tmp.path().join("empty_hist").display(),
+                state_dir.display(),
+                start_dir.display(),
+                lib.display()
+            ),
+        )
+        .expect("write rc");
+        rc
+    };
+
+    let rc1 = make_rc("bashrc_pane1", &sub_dir);
+    let rc2 = make_rc("bashrc_pane2", &repo_dir);
+
+    let (mut master1, mut child1) = spawn_pty_bash(&bash, &rc1, tmp.path());
+    let mut t1 = String::new();
+    expect_out(&mut master1, &mut t1, "SCOPE_PROMPT> ");
+
+    let (mut master2, mut child2) = spawn_pty_bash(&bash, &rc2, tmp.path());
+    let mut t2 = String::new();
+    expect_out(&mut master2, &mut t2, "SCOPE_PROMPT> ");
+
+    // Pane 1 runs a command in `demo_repo/sub_dir`.
+    t1.clear();
+    master1
+        .write_all(b"echo scope_pane1_sub\r")
+        .expect("pane1 cmd");
+    expect_out(&mut master1, &mut t1, "scope_pane1_sub\r\n");
+    expect_out(&mut master1, &mut t1, "SCOPE_PROMPT> ");
+
+    // Pane 2 runs a newer command in `demo_repo` root.
+    t2.clear();
+    master2
+        .write_all(b"echo scope_pane2_root\r")
+        .expect("pane2 cmd");
+    expect_out(&mut master2, &mut t2, "scope_pane2_root\r\n");
+    expect_out(&mut master2, &mut t2, "SCOPE_PROMPT> ");
+
+    // Pane 1 crosses a prompt boundary so its hot cache syncs Pane 2's command.
+    t1.clear();
+    master1.write_all(b"\r").expect("pane1 sync prompt");
+    expect_out(&mut master1, &mut t1, "SCOPE_PROMPT> ");
+
+    // 1. Up-arrow prefers current-session command first, then falls back to shared Pane 2 command.
+    t1.clear();
+    master1
+        .write_all(b"echo scope_\x1b[A")
+        .expect("prefix up 1");
+    expect_out(&mut master1, &mut t1, "pane1_sub");
+
+    t1.clear();
+    master1.write_all(b"\x1b[A").expect("prefix up 2");
+    expect_out(&mut master1, &mut t1, "pane2_root");
+    master1.write_all(b"\x15").expect("clear line");
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 2. Ctrl+R inside git repo cycles Global -> Session -> Directory -> GitRepo -> Host -> Global.
+    t1.clear();
+    master1.write_all(b"\x12").expect("open Ctrl+R");
+    expect_out(&mut master1, &mut t1, "[GLOBAL]");
+    expect_out(&mut master1, &mut t1, "^D scope");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("Ctrl+D -> Session");
+    expect_out(&mut master1, &mut t1, "[SESSION]");
+    expect_out(&mut master1, &mut t1, "1/1");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("Ctrl+D -> Directory");
+    expect_out(&mut master1, &mut t1, "[DIR: sub_dir]");
+    expect_out(&mut master1, &mut t1, "1/1");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("Ctrl+D -> GitRepo");
+    expect_out(&mut master1, &mut t1, "[REPO: demo_repo]");
+    expect_out(&mut master1, &mut t1, "2/2");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("Ctrl+D -> Host");
+    expect_out(&mut master1, &mut t1, "[HOST: ");
+    expect_out(&mut master1, &mut t1, "2/2");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("Ctrl+D -> Global");
+    expect_out(&mut master1, &mut t1, "[GLOBAL]");
+    expect_out(&mut master1, &mut t1, "3/3");
+
+    master1.write_all(b"\x1b").expect("close Ctrl+R");
+    std::thread::sleep(Duration::from_millis(100));
+
+    // 3. Outside a git repo, Ctrl+D skips GitRepo: Global -> Session -> Directory -> Host.
+    t1.clear();
+    master1
+        .write_all(format!("cd '{}'\r", outside_dir.display()).as_bytes())
+        .expect("cd outside");
+    expect_out(&mut master1, &mut t1, "SCOPE_PROMPT> ");
+
+    t1.clear();
+    master1.write_all(b"\x12").expect("open Ctrl+R outside");
+    expect_out(&mut master1, &mut t1, "[GLOBAL]");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("outside -> Session");
+    expect_out(&mut master1, &mut t1, "[SESSION]");
+
+    t1.clear();
+    master1.write_all(b"\x04").expect("outside -> Directory");
+    expect_out(&mut master1, &mut t1, "[DIR: outside_dir]");
+
+    t1.clear();
+    master1
+        .write_all(b"\x04")
+        .expect("outside -> Host (skipping GitRepo)");
+    expect_out(&mut master1, &mut t1, "[HOST: ");
+    assert!(
+        !t1.contains("[REPO:"),
+        "expected GitRepo scope to be skipped outside a git repository"
+    );
+
+    for forbidden in ["\x1b[>c", "\x1b[c", "\x1b[6n", "\x1bPtmux;"] {
+        assert!(
+            !t1.contains(forbidden),
+            "forbidden terminal query {forbidden:?} emitted!"
+        );
+    }
+
+    master1.write_all(b"\x1b").expect("close Ctrl+R");
+    let _ = master1.write_all(b"exit\r");
+    let _ = master2.write_all(b"exit\r");
+    drop(master1);
+    drop(master2);
+    let _ = child1.kill();
+    let _ = child2.kill();
+    let _ = child1.wait();
+    let _ = child2.wait();
+}

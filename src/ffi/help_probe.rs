@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs_util::atomic_write_private_state;
 use crate::path_cache::is_slow_path_dir;
-use crate::picker::{ItemSource, PickerItem};
+use crate::picker::{ItemScopes, ItemSource, PickerItem};
 use crate::tree::{
     TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
     help_output_advertises_help_subcommand, merge_tree_entries, parse_help_subcommands,
@@ -58,6 +58,7 @@ pub(super) fn tree_entry_to_picker_item(
         frecency: 0.0,
         dir_frecency: 0.0,
         in_current_scope: false,
+        scopes: ItemScopes::default(),
         source: ItemSource::SubcommandTree,
     }
 }

@@ -251,6 +251,7 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosCo
     let exit_code = sym.last_command_exit_value.map_or(0, |ptr| unsafe { *ptr });
     if exit_code == 127 && cfg.history.drop_not_found {
         st.history.delete_in_memory(&pending.expanded_cmd);
+        st.remove_session_command(&pending.expanded_cmd);
         st.invalidate_history_cache();
         st.stats.remove_line(&pending.expanded_cmd);
         if let Some(ref mut db) = st.db {

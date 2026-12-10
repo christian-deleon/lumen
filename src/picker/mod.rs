@@ -48,18 +48,84 @@ impl SortMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeMode {
-    All,
-    CurrentDir,
+    Global,
+    Session,
+    Directory,
+    GitRepo,
+    Host,
+}
+
+/// Human-readable labels for the active shell context used to render and filter `Ctrl+R` scopes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScopeLabels {
+    pub directory: Option<String>,
+    pub git_repo: Option<String>,
+    pub host: Option<String>,
+}
+
+impl ScopeLabels {
+    #[must_use]
+    pub fn has_directory(&self) -> bool {
+        self.directory.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub fn has_git_repo(&self) -> bool {
+        self.git_repo.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    #[must_use]
+    pub fn has_host(&self) -> bool {
+        self.host.as_deref().is_some_and(|s| !s.is_empty())
+    }
 }
 
 impl ScopeMode {
+    const CYCLE: [Self; 5] = [
+        Self::Global,
+        Self::Session,
+        Self::Directory,
+        Self::GitRepo,
+        Self::Host,
+    ];
+
     #[must_use]
-    pub const fn toggle(self) -> Self {
+    pub fn is_available(self, labels: &ScopeLabels) -> bool {
         match self {
-            Self::All => Self::CurrentDir,
-            Self::CurrentDir => Self::All,
+            Self::Global | Self::Session => true,
+            Self::Directory => labels.has_directory(),
+            Self::GitRepo => labels.has_git_repo(),
+            Self::Host => labels.has_host(),
         }
     }
+
+    #[must_use]
+    pub fn next(self, labels: &ScopeLabels) -> Self {
+        let start = Self::CYCLE.iter().position(|&m| m == self).unwrap_or(0);
+        for offset in 1..=Self::CYCLE.len() {
+            let candidate = Self::CYCLE[(start + offset) % Self::CYCLE.len()];
+            if candidate.is_available(labels) {
+                return candidate;
+            }
+        }
+        Self::Global
+    }
+}
+
+/// Per-scope recency timestamp and frecency score for a single history command.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ItemScopeEntry {
+    pub timestamp: Option<u64>,
+    pub frecency: f64,
+}
+
+/// Per-scope membership and statistics attached to a history [`PickerItem`].
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ItemScopes {
+    pub session: Option<ItemScopeEntry>,
+    pub directory: Option<ItemScopeEntry>,
+    pub git_repo: Option<ItemScopeEntry>,
+    pub host: Option<ItemScopeEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -72,7 +138,64 @@ pub struct PickerItem {
     pub frecency: f64,
     pub dir_frecency: f64,
     pub in_current_scope: bool,
+    pub scopes: ItemScopes,
     pub source: ItemSource,
+}
+
+impl PickerItem {
+    #[must_use]
+    pub const fn scope_entry(&self, mode: ScopeMode) -> Option<ItemScopeEntry> {
+        match mode {
+            ScopeMode::Global => None,
+            ScopeMode::Session => self.scopes.session,
+            ScopeMode::Directory => self.scopes.directory,
+            ScopeMode::GitRepo => self.scopes.git_repo,
+            ScopeMode::Host => self.scopes.host,
+        }
+    }
+
+    #[must_use]
+    pub const fn in_scope(&self, mode: ScopeMode) -> bool {
+        match mode {
+            ScopeMode::Global => true,
+            _ => self.scope_entry(mode).is_some(),
+        }
+    }
+
+    #[must_use]
+    pub fn timestamp_for(&self, mode: ScopeMode) -> Option<u64> {
+        match mode {
+            ScopeMode::Global => self.timestamp,
+            _ => self
+                .scope_entry(mode)
+                .and_then(|e| e.timestamp)
+                .or(self.timestamp),
+        }
+    }
+
+    #[must_use]
+    pub fn frecency_for(&self, mode: ScopeMode) -> f64 {
+        match mode {
+            ScopeMode::Global => self.frecency,
+            _ => self.scope_entry(mode).map_or(0.0, |e| e.frecency),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_local_priority(&self, mode: ScopeMode) -> bool {
+        match mode {
+            ScopeMode::GitRepo => self.scopes.directory.is_some(),
+            _ => self.in_current_scope,
+        }
+    }
+
+    #[must_use]
+    pub fn local_frecency(&self, mode: ScopeMode) -> f64 {
+        match mode {
+            ScopeMode::GitRepo => self.scopes.directory.map_or(0.0, |e| e.frecency),
+            _ => self.dir_frecency,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

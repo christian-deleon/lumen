@@ -156,9 +156,47 @@ pub fn render_picker_frame(
     out
 }
 
+fn format_scope_pill(state: &PickerState) -> Option<(String, bool)> {
+    if state.source_mode != ItemSource::History {
+        return None;
+    }
+    let pill = match state.scope_mode {
+        ScopeMode::Global => return Some(("[GLOBAL]".to_string(), false)),
+        ScopeMode::Session => "[SESSION]".to_string(),
+        ScopeMode::Directory => {
+            let raw = state.scope_labels.directory.as_deref().unwrap_or("");
+            let safe = sanitize_for_terminal(raw);
+            if safe.is_empty() {
+                "[DIR]".to_string()
+            } else {
+                format!("[DIR: {}]", truncate_plain(&safe, 14))
+            }
+        }
+        ScopeMode::GitRepo => {
+            let raw = state.scope_labels.git_repo.as_deref().unwrap_or("");
+            let safe = sanitize_for_terminal(raw);
+            if safe.is_empty() {
+                "[REPO]".to_string()
+            } else {
+                format!("[REPO: {}]", truncate_plain(&safe, 14))
+            }
+        }
+        ScopeMode::Host => {
+            let raw = state.scope_labels.host.as_deref().unwrap_or("");
+            let safe = sanitize_for_terminal(raw);
+            if safe.is_empty() {
+                "[HOST]".to_string()
+            } else {
+                format!("[HOST: {}]", truncate_plain(&safe, 14))
+            }
+        }
+    };
+    Some((pill, true))
+}
+
 fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>) -> usize {
     let width = ctx.width;
-    let total = state.active_items().len();
+    let total = state.active_scope_total();
     let matched = state.filtered.len();
     let source_pill = match state.source_mode {
         ItemSource::History => "HIST",
@@ -171,22 +209,19 @@ fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>)
     } else {
         String::new()
     };
-    let scope_pill =
-        if state.source_mode == ItemSource::History && state.scope_mode == ScopeMode::CurrentDir {
-            let safe_scope = sanitize_for_terminal(&state.scope_label);
-            format!(" [{}]", truncate_plain(&safe_scope, 14))
-        } else {
-            String::new()
-        };
+    let scope_pill = format_scope_pill(state);
     let loading_pill = if state.loading { " …" } else { "" };
     let notice_pill = state
         .status_notice
         .as_deref()
         .map_or_else(String::new, |n| format!(" ({})", sanitize_for_terminal(n)));
-    let right_plain = format!(
-        "{matched}/{total} [{source_pill}{sort_pill}]{scope_pill}{loading_pill}{notice_pill}"
-    );
-    let right_w = display_width(&right_plain);
+    let right_prefix = format!("{matched}/{total} [{source_pill}{sort_pill}]");
+    let right_suffix = format!("{loading_pill}{notice_pill}");
+    let scope_plain = scope_pill
+        .as_ref()
+        .map_or_else(String::new, |(p, _)| format!(" {p}"));
+    let right_w =
+        display_width(&right_prefix) + display_width(&scope_plain) + display_width(&right_suffix);
 
     let max_query_w = width.saturating_sub(PROMPT_WIDTH + right_w + 2);
     let clamped_cursor = state.cursor_byte.min(state.query.len());
@@ -206,7 +241,18 @@ fn render_header_row(out: &mut String, state: &PickerState, ctx: &RenderCtx<'_>)
         out.push(' ');
     }
     if right_w < width {
-        let _ = write!(out, "\x1b[{}m{right_plain}\x1b[0m", ctx.muted());
+        let _ = write!(out, "\x1b[{}m{right_prefix}\x1b[0m", ctx.muted());
+        if let Some((ref pill, highlighted)) = scope_pill {
+            let color = if highlighted {
+                ctx.accent()
+            } else {
+                ctx.muted()
+            };
+            let _ = write!(out, " \x1b[{color}m{pill}\x1b[0m");
+        }
+        if !right_suffix.is_empty() {
+            let _ = write!(out, "\x1b[{}m{right_suffix}\x1b[0m", ctx.muted());
+        }
     }
     out.push_str("\x1b[K\r\n");
     PROMPT_WIDTH + cursor_offset
@@ -271,7 +317,7 @@ fn visible_query_window(query: &str, cursor_byte: usize, max_cols: usize) -> (St
 fn render_hints_row(out: &mut String, source_mode: ItemSource, ctx: &RenderCtx<'_>) {
     let width = ctx.width;
     let hints = match source_mode {
-        ItemSource::History => "^S sort  ^D dir  ^T catalog  ^X del  ↵ pick  Esc cancel",
+        ItemSource::History => "^S sort  ^D scope  ^T catalog  ^X del  ↵ pick  Esc cancel",
         ItemSource::Catalog => "^T history  ↵ pick  Esc cancel",
         ItemSource::Completions | ItemSource::SubcommandTree => "Tab/↑↓ move  ↵ pick  Esc cancel",
     };
@@ -319,7 +365,7 @@ fn render_list_row(
         }
         used_cols += 2;
 
-        let age = format_relative_age(item.timestamp, state.now);
+        let age = format_relative_age(item.timestamp_for(state.scope_mode), state.now);
         let age_col = format!("{age:>4} ");
         let _ = write!(out, "\x1b[{}m{age_col}\x1b[0m", ctx.muted());
         if is_sel {
@@ -533,7 +579,16 @@ fn truncate_plain(s: &str, max_cols: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ItemScopeEntry, ItemScopes, PickerKey, ScopeLabels};
     use super::*;
+
+    fn test_labels(dir: &str) -> ScopeLabels {
+        ScopeLabels {
+            directory: Some(dir.to_string()),
+            git_repo: None,
+            host: None,
+        }
+    }
 
     #[test]
     fn render_picker_frame_uses_sync_output_and_emits_no_terminal_queries() {
@@ -546,6 +601,7 @@ mod tests {
                 frecency: 4.0,
                 dir_frecency: 4.0,
                 in_current_scope: true,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -556,6 +612,7 @@ mod tests {
                 frecency: 24.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -566,10 +623,11 @@ mod tests {
                 frecency: 12.0,
                 dir_frecency: 12.0,
                 in_current_scope: true,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
         ];
-        let mut st = PickerState::new(history, Vec::new(), "kube", "lumos".to_string(), 1_000_010);
+        let mut st = PickerState::new(history, Vec::new(), "kube", test_labels("lumos"), 1_000_010);
         let frame = render_picker_frame(&mut st, 80, 10, None, None);
         assert!(frame.starts_with("\x1b[?2026h"));
         assert!(frame.ends_with("\x1b[?2026l"));
@@ -588,6 +646,7 @@ mod tests {
             frecency: 1.0,
             dir_frecency: 1.0,
             in_current_scope: true,
+            scopes: ItemScopes::default(),
             source: ItemSource::History,
         }
     }
@@ -610,7 +669,7 @@ mod tests {
             vec![history_item(long_cmd)],
             Vec::new(),
             "",
-            "lumos".to_string(),
+            test_labels("lumos"),
             1_000_010,
         );
         let height = 12;
@@ -645,7 +704,7 @@ mod tests {
             vec![history_item(multi)],
             Vec::new(),
             "",
-            "lumos".to_string(),
+            test_labels("lumos"),
             1_000_010,
         );
         let frame = render_picker_frame(&mut st, 80, 12, None, None);
@@ -664,7 +723,7 @@ mod tests {
             vec![history_item(&huge_cmd)],
             Vec::new(),
             "",
-            "lumos".to_string(),
+            test_labels("lumos"),
             1_000_010,
         );
         let height = 16;
@@ -686,7 +745,7 @@ mod tests {
             vec![history_item(&long_cmd)],
             Vec::new(),
             "",
-            "lumos".to_string(),
+            test_labels("lumos"),
             1_000_010,
         );
         let height = 7;
@@ -726,16 +785,23 @@ mod tests {
             frecency: 1.0,
             dir_frecency: 1.0,
             in_current_scope: true,
+            scopes: ItemScopes {
+                directory: Some(ItemScopeEntry {
+                    timestamp: Some(1_000_000),
+                    frecency: 1.0,
+                }),
+                ..ItemScopes::default()
+            },
             source: ItemSource::History,
         };
         let mut st = PickerState::new(
             vec![evil_item],
             Vec::new(),
             "q\x1b[6n",
-            "repo\x1b]0;hdr\x07".to_string(),
+            test_labels("repo\x1b]0;hdr\x07"),
             1_000_010,
         );
-        st.scope_mode = ScopeMode::CurrentDir;
+        st.scope_mode = ScopeMode::Directory;
         let frame = render_picker_frame(&mut st, 80, 12, None, None);
         assert!(!frame.contains("\x1b]52;"));
         assert!(!frame.contains("\x1b]0;"));
@@ -743,5 +809,83 @@ mod tests {
         assert!(!frame.contains('\x07'));
         assert!(!frame.contains('\u{009b}'));
         assert!(!frame.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn renders_active_scope_badge_scoped_total_and_scope_relative_age() {
+        let items = vec![
+            PickerItem {
+                text: "git status".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(1_000_000),
+                frecency: 4.0,
+                dir_frecency: 4.0,
+                in_current_scope: true,
+                scopes: ItemScopes {
+                    session: Some(ItemScopeEntry {
+                        timestamp: Some(1_000_000),
+                        frecency: 4.0,
+                    }),
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(996_400), // 1h ago in this dir
+                        frecency: 4.0,
+                    }),
+                    git_repo: Some(ItemScopeEntry {
+                        timestamp: Some(1_000_000),
+                        frecency: 4.0,
+                    }),
+                    host: Some(ItemScopeEntry {
+                        timestamp: Some(1_000_000),
+                        frecency: 4.0,
+                    }),
+                },
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "echo global_only".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(999_990),
+                frecency: 1.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                scopes: ItemScopes::default(),
+                source: ItemSource::History,
+            },
+        ];
+        let labels = ScopeLabels {
+            directory: Some("src".to_string()),
+            git_repo: Some("lumos".to_string()),
+            host: Some("devbox".to_string()),
+        };
+        let mut st = PickerState::new(items, Vec::new(), "", labels, 1_000_010);
+
+        let f_global = render_picker_frame(&mut st, 90, 10, None, None);
+        assert!(f_global.contains("[GLOBAL]"));
+        assert!(f_global.contains("2/2"));
+        assert!(f_global.contains("^D scope"));
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        let f_session = render_picker_frame(&mut st, 90, 10, None, None);
+        assert!(f_session.contains("[SESSION]"));
+        assert!(f_session.contains("1/1"));
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        let f_dir = render_picker_frame(&mut st, 90, 10, None, None);
+        assert!(f_dir.contains("[DIR: src]"));
+        assert!(f_dir.contains("1/1"));
+        assert!(
+            f_dir.contains("1h "),
+            "expected directory-scoped relative age 1h in frame:\n{f_dir}"
+        );
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        let f_repo = render_picker_frame(&mut st, 90, 10, None, None);
+        assert!(f_repo.contains("[REPO: lumos]"));
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        let f_host = render_picker_frame(&mut st, 90, 10, None, None);
+        assert!(f_host.contains("[HOST: devbox]"));
     }
 }
