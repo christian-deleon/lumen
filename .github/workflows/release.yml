@@ -168,7 +168,7 @@ jobs:
           notes_file="${RUNNER_TEMP}/release-notes.md"
           awk -v ver="$version" '
             $0 ~ "^## \\[" ver "\\]" { found = 1; next }
-            found && /^## \[/ { exit }
+            found && (/^## \[/ || /^\[.*\]: /) { exit }
             found { print }
           ' CHANGELOG.md | sed -e '/./,$!d' > "$notes_file"
           if [[ -s "$notes_file" ]]; then
