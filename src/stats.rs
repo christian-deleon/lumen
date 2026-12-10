@@ -4,7 +4,8 @@
 //! [`crate::db::StateDb`]; includes read-only `stats.tsv` parsing for one-time migration.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_LINES: usize = 4000;
@@ -319,15 +320,83 @@ pub fn now_epoch() -> u64 {
 }
 
 /// Walk upward from `cwd` looking for a `.git` directory or file; returns `None` outside git repos.
+/// For linked git worktrees (`.git` file with `gitdir:` + `commondir`), resolves to the shared
+/// repository root so sibling worktrees share one repository scope.
 pub fn resolve_git_root(cwd: &Path) -> Option<String> {
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
-        if dir.join(".git").exists() {
+        let dot_git = dir.join(".git");
+        if let Ok(meta) = fs::metadata(&dot_git) {
+            if meta.is_file()
+                && let Some(common_root) = resolve_worktree_common_root(dir, &dot_git)
+            {
+                return Some(common_root.to_string_lossy().into_owned());
+            }
             return Some(dir.to_string_lossy().into_owned());
         }
         cur = dir.parent();
     }
     None
+}
+
+fn read_small_regular_file(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn resolve_worktree_common_root(worktree_dir: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let raw = read_small_regular_file(dot_git)?;
+    let first_line = raw.lines().next()?.trim();
+    let gitdir_str = first_line.strip_prefix("gitdir:")?.trim();
+    if gitdir_str.is_empty() {
+        return None;
+    }
+    let gitdir_raw = Path::new(gitdir_str);
+    let gitdir = if gitdir_raw.is_absolute() {
+        normalize_path(gitdir_raw)
+    } else {
+        normalize_path(&worktree_dir.join(gitdir_raw))
+    };
+
+    // Linked worktrees have a `commondir` file pointing to the shared `.git`/`.bare` dir;
+    // submodules do not, so they stay scoped to their own directory.
+    let commondir_raw = read_small_regular_file(&gitdir.join("commondir"))?;
+    let commondir_str = commondir_raw.lines().next()?.trim();
+    if commondir_str.is_empty() {
+        return None;
+    }
+    let commondir_path = Path::new(commondir_str);
+    let common_dir = if commondir_path.is_absolute() {
+        normalize_path(commondir_path)
+    } else {
+        normalize_path(&gitdir.join(commondir_path))
+    };
+
+    match common_dir.file_name().and_then(|n| n.to_str()) {
+        Some(".git" | ".bare") => common_dir.parent().map(Path::to_path_buf),
+        _ => Some(common_dir),
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !path.is_absolute() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Resolve the repository/directory scope for `cwd`: returns the git root when inside a repo,
@@ -564,5 +633,82 @@ mod tests {
         fs::create_dir(&plain).expect("mkdir plain");
         assert_eq!(resolve_git_root(&plain), None);
         assert_eq!(resolve_scope(&plain), plain.to_string_lossy());
+    }
+
+    #[test]
+    fn resolve_git_root_unifies_linked_worktrees_and_preserves_submodules() {
+        let dir = tempdir().expect("tempdir");
+
+        // 1. Standard repo with two sibling linked worktrees (codename folders).
+        let main_repo = dir.path().join("myrepo");
+        let git_dir = main_repo.join(".git");
+        let wt1_gitdir = git_dir.join("worktrees").join("wt-alpha");
+        let wt2_gitdir = git_dir.join("worktrees").join("wt-beta");
+        let wt1 = main_repo.join("wt-alpha");
+        let wt1_sub = wt1.join("src");
+        let wt2 = main_repo.join("wt-beta");
+        fs::create_dir_all(&wt1_gitdir).expect("mkdir wt1 gitdir");
+        fs::create_dir_all(&wt2_gitdir).expect("mkdir wt2 gitdir");
+        fs::create_dir_all(&wt1_sub).expect("mkdir wt1/src");
+        fs::create_dir_all(&wt2).expect("mkdir wt2");
+        fs::write(wt1_gitdir.join("commondir"), "../..\n").expect("write wt1 commondir");
+        fs::write(wt2_gitdir.join("commondir"), "../..\n").expect("write wt2 commondir");
+        fs::write(
+            wt1.join(".git"),
+            format!("gitdir: {}\n", wt1_gitdir.display()),
+        )
+        .expect("write wt1 .git");
+        fs::write(wt2.join(".git"), "gitdir: ../.git/worktrees/wt-beta\n").expect("write wt2 .git");
+
+        let expected_repo = main_repo.to_string_lossy().into_owned();
+        assert_eq!(
+            resolve_git_root(&main_repo).as_deref(),
+            Some(expected_repo.as_str())
+        );
+        assert_eq!(
+            resolve_git_root(&wt1).as_deref(),
+            Some(expected_repo.as_str())
+        );
+        assert_eq!(
+            resolve_git_root(&wt1_sub).as_deref(),
+            Some(expected_repo.as_str())
+        );
+        assert_eq!(
+            resolve_git_root(&wt2).as_deref(),
+            Some(expected_repo.as_str())
+        );
+        assert_eq!(scope_label(&expected_repo), "myrepo");
+
+        // 2. Bare repo (`.bare` layout) with a linked worktree.
+        let bare_root = dir.path().join("project");
+        let bare_wt_gitdir = bare_root.join(".bare").join("worktrees").join("bright-fox");
+        let bare_wt = bare_root.join("bright-fox");
+        fs::create_dir_all(&bare_wt_gitdir).expect("mkdir bare wt gitdir");
+        fs::create_dir_all(&bare_wt).expect("mkdir bare wt");
+        fs::write(bare_wt_gitdir.join("commondir"), "../..\n").expect("write bare commondir");
+        fs::write(
+            bare_wt.join(".git"),
+            format!("gitdir: {}\n", bare_wt_gitdir.display()),
+        )
+        .expect("write bare wt .git");
+        assert_eq!(
+            resolve_git_root(&bare_wt).as_deref(),
+            Some(bare_root.to_string_lossy().as_ref())
+        );
+
+        // 3. Git submodule (`.git` file without `commondir`) stays scoped to the submodule root.
+        let submod_gitdir = git_dir.join("modules").join("vendor");
+        let submod = main_repo.join("vendor");
+        fs::create_dir_all(&submod_gitdir).expect("mkdir submod gitdir");
+        fs::create_dir_all(&submod).expect("mkdir submod");
+        fs::write(
+            submod.join(".git"),
+            format!("gitdir: {}\n", submod_gitdir.display()),
+        )
+        .expect("write submod .git");
+        assert_eq!(
+            resolve_git_root(&submod).as_deref(),
+            Some(submod.to_string_lossy().as_ref())
+        );
     }
 }
