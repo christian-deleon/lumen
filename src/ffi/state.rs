@@ -920,8 +920,77 @@ impl HighlightEnv for LiveEnv<'_> {
                 return true;
             }
         }
+        // Recognize `<cmd>-<word>` plugin executables on $PATH (e.g. `cargo-nextest`, `git-lfs`).
+        if self.path_bins.contains(&format!("{resolved_cmd}-{word}")) {
+            return true;
+        }
         self.stats
             .is_some_and(|stats| stats.has_subcommand(resolved_cmd, word))
+    }
+
+    fn has_subcommand_vocabulary(&self, resolved_cmd: &str) -> bool {
+        if self
+            .trees
+            .is_some_and(|t| !t.subcommands(resolved_cmd).is_empty())
+        {
+            return true;
+        }
+        if let Some(dir) = self.cwd
+            && matches!(resolved_cmd, "just" | "make")
+            && !is_slow_path_dir(dir)
+        {
+            if let Some(ref cache_cell) = self.local_subcmds_cache {
+                let mut cache = cache_cell.borrow_mut();
+                let list = cache
+                    .entry(resolved_cmd.to_string())
+                    .or_insert_with(|| dynamic_local_subcommands(resolved_cmd, dir));
+                if !list.is_empty() {
+                    return true;
+                }
+            } else if !dynamic_local_subcommands(resolved_cmd, dir).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_subcommand_prefix(&self, resolved_cmd: &str, prefix: &str) -> bool {
+        if self.trees.is_some_and(|t| {
+            t.subcommands(resolved_cmd)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) {
+            return true;
+        }
+        if let Some(dir) = self.cwd
+            && matches!(resolved_cmd, "just" | "make")
+            && !is_slow_path_dir(dir)
+        {
+            if let Some(ref cache_cell) = self.local_subcmds_cache {
+                let mut cache = cache_cell.borrow_mut();
+                let list = cache
+                    .entry(resolved_cmd.to_string())
+                    .or_insert_with(|| dynamic_local_subcommands(resolved_cmd, dir));
+                if list.iter().any(|s| s.starts_with(prefix)) {
+                    return true;
+                }
+            } else if dynamic_local_subcommands(resolved_cmd, dir)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+            {
+                return true;
+            }
+        }
+        if self.stats.is_some_and(|stats| {
+            stats
+                .learned_subcommands(resolved_cmd)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) {
+            return true;
+        }
+        let plugin_prefix = format!("{resolved_cmd}-{prefix}");
+        self.path_bins.iter().any(|b| b.starts_with(&plugin_prefix))
     }
 
     fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
@@ -932,6 +1001,24 @@ impl HighlightEnv for LiveEnv<'_> {
         }) || self
             .stats
             .is_some_and(|stats| stats.has_nested_subcommand(resolved_cmd, sub, word))
+    }
+
+    fn has_nested_subcommand_vocabulary(&self, resolved_cmd: &str, sub: &str) -> bool {
+        self.trees
+            .is_some_and(|t| !t.nested_subcommands(resolved_cmd, sub).is_empty())
+    }
+
+    fn is_nested_subcommand_prefix(&self, resolved_cmd: &str, sub: &str, prefix: &str) -> bool {
+        self.trees.is_some_and(|t| {
+            t.nested_subcommands(resolved_cmd, sub)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        }) || self.stats.is_some_and(|stats| {
+            stats
+                .learned_nested_subcommands(resolved_cmd, sub)
+                .iter()
+                .any(|s| s.starts_with(prefix))
+        })
     }
 
     fn classify_path(&self, word: &str) -> Option<String> {

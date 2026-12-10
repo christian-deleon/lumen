@@ -21,6 +21,7 @@ pub enum Style {
     Wrapper,
     Keyword,
     Subcommand,
+    InvalidSubcommand,
     InvalidCommand,
     Error,
     String,
@@ -47,6 +48,7 @@ impl Style {
             Self::Wrapper => Some("1;32"),
             Self::Keyword => Some("1;35"),
             Self::Subcommand => Some("94"),
+            Self::InvalidSubcommand => Some("4;33"),
             Self::InvalidCommand => Some("1;31"),
             Self::Error => Some("1;91"),
             Self::String => Some("33"),
@@ -76,6 +78,7 @@ impl Style {
             Self::Wrapper => c.wrapper.as_deref(),
             Self::Keyword => c.keyword.as_deref(),
             Self::Subcommand => c.subcommand.as_deref(),
+            Self::InvalidSubcommand => c.invalid_subcommand.as_deref(),
             Self::InvalidCommand => c.invalid.as_deref(),
             Self::Error => c.error.as_deref(),
             Self::String => c.string.as_deref(),
@@ -128,7 +131,23 @@ pub trait HighlightEnv {
         false
     }
 
+    fn has_subcommand_vocabulary(&self, _resolved_cmd: &str) -> bool {
+        false
+    }
+
+    fn is_subcommand_prefix(&self, _resolved_cmd: &str, _prefix: &str) -> bool {
+        false
+    }
+
     fn is_nested_subcommand(&self, _resolved_cmd: &str, _sub: &str, _word: &str) -> bool {
+        false
+    }
+
+    fn has_nested_subcommand_vocabulary(&self, _resolved_cmd: &str, _sub: &str) -> bool {
+        false
+    }
+
+    fn is_nested_subcommand_prefix(&self, _resolved_cmd: &str, _sub: &str, _prefix: &str) -> bool {
         false
     }
 
@@ -140,7 +159,7 @@ pub fn highlight_line(line: &str, cursor_byte: Option<usize>, env: &dyn Highligh
     if line.is_empty() {
         return Vec::new();
     }
-    let mut lexer = Lexer::new(line, env);
+    let mut lexer = Lexer::new(line, cursor_byte, env);
     lexer.highlight_range(0..line.len(), 0);
 
     let mut spans = lexer.spans;
@@ -278,11 +297,47 @@ mod tests {
         }
 
         fn is_subcommand(&self, resolved_cmd: &str, word: &str) -> bool {
-            resolved_cmd == "kubectl" && word == "get"
+            match resolved_cmd {
+                "kubectl" => matches!(word, "get" | "apply"),
+                "git" => matches!(word, "status" | "stash" | "commit"),
+                "flux" => matches!(word, "reconcile" | "get"),
+                _ => false,
+            }
+        }
+
+        fn has_subcommand_vocabulary(&self, resolved_cmd: &str) -> bool {
+            matches!(resolved_cmd, "kubectl" | "git" | "flux")
+        }
+
+        fn is_subcommand_prefix(&self, resolved_cmd: &str, prefix: &str) -> bool {
+            let subs: &[&str] = match resolved_cmd {
+                "kubectl" => &["get", "apply"],
+                "git" => &["status", "stash", "commit"],
+                "flux" => &["reconcile", "get"],
+                _ => &[],
+            };
+            subs.iter().any(|s| s.starts_with(prefix))
         }
 
         fn is_nested_subcommand(&self, resolved_cmd: &str, sub: &str, word: &str) -> bool {
-            resolved_cmd == "kubectl" && sub == "get" && word == "pods"
+            (resolved_cmd == "kubectl" && sub == "get" && matches!(word, "pods" | "nodes"))
+                || (resolved_cmd == "flux"
+                    && sub == "reconcile"
+                    && matches!(word, "kustomization" | "source"))
+        }
+
+        fn has_nested_subcommand_vocabulary(&self, resolved_cmd: &str, sub: &str) -> bool {
+            (resolved_cmd == "kubectl" && sub == "get")
+                || (resolved_cmd == "flux" && sub == "reconcile")
+        }
+
+        fn is_nested_subcommand_prefix(&self, resolved_cmd: &str, sub: &str, prefix: &str) -> bool {
+            let subs: &[&str] = match (resolved_cmd, sub) {
+                ("kubectl", "get") => &["pods", "nodes"],
+                ("flux", "reconcile") => &["kustomization", "source"],
+                _ => &[],
+            };
+            subs.iter().any(|s| s.starts_with(prefix))
         }
 
         fn classify_path(&self, word: &str) -> Option<String> {
@@ -432,5 +487,74 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn highlights_invalid_subcommands_without_false_positives_on_prefixes_flags_or_paths() {
+        let env = RichMockEnv {
+            externals: HashSet::from(["git", "kubectl", "flux", "cat"]),
+            builtins: HashSet::from(["echo"]),
+            aliases: HashMap::from([("k", "kubectl"), ("kg", "kubectl get")]),
+            paths: HashSet::from(["README.md"]),
+        };
+
+        // Unrecognized primary subcommand is highlighted.
+        let bad = "git stauts";
+        let spans = highlight_line(bad, Some(bad.len()), &env);
+        assert_contiguous_partition(&spans, bad);
+        assert_eq!(style_at(&spans, bad, "stauts"), &Style::InvalidSubcommand);
+
+        // Active-typing prefix stays Plain while cursor is at end of token...
+        let typing = "git st";
+        let spans = highlight_line(typing, Some(typing.len()), &env);
+        assert_eq!(style_at(&spans, typing, "st"), &Style::Plain);
+
+        // ...but once cursor moves past the incomplete token, it becomes InvalidSubcommand.
+        let past = "git st ";
+        let spans = highlight_line(past, Some(past.len()), &env);
+        assert_eq!(style_at(&spans, past, "st"), &Style::InvalidSubcommand);
+
+        // Unrecognized nested subcommand (and through baked alias `kg`).
+        let nested_bad = "flux reconcile bogus";
+        let spans = highlight_line(nested_bad, Some(nested_bad.len()), &env);
+        assert_eq!(
+            style_at(&spans, nested_bad, "reconcile"),
+            &Style::Subcommand
+        );
+        assert_eq!(
+            style_at(&spans, nested_bad, "bogus"),
+            &Style::InvalidSubcommand
+        );
+
+        let alias_nested_bad = "kg pdos";
+        let spans = highlight_line(alias_nested_bad, Some(alias_nested_bad.len()), &env);
+        assert_eq!(style_at(&spans, alias_nested_bad, "kg"), &Style::Alias);
+        assert_eq!(
+            style_at(&spans, alias_nested_bad, "pdos"),
+            &Style::InvalidSubcommand
+        );
+
+        // Bare flag value (`-n prod`) is NOT flagged, and following `get` still matches.
+        let flag_val = "kubectl -n prod get pods";
+        let spans = highlight_line(flag_val, Some(flag_val.len()), &env);
+        assert_eq!(style_at(&spans, flag_val, "prod"), &Style::Plain);
+        assert_eq!(style_at(&spans, flag_val, "get"), &Style::Subcommand);
+        assert_eq!(style_at(&spans, flag_val, "pods"), &Style::Subcommand);
+
+        // Existing path, redirect target, and commands without a vocabulary are never flagged.
+        let path_line = "git README.md";
+        let spans = highlight_line(path_line, Some(path_line.len()), &env);
+        assert_eq!(
+            style_at(&spans, path_line, "README.md"),
+            &Style::Path("01;34".to_string())
+        );
+
+        let redir_line = "git > out";
+        let spans = highlight_line(redir_line, Some(redir_line.len()), &env);
+        assert_eq!(style_at(&spans, redir_line, "out"), &Style::Plain);
+
+        let no_vocab = "cat nonexistent_arg";
+        let spans = highlight_line(no_vocab, Some(no_vocab.len()), &env);
+        assert_eq!(style_at(&spans, no_vocab, "nonexistent_arg"), &Style::Plain);
     }
 }
