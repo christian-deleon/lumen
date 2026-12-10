@@ -29,6 +29,8 @@ CREATE INDEX IF NOT EXISTS idx_history_events_ts
     ON history_events(timestamp DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_history_events_expanded_cmd
     ON history_events(expanded_cmd);
+CREATE INDEX IF NOT EXISTS idx_history_events_cmd_exit
+    ON history_events(expanded_cmd, exit_code);
 CREATE INDEX IF NOT EXISTS idx_history_events_session
     ON history_events(session_id, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_history_events_session_seq
@@ -101,6 +103,11 @@ CREATE INDEX IF NOT EXISTS idx_history_events_session_seq
     ON history_events(session_id, id);
 ";
 
+const SCHEMA_V4_UPGRADE: &str = "
+CREATE INDEX IF NOT EXISTS idx_history_events_cmd_exit
+    ON history_events(expanded_cmd, exit_code);
+";
+
 pub(super) fn migrate_schema(conn: &mut Connection) -> Result<(), DbError> {
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version >= SCHEMA_VERSION {
@@ -117,6 +124,9 @@ pub(super) fn migrate_schema(conn: &mut Connection) -> Result<(), DbError> {
         }
         if locked_version < 3 {
             tx.execute_batch(SCHEMA_V3_UPGRADE)?;
+        }
+        if locked_version < 4 {
+            tx.execute_batch(SCHEMA_V4_UPGRADE)?;
         }
     }
     if locked_version < SCHEMA_VERSION {

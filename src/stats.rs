@@ -20,6 +20,37 @@ pub struct StatEntry {
     pub last_seen: u64,
 }
 
+/// Aggregated exit-code outcome counts for a single command line.
+///
+/// Exit code `0` counts as a success, `1..=127` counts as a failure, and `None`, `< 0`, or
+/// `>= 128` (e.g. `130` from `Ctrl+C` / `SIGINT`, or imported `.bash_history`) counts as neutral
+/// (included in `total`, excluded from `failures`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutcomeStats {
+    pub total: u64,
+    pub successes: u64,
+    pub failures: u64,
+}
+
+impl OutcomeStats {
+    pub fn record(&mut self, exit_code: Option<i32>) {
+        self.total = self.total.saturating_add(1);
+        if let Some(code) = exit_code {
+            if code == 0 {
+                self.successes = self.successes.saturating_add(1);
+            } else if (1..=127).contains(&code) {
+                self.failures = self.failures.saturating_add(1);
+            }
+        }
+    }
+
+    /// Runs that did not fail (`successes + neutral`), including `0`, `NULL`, and signal exits.
+    #[must_use]
+    pub const fn good_runs(self) -> u64 {
+        self.total.saturating_sub(self.failures)
+    }
+}
+
 impl StatEntry {
     /// Compute a zoxide-style frecency score combining frequency and recency.
     pub fn frecency(self, now: u64) -> f64 {
@@ -47,6 +78,7 @@ pub struct StatsStore {
     dir_lines: HashMap<String, StatEntry>,
     commands: HashMap<String, StatEntry>,
     subcommands: HashMap<String, StatEntry>,
+    outcomes: HashMap<String, OutcomeStats>,
 }
 
 impl StatsStore {
@@ -180,12 +212,41 @@ impl StatsStore {
             return;
         }
         self.lines.remove(trimmed);
+        self.outcomes.remove(trimmed);
         let suffix = format!("\t{trimmed}");
         self.dir_lines.retain(|k, _| !k.ends_with(&suffix));
     }
 
     pub fn line_score(&self, line: &str, now: u64) -> Option<(f64, u64)> {
         self.lines.get(line).map(|e| (e.frecency(now), e.last_seen))
+    }
+
+    pub fn record_outcome(&mut self, raw_line: &str, exit_code: Option<i32>) {
+        let trimmed = raw_line.trim_end();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.outcomes
+            .entry(trimmed.to_string())
+            .or_default()
+            .record(exit_code);
+    }
+
+    pub fn insert_loaded_outcome(&mut self, cmd: &str, outcome: OutcomeStats) {
+        if cmd.is_empty() || outcome.total == 0 {
+            return;
+        }
+        self.outcomes.insert(cmd.to_string(), outcome);
+    }
+
+    #[must_use]
+    pub fn line_outcome(&self, line: &str) -> Option<OutcomeStats> {
+        self.outcomes.get(line).copied()
+    }
+
+    #[must_use]
+    pub fn outcomes(&self) -> &HashMap<String, OutcomeStats> {
+        &self.outcomes
     }
 
     pub fn dir_line_score(&self, scope: &str, line: &str, now: u64) -> Option<(f64, u64)> {
@@ -713,5 +774,29 @@ mod tests {
             resolve_git_root(&submod).as_deref(),
             Some(submod.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn stats_store_records_and_removes_in_memory_outcomes() {
+        let mut store = StatsStore::new();
+        store.record_outcome("cargo test", Some(0));
+        store.record_outcome("cargo test", Some(1));
+        store.record_outcome("cargo test", Some(127));
+        store.record_outcome("cargo test", Some(130));
+        store.record_outcome("cargo test", None);
+
+        let out = store.line_outcome("cargo test").expect("recorded outcome");
+        assert_eq!(
+            out,
+            OutcomeStats {
+                total: 5,
+                successes: 1,
+                failures: 2,
+            }
+        );
+        assert_eq!(out.good_runs(), 3);
+
+        store.remove_line("cargo test");
+        assert_eq!(store.line_outcome("cargo test"), None);
     }
 }
