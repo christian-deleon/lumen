@@ -5,6 +5,7 @@
 //! from [`render_picker_frame`].
 
 mod input;
+mod query;
 mod render;
 mod state;
 
@@ -112,6 +113,38 @@ impl ScopeMode {
     }
 }
 
+/// Bitmask flags on [`PickerExecution::scope_mask`] identifying which `Ctrl+D` scopes an
+/// individual execution event belongs to.
+pub const SCOPE_SESSION: u8 = 1 << 0;
+pub const SCOPE_DIRECTORY: u8 = 1 << 1;
+pub const SCOPE_GIT_REPO: u8 = 1 << 2;
+pub const SCOPE_HOST: u8 = 1 << 3;
+
+/// Compact per-run execution metadata attached to a history [`PickerItem`] for in-memory
+/// structured filtering (`cwd:`, `exit:`, `after:`, `before:`, `duration:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerExecution {
+    pub timestamp: u64,
+    pub duration_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    /// Index into `PickerState::cwd_pool`, or `None` when the event had no recorded directory.
+    pub cwd_id: Option<u32>,
+    pub scope_mask: u8,
+}
+
+impl PickerExecution {
+    #[must_use]
+    pub const fn in_scope(self, mode: ScopeMode) -> bool {
+        match mode {
+            ScopeMode::Global => true,
+            ScopeMode::Session => (self.scope_mask & SCOPE_SESSION) != 0,
+            ScopeMode::Directory => (self.scope_mask & SCOPE_DIRECTORY) != 0,
+            ScopeMode::GitRepo => (self.scope_mask & SCOPE_GIT_REPO) != 0,
+            ScopeMode::Host => (self.scope_mask & SCOPE_HOST) != 0,
+        }
+    }
+}
+
 /// Per-scope recency timestamp and frecency score for a single history command.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ItemScopeEntry {
@@ -139,6 +172,7 @@ pub struct PickerItem {
     pub dir_frecency: f64,
     pub in_current_scope: bool,
     pub scopes: ItemScopes,
+    pub executions: Vec<PickerExecution>,
     pub source: ItemSource,
 }
 

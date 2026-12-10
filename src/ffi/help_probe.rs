@@ -59,6 +59,7 @@ pub(super) fn tree_entry_to_picker_item(
         dir_frecency: 0.0,
         in_current_scope: false,
         scopes: ItemScopes::default(),
+        executions: Vec::new(),
         source: ItemSource::SubcommandTree,
     }
 }

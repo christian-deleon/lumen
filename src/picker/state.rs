@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use crate::fuzzy::{FuzzyScratch, PreparedQuery};
 
+use super::query::{QueryContext, parse_picker_query};
 use super::{
     ItemScopes, ItemSource, PickerAction, PickerItem, PickerKey, ScopeLabels, ScopeMode, SortMode,
 };
@@ -14,12 +15,17 @@ pub(super) struct FilteredEntry {
     pub(super) item_idx: usize,
     pub(super) fuzzy_score: i32,
     pub(super) positions: Vec<usize>,
+    pub(super) matched_timestamp: Option<u64>,
 }
 
 pub struct PickerState {
     pub history_items: Vec<PickerItem>,
     pub catalog_items: Vec<PickerItem>,
     pub aliases: HashMap<String, String>,
+    pub cwd_pool: Vec<String>,
+    pub current_cwd: Option<String>,
+    pub home: Option<String>,
+    pub tz_offset_secs: i64,
     pub query: String,
     pub cursor_byte: usize,
     pub sort_mode: SortMode,
@@ -48,6 +54,10 @@ impl PickerState {
             history_items,
             catalog_items,
             aliases: HashMap::new(),
+            cwd_pool: Vec::new(),
+            current_cwd: None,
+            home: None,
+            tz_offset_secs: 0,
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -79,6 +89,7 @@ impl PickerState {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::Completions,
             })
             .collect();
@@ -102,6 +113,10 @@ impl PickerState {
             history_items: Vec::new(),
             catalog_items: items,
             aliases: HashMap::new(),
+            cwd_pool: Vec::new(),
+            current_cwd: None,
+            home: None,
+            tz_offset_secs: 0,
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -124,6 +139,24 @@ impl PickerState {
     #[must_use]
     pub fn with_aliases(mut self, aliases: HashMap<String, String>) -> Self {
         self.aliases = aliases;
+        self.refilter();
+        self
+    }
+
+    /// Attach interned execution `cwd` paths, current shell directory, `$HOME`, and local UTC
+    /// offset (seconds east of UTC) for structured `Ctrl+R` query filters.
+    #[must_use]
+    pub fn with_filter_context(
+        mut self,
+        cwd_pool: Vec<String>,
+        current_cwd: Option<String>,
+        home: Option<String>,
+        tz_offset_secs: i64,
+    ) -> Self {
+        self.cwd_pool = cwd_pool;
+        self.current_cwd = current_cwd;
+        self.home = home;
+        self.tz_offset_secs = tz_offset_secs;
         self.refilter();
         self
     }
@@ -172,30 +205,75 @@ impl PickerState {
                 &self.catalog_items
             }
         };
-        let has_query = !self.query.trim().is_empty();
+        let is_history = self.source_mode == ItemSource::History;
         let scope_mode = self.scope_mode;
-        let filter_by_scope =
-            self.source_mode == ItemSource::History && scope_mode != ScopeMode::Global;
-        let expanded_query = if self.source_mode == ItemSource::History && has_query {
-            expand_picker_alias_query(&self.query, &self.aliases)
-        } else {
-            None
-        };
+        let filter_by_scope = is_history && scope_mode != ScopeMode::Global;
 
-        let prepared_query = has_query.then(|| PreparedQuery::new(&self.query));
-        let prepared_expanded = expanded_query.as_deref().map(PreparedQuery::new);
+        let ctx = QueryContext {
+            now: self.now,
+            tz_offset_secs: self.tz_offset_secs,
+            current_cwd: self.current_cwd.as_deref(),
+            home: self.home.as_deref(),
+        };
+        let parsed = parse_picker_query(&self.query, ctx, is_history);
+        let has_filters = is_history && parsed.has_filters();
+        let has_positive_text = parsed.has_positive_text();
+        let cwd_matches = has_filters
+            .then(|| parsed.precompute_cwd_matches(&self.cwd_pool))
+            .flatten();
+
+        let prepared_query = (!parsed.text_query.is_empty()).then_some(&parsed.text_query);
+        let prepared_expanded = (is_history && prepared_query.is_some())
+            .then(|| parsed.expand_alias_query(&self.aliases))
+            .flatten();
         let mut scratch = FuzzyScratch::new();
 
         let mut matched: Vec<FilteredEntry> = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !filter_by_scope || item.in_scope(scope_mode))
             .filter_map(|(idx, item)| {
+                let matched_timestamp = if !is_history {
+                    None
+                } else if !has_filters {
+                    if filter_by_scope && !item.in_scope(scope_mode) {
+                        return None;
+                    }
+                    item.timestamp_for(scope_mode)
+                } else if !item.executions.is_empty() {
+                    let mut matched_any = false;
+                    let mut newest_ts: Option<u64> = None;
+                    for &exec in &item.executions {
+                        if parsed.matches_execution(exec, scope_mode, cwd_matches.as_deref()) {
+                            matched_any = true;
+                            if exec.timestamp > 0 {
+                                newest_ts = Some(
+                                    newest_ts
+                                        .map_or(exec.timestamp, |prev| prev.max(exec.timestamp)),
+                                );
+                            }
+                        }
+                    }
+                    if !matched_any {
+                        return None;
+                    }
+                    newest_ts
+                } else {
+                    if filter_by_scope && !item.in_scope(scope_mode) {
+                        return None;
+                    }
+                    let ts = item.timestamp_for(scope_mode);
+                    if !parsed.matches_fallback_timestamp(ts) {
+                        return None;
+                    }
+                    ts
+                };
+
                 score_item(
                     idx,
                     item,
-                    prepared_query.as_ref(),
+                    prepared_query,
                     prepared_expanded.as_ref(),
+                    matched_timestamp,
                     &mut scratch,
                 )
             })
@@ -203,8 +281,18 @@ impl PickerState {
 
         let sort_mode = self.sort_mode;
         let source_mode = self.source_mode;
+        let use_matched_timestamp = has_filters || scope_mode != ScopeMode::Global;
         matched.sort_by(|a, b| {
-            compare_entries(a, b, items, source_mode, sort_mode, scope_mode, has_query)
+            compare_entries(
+                a,
+                b,
+                items,
+                source_mode,
+                sort_mode,
+                scope_mode,
+                has_positive_text,
+                use_matched_timestamp,
+            )
         });
 
         self.filtered = matched;
@@ -416,6 +504,7 @@ fn score_item(
     item: &PickerItem,
     query: Option<&PreparedQuery>,
     expanded_query: Option<&PreparedQuery>,
+    matched_timestamp: Option<u64>,
     scratch: &mut FuzzyScratch,
 ) -> Option<FilteredEntry> {
     let Some(q) = query else {
@@ -423,6 +512,7 @@ fn score_item(
             item_idx: idx,
             fuzzy_score: 0,
             positions: Vec::new(),
+            matched_timestamp,
         });
     };
 
@@ -438,6 +528,7 @@ fn score_item(
             item_idx: idx,
             fuzzy_score: m.score + 12,
             positions: m.positions,
+            matched_timestamp,
         });
     }
 
@@ -454,6 +545,7 @@ fn score_item(
                 item_idx: idx,
                 fuzzy_score: m.score,
                 positions: pos,
+                matched_timestamp,
             });
         }
     }
@@ -461,6 +553,7 @@ fn score_item(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compare_entries(
     a: &FilteredEntry,
     b: &FilteredEntry,
@@ -468,7 +561,8 @@ fn compare_entries(
     source_mode: ItemSource,
     sort_mode: SortMode,
     scope_mode: ScopeMode,
-    has_query: bool,
+    has_positive_text: bool,
+    use_matched_timestamp: bool,
 ) -> Ordering {
     let ia = &items[a.item_idx];
     let ib = &items[b.item_idx];
@@ -482,19 +576,19 @@ fn compare_entries(
     }
 
     let recency_cmp = || {
-        if scope_mode == ScopeMode::Global {
-            ia.recency_rank.cmp(&ib.recency_rank)
-        } else {
-            let ta = ia.timestamp_for(scope_mode).unwrap_or(0);
-            let tb = ib.timestamp_for(scope_mode).unwrap_or(0);
+        if use_matched_timestamp {
+            let ta = a.matched_timestamp.unwrap_or(0);
+            let tb = b.matched_timestamp.unwrap_or(0);
             tb.cmp(&ta)
                 .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+        } else {
+            ia.recency_rank.cmp(&ib.recency_rank)
         }
     };
 
     match sort_mode {
         SortMode::Recency => {
-            if has_query {
+            if has_positive_text {
                 let sa = a.fuzzy_score + i32::from(ia.is_local_priority(scope_mode)) * 10;
                 let sb = b.fuzzy_score + i32::from(ib.is_local_priority(scope_mode)) * 10;
                 sb.cmp(&sa).then_with(recency_cmp)
@@ -505,7 +599,7 @@ fn compare_entries(
         SortMode::Frecency => {
             let fa = ia.frecency_for(scope_mode);
             let fb = ib.frecency_for(scope_mode);
-            if has_query {
+            if has_positive_text {
                 #[allow(clippy::cast_possible_truncation)]
                 let sa = a.fuzzy_score + (fa.ln_1p() * 18.0).min(80.0) as i32;
                 #[allow(clippy::cast_possible_truncation)]
@@ -521,7 +615,7 @@ fn compare_entries(
             .is_local_priority(scope_mode)
             .cmp(&ia.is_local_priority(scope_mode))
             .then_with(|| {
-                if has_query {
+                if has_positive_text {
                     b.fuzzy_score.cmp(&a.fuzzy_score)
                 } else {
                     Ordering::Equal
@@ -533,25 +627,6 @@ fn compare_entries(
             })
             .then_with(recency_cmp),
     }
-}
-
-fn expand_picker_alias_query(query: &str, aliases: &HashMap<String, String>) -> Option<String> {
-    if aliases.is_empty() {
-        return None;
-    }
-    let trimmed = query.trim_start();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (first, rest) = match trimmed.find(char::is_whitespace) {
-        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
-        None => (trimmed, ""),
-    };
-    let expansion = aliases.get(first)?.trim();
-    if expansion.is_empty() || expansion == first {
-        return None;
-    }
-    Some(format!("{expansion}{rest}"))
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -602,6 +677,7 @@ mod tests {
                     }),
                     ..ItemScopes::default()
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -613,6 +689,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -630,6 +707,7 @@ mod tests {
                     }),
                     ..ItemScopes::default()
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ]
@@ -646,6 +724,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::Catalog,
             },
             PickerItem {
@@ -657,6 +736,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::Catalog,
             },
         ]
@@ -765,6 +845,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::SubcommandTree,
             },
             PickerItem {
@@ -776,6 +857,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::SubcommandTree,
             },
         ]);
@@ -798,6 +880,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -809,6 +892,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ];
@@ -854,6 +938,7 @@ mod tests {
                         frecency: 4.0,
                     }),
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -876,6 +961,7 @@ mod tests {
                         frecency: 8.0,
                     }),
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -895,6 +981,7 @@ mod tests {
                         frecency: 6.0,
                     }),
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -906,6 +993,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ];
@@ -976,6 +1064,7 @@ mod tests {
                     }),
                     ..ItemScopes::default()
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -993,6 +1082,7 @@ mod tests {
                     }),
                     ..ItemScopes::default()
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ];
@@ -1025,5 +1115,185 @@ mod tests {
             st.selected_item().map(|i| i.text.as_str()),
             Some("dir_newest_and_most_frequent")
         );
+    }
+
+    #[test]
+    fn structured_filters_correlate_same_execution_and_sort_by_matched_timestamp() {
+        use super::super::PickerExecution;
+
+        let cwd_pool = vec![
+            "/home/alice/repo_a".to_string(),
+            "/home/alice/repo_b".to_string(),
+        ];
+        let items = vec![
+            // Ran ok in repo_a at t=10_000, failed in repo_b at t=8_000.
+            // Must NOT match `cwd:~/repo_a exit:1`.
+            PickerItem {
+                text: "cargo check".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(10_000),
+                frecency: 50.0,
+                dir_frecency: 10.0,
+                in_current_scope: true,
+                scopes: ItemScopes::default(),
+                executions: vec![
+                    PickerExecution {
+                        timestamp: 10_000,
+                        duration_ms: Some(1_000),
+                        exit_code: Some(0),
+                        cwd_id: Some(0),
+                        scope_mask: 0,
+                    },
+                    PickerExecution {
+                        timestamp: 8_000,
+                        duration_ms: Some(2_000),
+                        exit_code: Some(1),
+                        cwd_id: Some(1),
+                        scope_mask: 0,
+                    },
+                ],
+                source: ItemSource::History,
+            },
+            // Succeeded at t=9_900, failed in repo_a at t=3_000.
+            PickerItem {
+                text: "cargo test".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(9_900),
+                frecency: 5.0,
+                dir_frecency: 5.0,
+                in_current_scope: true,
+                scopes: ItemScopes::default(),
+                executions: vec![
+                    PickerExecution {
+                        timestamp: 9_900,
+                        duration_ms: Some(500),
+                        exit_code: Some(0),
+                        cwd_id: Some(0),
+                        scope_mask: 0,
+                    },
+                    PickerExecution {
+                        timestamp: 3_000,
+                        duration_ms: Some(7_000),
+                        exit_code: Some(1),
+                        cwd_id: Some(0),
+                        scope_mask: 0,
+                    },
+                ],
+                source: ItemSource::History,
+            },
+            // Failed in repo_a at t=6_000 (more recent failure than `cargo test`).
+            PickerItem {
+                text: "cargo clippy".to_string(),
+                description: String::new(),
+                recency_rank: 2,
+                timestamp: Some(6_000),
+                frecency: 2.0,
+                dir_frecency: 2.0,
+                in_current_scope: false,
+                scopes: ItemScopes::default(),
+                executions: vec![PickerExecution {
+                    timestamp: 6_000,
+                    duration_ms: Some(6_000),
+                    exit_code: Some(101),
+                    cwd_id: Some(0),
+                    scope_mask: 0,
+                }],
+                source: ItemSource::History,
+            },
+        ];
+
+        let st = PickerState::new(
+            items,
+            sample_catalog(),
+            "cwd:~/repo_a exit:!0 duration:>5s",
+            sample_labels(),
+            10_200,
+        )
+        .with_filter_context(
+            cwd_pool,
+            Some("/home/alice/repo_a".to_string()),
+            Some("/home/alice".to_string()),
+            0,
+        );
+
+        let texts: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|e| st.history_items[e.item_idx].text.as_str())
+            .collect();
+        // `cargo check` excluded (no single run in repo_a with exit:!0).
+        // `cargo clippy` (failed at 6_000) sorts ahead of `cargo test` (failed at 3_000)
+        // even though `cargo test` has newer global timestamp 9_900 and is in_current_scope.
+        assert_eq!(texts, vec!["cargo clippy", "cargo test"]);
+    }
+
+    #[test]
+    fn filter_and_negation_only_queries_preserve_sort_modes_and_catalog_ignores_filters() {
+        let mut st = PickerState::new(
+            sample_history(),
+            sample_catalog(),
+            "!git",
+            sample_labels(),
+            1_000_010,
+        );
+        // Recency order without git: kubectl (rank 1) then cargo (rank 2).
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("kubectl get secrets -n prod")
+        );
+
+        // DirFirst preserves local priority (`cargo nextest run` is in_current_scope).
+        st.handle_key(PickerKey::CycleSort, 10); // Frecency
+        st.handle_key(PickerKey::CycleSort, 10); // DirFirst
+        assert_eq!(st.sort_mode, SortMode::DirFirst);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("cargo nextest run")
+        );
+
+        // Toggle to Catalog with structured filters in query: filters ignored, text kept.
+        st.query = "cwd:~/src exit:0 kubectl".to_string();
+        st.cursor_byte = st.query.len();
+        st.handle_key(PickerKey::ToggleSource, 10);
+        assert_eq!(st.source_mode, ItemSource::Catalog);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("kubectl get secrets")
+        );
+    }
+
+    #[test]
+    fn empty_executions_fallback_supports_time_filters_and_rejects_missing_metadata() {
+        let st_after = PickerState::new(
+            sample_history(),
+            Vec::new(),
+            "after:995000",
+            sample_labels(),
+            1_000_000,
+        );
+        // Invalid time literal matches nothing.
+        assert_eq!(st_after.filtered_len(), 0);
+
+        let st_rel = PickerState::new(
+            sample_history(),
+            Vec::new(),
+            "after:2h",
+            sample_labels(),
+            1_000_000,
+        );
+        // git status (1_000_000) and kubectl (996_400) are within 2h (7200s); cargo (900_000) is not.
+        assert_eq!(st_rel.filtered_len(), 2);
+
+        let st_exit = PickerState::new(
+            sample_history(),
+            Vec::new(),
+            "exit:0",
+            sample_labels(),
+            1_000_000,
+        );
+        // No executions recorded -> exit:0 matches nothing.
+        assert_eq!(st_exit.filtered_len(), 0);
     }
 }

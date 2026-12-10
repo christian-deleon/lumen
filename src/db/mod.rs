@@ -23,6 +23,7 @@ use crate::fs_util::prepare_private_db_path;
 use crate::history::{
     HistoryEntry, HistoryStore, contains_secret, trim_trailing_unescaped_whitespace,
 };
+use crate::picker::{PickerExecution, SCOPE_DIRECTORY, SCOPE_GIT_REPO, SCOPE_HOST, SCOPE_SESSION};
 use crate::stats::{
     MAX_COMMANDS, MAX_DIR_LINES, MAX_LINES, MAX_SUBCOMMANDS, StatEntry, StatsStore,
     extract_cmd_and_subs,
@@ -116,6 +117,14 @@ pub struct ScopedCommandStats {
     pub directory: HashMap<String, StatEntry>,
     pub git_repo: HashMap<String, StatEntry>,
     pub host: HashMap<String, StatEntry>,
+}
+
+/// Disposable single-pass `Ctrl+R` snapshot materialized from `history_events`.
+#[derive(Debug, Default)]
+pub struct PickerHistorySnapshot {
+    pub scoped: ScopedCommandStats,
+    pub cwd_pool: Vec<String>,
+    pub executions: HashMap<String, Vec<PickerExecution>>,
 }
 
 /// Per-command `(count, last_seen)` aggregates for the current git repository and directory.
@@ -726,6 +735,118 @@ impl StateDb {
         })
     }
 
+    /// Materialize per-command execution metadata, interned `cwd` paths, and `Ctrl+D` scoped
+    /// stats in a single WAL read pass over `history_events` when `Ctrl+R` opens.
+    pub fn load_picker_history_snapshot(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        git_root: Option<&str>,
+        host: &str,
+    ) -> Result<PickerHistorySnapshot, DbError> {
+        let tx = self.conn.transaction()?;
+        let git_root = git_root.filter(|s| !s.is_empty());
+
+        let mut scoped = ScopedCommandStats::default();
+        let mut cwd_pool: Vec<String> = Vec::new();
+        let mut cwd_ids: HashMap<String, u32> = HashMap::new();
+        let mut executions: HashMap<String, Vec<PickerExecution>> = HashMap::new();
+
+        {
+            let mut stmt = tx.prepare(
+                "SELECT expanded_cmd, timestamp, duration_ms, exit_code, cwd, git_root, host, session_id
+                 FROM history_events
+                 ORDER BY timestamp DESC, id DESC",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let cmd = row.get_ref(0)?.as_str().unwrap_or("");
+                if cmd.is_empty() {
+                    continue;
+                }
+                let timestamp = row
+                    .get_ref(1)?
+                    .as_i64()
+                    .ok()
+                    .and_then(|v| u64::try_from(v).ok())
+                    .unwrap_or(0);
+                let duration_ms = row
+                    .get_ref(2)?
+                    .as_i64_or_null()
+                    .ok()
+                    .flatten()
+                    .and_then(|v| u64::try_from(v).ok());
+                let exit_code = row
+                    .get_ref(3)?
+                    .as_i64_or_null()
+                    .ok()
+                    .flatten()
+                    .and_then(|v| i32::try_from(v).ok());
+                let row_cwd = row
+                    .get_ref(4)?
+                    .as_str_or_null()
+                    .ok()
+                    .flatten()
+                    .unwrap_or("");
+                let row_git_root = row.get_ref(5)?.as_str_or_null().ok().flatten();
+                let row_host = row
+                    .get_ref(6)?
+                    .as_str_or_null()
+                    .ok()
+                    .flatten()
+                    .unwrap_or("");
+                let row_session = row
+                    .get_ref(7)?
+                    .as_str_or_null()
+                    .ok()
+                    .flatten()
+                    .unwrap_or("");
+
+                let cwd_id = intern_cwd(row_cwd, &mut cwd_pool, &mut cwd_ids);
+
+                let mut scope_mask = 0u8;
+                if !session_id.is_empty() && row_session == session_id {
+                    scope_mask |= SCOPE_SESSION;
+                    bump_scoped_stat(&mut scoped.session, cmd, timestamp);
+                }
+                if !cwd.is_empty() && row_cwd == cwd {
+                    scope_mask |= SCOPE_DIRECTORY;
+                    bump_scoped_stat(&mut scoped.directory, cmd, timestamp);
+                }
+                if let Some(root) = git_root
+                    && row_git_root == Some(root)
+                {
+                    scope_mask |= SCOPE_GIT_REPO;
+                    bump_scoped_stat(&mut scoped.git_repo, cmd, timestamp);
+                }
+                if !host.is_empty() && row_host == host {
+                    scope_mask |= SCOPE_HOST;
+                    bump_scoped_stat(&mut scoped.host, cmd, timestamp);
+                }
+
+                let exec = PickerExecution {
+                    timestamp,
+                    duration_ms,
+                    exit_code,
+                    cwd_id,
+                    scope_mask,
+                };
+                if let Some(list) = executions.get_mut(cmd) {
+                    list.push(exec);
+                } else {
+                    executions.insert(cmd.to_string(), vec![exec]);
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(PickerHistorySnapshot {
+            scoped,
+            cwd_pool,
+            executions,
+        })
+    }
+
     /// Aggregate `(count, last_seen)` per command for the current git repository and working
     /// directory in a single WAL read snapshot for the prompt-boundary ghost-suggestion cache.
     pub fn load_suggest_scope_stats(
@@ -925,6 +1046,39 @@ fn query_global_transitions(
         out.push(item?);
     }
     Ok(out)
+}
+
+fn intern_cwd(
+    row_cwd: &str,
+    cwd_pool: &mut Vec<String>,
+    cwd_ids: &mut HashMap<String, u32>,
+) -> Option<u32> {
+    if row_cwd.is_empty() {
+        return None;
+    }
+    if let Some(&id) = cwd_ids.get(row_cwd) {
+        return Some(id);
+    }
+    let id = u32::try_from(cwd_pool.len()).ok()?;
+    let owned = row_cwd.to_string();
+    cwd_pool.push(owned.clone());
+    cwd_ids.insert(owned, id);
+    Some(id)
+}
+
+fn bump_scoped_stat(map: &mut HashMap<String, StatEntry>, cmd: &str, timestamp: u64) {
+    if let Some(entry) = map.get_mut(cmd) {
+        entry.count = entry.count.saturating_add(1);
+        entry.last_seen = entry.last_seen.max(timestamp);
+    } else {
+        map.insert(
+            cmd.to_string(),
+            StatEntry {
+                count: 1,
+                last_seen: timestamp,
+            },
+        );
+    }
 }
 
 fn query_scoped_stats(
@@ -1989,6 +2143,123 @@ mod tests {
                 last_seen: 1200
             })
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_picker_history_snapshot_with_interned_cwds_executions_and_scoped_stats() {
+        let mut db = StateDb::open_in_memory().expect("open mem db");
+        let id1 = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 1000,
+                    duration_ms: Some(250),
+                    exit_code: Some(0),
+                    cwd: "/repos/app/sub",
+                    git_root: Some("/repos/app"),
+                    scope: "/repos/app",
+                    host: "host-a",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("cargo test"),
+                    expanded_cmd: "cargo test",
+                },
+                true,
+                false,
+                100_000,
+            )
+            .expect("record 1");
+        assert!(id1.is_some());
+        db.record_execution(
+            &ExecutionRecord {
+                timestamp: 1500,
+                duration_ms: Some(6200),
+                exit_code: Some(101),
+                cwd: "/repos/app/sub",
+                git_root: Some("/repos/app"),
+                scope: "/repos/app",
+                host: "host-a",
+                session_id: "s2",
+                actor: "human",
+                agent: None,
+                raw_cmd: Some("cargo test"),
+                expanded_cmd: "cargo test",
+            },
+            true,
+            false,
+            100_000,
+        )
+        .expect("record 2");
+        db.record_execution(
+            &ExecutionRecord {
+                timestamp: 1200,
+                duration_ms: None,
+                exit_code: None,
+                cwd: "",
+                git_root: None,
+                scope: "",
+                host: "host-b",
+                session_id: "s3",
+                actor: "human",
+                agent: None,
+                raw_cmd: Some("git status"),
+                expanded_cmd: "git status",
+            },
+            true,
+            false,
+            100_000,
+        )
+        .expect("record 3");
+
+        let snap = db
+            .load_picker_history_snapshot("s1", "/repos/app/sub", Some("/repos/app"), "host-a")
+            .expect("picker snapshot");
+
+        // CWD pool deduplicates identical directories and omits empty cwd.
+        assert_eq!(snap.cwd_pool, vec!["/repos/app/sub".to_string()]);
+
+        // Executions are ordered newest-first per command with accurate scope masks and metadata.
+        let cargo_runs = snap.executions.get("cargo test").expect("cargo runs");
+        assert_eq!(cargo_runs.len(), 2);
+        assert_eq!(cargo_runs[0].timestamp, 1500);
+        assert_eq!(cargo_runs[0].duration_ms, Some(6200));
+        assert_eq!(cargo_runs[0].exit_code, Some(101));
+        assert_eq!(cargo_runs[0].cwd_id, Some(0));
+        assert_eq!(
+            cargo_runs[0].scope_mask,
+            crate::picker::SCOPE_DIRECTORY
+                | crate::picker::SCOPE_GIT_REPO
+                | crate::picker::SCOPE_HOST
+        );
+
+        assert_eq!(cargo_runs[1].timestamp, 1000);
+        assert_eq!(cargo_runs[1].duration_ms, Some(250));
+        assert_eq!(cargo_runs[1].exit_code, Some(0));
+        assert_eq!(cargo_runs[1].cwd_id, Some(0));
+        assert_eq!(
+            cargo_runs[1].scope_mask,
+            crate::picker::SCOPE_SESSION
+                | crate::picker::SCOPE_DIRECTORY
+                | crate::picker::SCOPE_GIT_REPO
+                | crate::picker::SCOPE_HOST
+        );
+
+        let git_runs = snap.executions.get("git status").expect("git runs");
+        assert_eq!(git_runs.len(), 1);
+        assert_eq!(git_runs[0].cwd_id, None);
+        assert_eq!(git_runs[0].exit_code, None);
+        assert_eq!(git_runs[0].duration_ms, None);
+        assert_eq!(git_runs[0].scope_mask, 0);
+
+        // Scoped stats match load_scoped_command_stats in the same single pass.
+        let expected_scoped = db
+            .load_scoped_command_stats("s1", "/repos/app/sub", Some("/repos/app"), "host-a")
+            .expect("scoped stats");
+        assert_eq!(snap.scoped.session, expected_scoped.session);
+        assert_eq!(snap.scoped.directory, expected_scoped.directory);
+        assert_eq!(snap.scoped.git_repo, expected_scoped.git_repo);
+        assert_eq!(snap.scoped.host, expected_scoped.host);
     }
 
     #[test]

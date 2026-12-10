@@ -10,7 +10,7 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 - **Ghost & fuzzy autosuggestions** — scope- and frecency-ranked inline ghost text (preferring the current git repository, then current directory, then global history) across history, aliases, commands, dynamically discovered subcommands (`--help` tree cache + local `justfile`/`Makefile`), and paths, history-based next-command prediction on empty prompts, plus inline fuzzy replacement when no exact prefix matches.
 - **Live syntax highlighting & Omarchy theme sync** — distinguishes commands, builtins, aliases, wrappers, keywords, subcommands, unrecognized subcommands, flags, variables, quotes, substitutions, redirects, globs, URLs, `LS_COLORS` paths, matching brackets, and syntax errors; automatically follows Omarchy's active dark/light `colors.toml` live across open terminals (with optional per-token overrides in `config.toml`).
 - **Offline typo fix ("did you mean")** — detects mistyped commands and subcommands offline using `$PATH`, builtins, aliases, discovered subcommands, and frecency; shows a dim inline `→ <fix>` preview while typing and a muted `did you mean:` hint after failed commands, applied on demand with `Alt+X` without auto-executing.
-- **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search (with `Ctrl+D` scope cycling across global, session, directory, git repo, and host), multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
+- **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search (with `Ctrl+D` scope cycling across global, session, directory, git repo, and host, structured filters `cwd:`/`exit:`/`after:`/`before:`/`duration:`, and fzf-style operators `^prefix`/`suffix$`/`'exact`/`!negate`), multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
 - **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix (preferring the current session before falling back to shared history); `Alt+S` toggles a leading `sudo ` without moving your cursor.
 - **Structured SQLite history & frecency store** — persists per-execution metadata (`timestamp`, `duration_ms`, `exit_code`, `cwd`, `git_root`, `host`, `session_id`, `actor`/`agent`, `raw_cmd`, `expanded_cmd`) in a bundled WAL-mode SQLite database (`~/.local/state/lumos/lumos.db`, mode `0600`), syncs across open shells at prompt boundaries via `PRAGMA data_version`, auto-migrates legacy `history.tsv`/`stats.tsv`/`.bash_history`, scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
@@ -30,6 +30,13 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 | `Alt+E`                      | Expand aliases, dot-paths, and abbreviations in place                                                                                   |
 | `Alt+X`                      | Apply suggested typo fix (on the current line, or insert the last failed command's fix on an empty prompt)                              |
 | `Enter`                      | Expand and execute                                                                                                                      |
+
+### `Ctrl+R` query filters & operators
+
+Combine structured execution filters and `fzf`-style match operators in the `Ctrl+R` query bar (e.g., `cwd:~/src exit:0 after:2026-01-01 duration:>5s ^cargo !clippy`):
+
+- **Structured filters** (matched against recorded runs in `lumos.db`): `cwd:<path>` (paths starting with `/`, `~`, or `.` match the directory and its subdirectories; bare fragments match as a case-insensitive path substring; quote or `\ `-escape spaces), `exit:<code|!code|op>`, `after:<YYYY-MM-DD|YYYY-MM-DDTHH:MM[:SS][Z]|2h|7d>`, `before:<...>`, and `duration:<[>|>=|<|<=]5s|250ms|1.5m>`.
+- **Match operators** (smart-case: case-insensitive when lowercase, case-sensitive when uppercase): `^prefix`, `suffix$`, `^exact$`, `'exact` (contiguous substring), and `!negate` (`!'term`, `!^prefix`, `!suffix$`, `!^exact$`).
 
 ## Installation
 

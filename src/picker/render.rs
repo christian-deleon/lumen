@@ -365,7 +365,7 @@ fn render_list_row(
         }
         used_cols += 2;
 
-        let age = format_relative_age(item.timestamp_for(state.scope_mode), state.now);
+        let age = format_relative_age(entry.matched_timestamp, state.now);
         let age_col = format!("{age:>4} ");
         let _ = write!(out, "\x1b[{}m{age_col}\x1b[0m", ctx.muted());
         if is_sel {
@@ -602,6 +602,7 @@ mod tests {
                 dir_frecency: 4.0,
                 in_current_scope: true,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -613,6 +614,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -624,6 +626,7 @@ mod tests {
                 dir_frecency: 12.0,
                 in_current_scope: true,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ];
@@ -647,6 +650,7 @@ mod tests {
             dir_frecency: 1.0,
             in_current_scope: true,
             scopes: ItemScopes::default(),
+            executions: Vec::new(),
             source: ItemSource::History,
         }
     }
@@ -792,6 +796,7 @@ mod tests {
                 }),
                 ..ItemScopes::default()
             },
+            executions: Vec::new(),
             source: ItemSource::History,
         };
         let mut st = PickerState::new(
@@ -840,6 +845,7 @@ mod tests {
                         frecency: 4.0,
                     }),
                 },
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -851,6 +857,7 @@ mod tests {
                 dir_frecency: 0.0,
                 in_current_scope: false,
                 scopes: ItemScopes::default(),
+                executions: Vec::new(),
                 source: ItemSource::History,
             },
         ];
@@ -887,5 +894,48 @@ mod tests {
         st.handle_key(PickerKey::ToggleScope, 10);
         let f_host = render_picker_frame(&mut st, 90, 10, None, None);
         assert!(f_host.contains("[HOST: devbox]"));
+    }
+
+    #[test]
+    fn renders_matched_execution_age_when_structured_filter_is_active() {
+        use super::super::PickerExecution;
+
+        let items = vec![PickerItem {
+            text: "cargo test".to_string(),
+            description: String::new(),
+            recency_rank: 0,
+            timestamp: Some(1_000_000), // 10s ago (succeeded)
+            frecency: 4.0,
+            dir_frecency: 4.0,
+            in_current_scope: true,
+            scopes: ItemScopes::default(),
+            executions: vec![
+                PickerExecution {
+                    timestamp: 1_000_000,
+                    duration_ms: Some(1_000),
+                    exit_code: Some(0),
+                    cwd_id: None,
+                    scope_mask: 0,
+                },
+                PickerExecution {
+                    timestamp: 992_810, // 2h ago (failed)
+                    duration_ms: Some(5_000),
+                    exit_code: Some(1),
+                    cwd_id: None,
+                    scope_mask: 0,
+                },
+            ],
+            source: ItemSource::History,
+        }];
+        let mut st = PickerState::new(items, Vec::new(), "exit:1", test_labels("lumos"), 1_000_010);
+        let frame = render_picker_frame(&mut st, 80, 10, None, None);
+        assert!(
+            frame.contains("  2h "),
+            "expected failed run age '2h', got:\n{frame}"
+        );
+        assert!(
+            !frame.contains(" 10s "),
+            "should not show unrelated passing run age '10s'"
+        );
     }
 }
