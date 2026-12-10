@@ -71,7 +71,7 @@ jobs:
             fi
           }
 
-          rust="$(match '^(src/|tests/|build\.rs$|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.config/nextest\.toml$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
+          rust="$(match '^(src/|tests/|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.config/nextest\.toml$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
           audit="$(match '^(Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)')"
           shell="$(match '^(install\.sh$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
           docs="$(match '(\.md$|\.ya?ml$)')"
