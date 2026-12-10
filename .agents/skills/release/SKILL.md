@@ -61,9 +61,11 @@ Create a short-lived release branch from `origin/main`:
 git switch -c chore/release-X.Y.Z origin/main
 ```
 
-Read the commits (and diffs where needed) since `$last_tag` and prepend a new `## [X.Y.Z] - YYYY-MM-DD` section at the top of `CHANGELOG.md` in [Keep a Changelog](https://keepachangelog.com/) format:
+Read the commits (and diffs where needed) since `$last_tag` and update `CHANGELOG.md` in [Keep a Changelog 2.0.0](https://keepachangelog.com/en/2.0.0/) format by moving upcoming notes into a new `## [X.Y.Z] - YYYY-MM-DD` section directly under a fresh empty `## [Unreleased]` heading:
 
-- Group under only the headings that apply: `Breaking Changes`, `Security`, `Added`, `Changed`, `Fixed`, `Performance`.
+- Group strictly under the six Keep a Changelog headings that apply: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security` (put performance improvements under `Changed`).
+- Mark breaking changes inline with a `**Breaking:**` prefix under `Changed` or `Removed` rather than creating a separate section; lead `Security` entries with `CVE-YYYY-NNNNN:` when a CVE applies.
+- Update the `[Unreleased]` link at the bottom of `CHANGELOG.md` to compare `vX.Y.Z...HEAD` and add `[X.Y.Z]: https://github.com/christian-deleon/lumos/compare/$last_tag...vX.Y.Z`.
 - Write strictly for users upgrading Lumos: clearly call out user-facing features, config default changes, opt-in flags, and security/behavior fixes.
 - Exclude CI/workflow plumbing, runner changes, agent skills, refactors, and test-only commits unless they change user-visible artifacts or installation behavior.
 - Keep all text strictly generic (public repo hygiene).
