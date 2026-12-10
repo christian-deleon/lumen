@@ -50,7 +50,7 @@ enabled = true
 
 [history]
 enabled = true
-max_entries = 25000
+max_entries = 100000
 scrub_secrets = true
 drop_not_found = true
 expand_historical = true
@@ -103,7 +103,7 @@ Two features default to `false` to follow a conservative security posture out of
   [features]
   auto_probe = true
   ```
-- **`history.dedup_bash_histfile` (default: `false`, env: `LUMOS_HISTORY_DEDUP_BASH_HISTFILE`):** Disabled by default so Lumos does not rewrite Bash's `~/.bash_history` file automatically on shell startup. Lumos's own structured `history.tsv` store remains deduplicated, and `lumos dedup-history` remains available whenever you want to deduplicate `$HISTFILE` on demand.
+- **`history.dedup_bash_histfile` (default: `false`, env: `LUMOS_HISTORY_DEDUP_BASH_HISTFILE`):** Disabled by default so Lumos does not rewrite Bash's `~/.bash_history` file automatically on shell startup. Lumos's own SQLite `lumos.db` store maintains deduplicated command summaries alongside per-execution events, and `lumos dedup-history` remains available whenever you want to deduplicate `$HISTFILE` on demand.
 
 ## Environment Variables
 

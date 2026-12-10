@@ -12,7 +12,7 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 - **Native inline fuzzy pickers** — pure-Rust, zero-subprocess pickers for `Ctrl+R` history & catalog search, multi-candidate `Tab` completion, and `Shift+Tab` live-discovered `--help` subcommand trees.
 - **Alias, dot-path & abbreviation expansion** — expands aliases (with a dim inline preview), `...` dot-paths, and custom mid-line abbreviations on `Enter` or in place with `Alt+E`, plus reminders when a shorter alias exists.
 - **Prefix history search & `sudo` toggle** — `↑`/`↓` filters history by the current prefix; `Alt+S` toggles a leading `sudo ` without moving your cursor.
-- **Structured history store** — syncs incrementally across open shells (`~/.local/state/lumos/history.tsv`, mode `0600`), scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
+- **Structured SQLite history & frecency store** — persists per-execution metadata (`timestamp`, `duration_ms`, `exit_code`, `cwd`, `git_root`, `host`, `session_id`, `actor`/`agent`, `raw_cmd`, `expanded_cmd`) in a bundled WAL-mode SQLite database (`~/.local/state/lumos/lumos.db`, mode `0600`), syncs across open shells at prompt boundaries via `PRAGMA data_version`, auto-migrates legacy `history.tsv`/`stats.tsv`/`.bash_history`, scrubs literal secrets, drops exit-`127` typos, and respects `HISTCONTROL`/`HISTIGNORE`.
 
 ## Keybindings
 
