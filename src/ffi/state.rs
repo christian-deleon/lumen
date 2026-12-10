@@ -14,10 +14,11 @@ use crate::config::{
     default_omarchy_theme_path, load_config_file, parse_omarchy_colors_with_mode,
     read_bounded_regular_file,
 };
+use crate::db::StateDb;
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
 use crate::history::{HistoryStore, contains_secret};
 use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
-use crate::stats::{StatsStore, resolve_scope};
+use crate::stats::{StatsStore, resolve_git_root};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
@@ -27,8 +28,14 @@ use super::symbols::{Symbols, shell_var, spawn_masked_thread};
 const PATH_REFRESH_TTL: Duration = Duration::from_secs(300);
 const FS_MEMO_TTL: Duration = Duration::from_secs(2);
 const SCOPE_CACHE_TTL: Duration = Duration::from_secs(5);
-const HISTORY_SYNC_TTL: Duration = Duration::from_secs(1);
 const MAX_PATH_STYLE_CACHE: usize = 256;
+
+pub(super) struct PendingExecution {
+    pub(super) event_id: Option<i64>,
+    pub(super) expanded_cmd: String,
+    pub(super) timestamp: u64,
+    pub(super) started_at: Instant,
+}
 
 struct PathScanSnapshot {
     path_raw: String,
@@ -82,14 +89,17 @@ pub(super) struct RuntimeState {
     pub(super) cached_ls_raw: String,
     pub(super) ls_colors: LsColors,
     pub(super) stats: StatsStore,
-    pub(super) stats_path: Option<PathBuf>,
     pub(super) stats_seeded: bool,
     pub(super) history: HistoryStore,
-    pub(super) history_path: Option<PathBuf>,
+    pub(super) state_dir: Option<PathBuf>,
+    pub(super) db_path: Option<PathBuf>,
+    pub(super) db: Option<StateDb>,
+    pub(super) session_id: String,
+    pub(super) hostname: String,
     pub(super) history_lines_cache: Vec<String>,
     pub(super) history_cache_dirty: bool,
-    pub(super) history_synced_at: Option<Instant>,
-    pub(super) last_submitted_cmd: Option<String>,
+    pub(super) synced_this_prompt: bool,
+    pub(super) pending_execution: Option<PendingExecution>,
     pub(super) config: LumosConfig,
     pub(super) cached_effective_config: Option<LumosConfig>,
     pub(super) config_path: Option<PathBuf>,
@@ -106,7 +116,7 @@ pub(super) struct RuntimeState {
     pub(super) local_subcmds_cache: HashMap<String, Vec<String>>,
     pub(super) local_subcmds_cwd: Option<PathBuf>,
     pub(super) local_subcmds_at: Option<Instant>,
-    pub(super) scope_cache: Option<(PathBuf, Instant, String)>,
+    pub(super) repo_cache: Option<(PathBuf, Instant, Option<String>, String)>,
 }
 
 impl RuntimeState {
@@ -158,16 +168,54 @@ impl RuntimeState {
         }
     }
 
-    pub(super) fn cached_scope_for(&mut self, cwd: &Path) -> String {
-        if let Some((ref cached_cwd, at, ref scope)) = self.scope_cache
+    pub(super) fn cached_repo_context_for(&mut self, cwd: &Path) -> (Option<String>, String) {
+        if let Some((ref cached_cwd, at, ref git_root, ref scope)) = self.repo_cache
             && cached_cwd == cwd
             && at.elapsed() < SCOPE_CACHE_TTL
         {
-            return scope.clone();
+            return (git_root.clone(), scope.clone());
         }
-        let scope = resolve_scope(cwd);
-        self.scope_cache = Some((cwd.to_path_buf(), Instant::now(), scope.clone()));
-        scope
+        let git_root = resolve_git_root(cwd);
+        let scope = git_root
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+        self.repo_cache = Some((
+            cwd.to_path_buf(),
+            Instant::now(),
+            git_root.clone(),
+            scope.clone(),
+        ));
+        (git_root, scope)
+    }
+
+    pub(super) fn cached_scope_for(&mut self, cwd: &Path) -> String {
+        self.cached_repo_context_for(cwd).1
+    }
+}
+
+/// Refresh in-memory `HistoryStore` and `StatsStore` hot caches from SQLite at prompt boundaries
+/// only when another pane has committed (`PRAGMA data_version` changed).
+pub(super) fn sync_hot_cache_from_db(st: &mut RuntimeState) -> bool {
+    let RuntimeState {
+        db,
+        history,
+        stats,
+        history_cache_dirty,
+        stats_seeded,
+        ..
+    } = st;
+    let Some(db) = db.as_mut() else {
+        return false;
+    };
+    match db.sync_if_changed(history, stats) {
+        Ok(true) => {
+            *history_cache_dirty = true;
+            if stats.total_entries() > 0 {
+                *stats_seeded = true;
+            }
+            true
+        }
+        Ok(false) | Err(_) => false,
     }
 }
 
@@ -424,18 +472,17 @@ pub(super) fn refresh_aliases_map(sym: &Symbols, st: &mut RuntimeState) {
 
         if aliases_changed && st.attached {
             let cfg = effective_config(st);
-            if cfg.history.enabled
-                && cfg.history.expand_historical
-                && let Some(hpath) = st.history_path.clone()
-            {
+            if cfg.history.enabled && cfg.history.expand_historical {
                 let aliases_snapshot = st.aliases_map.clone();
-                let _ = st.history.sync_from_disk(&hpath);
-                if st
-                    .history
-                    .expand_all(Some(&hpath), &aliases_snapshot, &cfg)
-                    .unwrap_or(0)
-                    > 0
-                {
+                if let Some(ref mut db) = st.db {
+                    if db.expand_all(&aliases_snapshot, &cfg).unwrap_or(0) > 0
+                        && let Ok((hist, stats)) = db.load_hot_cache()
+                    {
+                        st.history = hist;
+                        st.stats = stats;
+                        st.invalidate_history_cache();
+                    }
+                } else if st.history.expand_all(&aliases_snapshot, &cfg) > 0 {
                     st.invalidate_history_cache();
                 }
             }
@@ -461,7 +508,7 @@ fn build_catalog_snapshot(state_dir: &Path) -> CatalogSnapshot {
 }
 
 pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
-    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent) {
+    if let Some(state_dir) = st.state_dir.as_deref() {
         let snap = build_catalog_snapshot(state_dir);
         st.catalog_paths = snap.paths;
         st.tree_index = snap.tree_index;
@@ -474,12 +521,7 @@ pub(super) fn refresh_catalog_cache(st: &mut RuntimeState) {
 }
 
 pub(super) fn spawn_catalog_cache_load(st: &RuntimeState) {
-    let Some(state_dir) = st
-        .stats_path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-    else {
+    let Some(state_dir) = st.state_dir.clone() else {
         return;
     };
     if CATALOG_LOAD_ACTIVE
@@ -545,42 +587,28 @@ pub(super) fn maybe_trigger_background_probe(st: &mut RuntimeState, line: &str) 
     } else {
         st.cached_path_raw.as_str()
     };
-    if let Some(state_dir) = st.stats_path.as_deref().and_then(Path::parent)
+    if let Some(state_dir) = st.state_dir.as_deref()
         && maybe_spawn_background_probe(resolved, path_raw, state_dir)
     {
         st.probed_commands.insert(resolved.to_string());
     }
 }
 
-/// Ensure `st.history_lines_cache` is up to date (oldest-to-newest) without resorting or
-/// cloning all entries on every keystroke.
+/// Ensure `st.history_lines_cache` is up to date (oldest-to-newest) strictly from in-memory
+/// state without touching SQLite or disk on the keystroke path.
 pub(super) fn ensure_history_lines_cache(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfig) {
-    if cfg.history.enabled
-        && let Some(hpath) = st.history_path.clone()
-    {
-        let should_sync = st.history_cache_dirty
-            || st
-                .history_synced_at
-                .is_none_or(|t| t.elapsed() >= HISTORY_SYNC_TTL);
-        if should_sync {
-            st.history_synced_at = Some(Instant::now());
-            if st.history.sync_from_disk(&hpath).unwrap_or(false) {
-                st.history_cache_dirty = true;
-            }
+    if cfg.history.enabled && !st.history.is_empty() {
+        if st.history_cache_dirty || st.history_lines_cache.is_empty() {
+            st.history_lines_cache = st
+                .history
+                .entries_newest_first()
+                .into_iter()
+                .rev()
+                .map(|e| e.cmd.clone())
+                .collect();
+            st.history_cache_dirty = false;
         }
-        if !st.history.is_empty() {
-            if st.history_cache_dirty || st.history_lines_cache.is_empty() {
-                st.history_lines_cache = st
-                    .history
-                    .entries_newest_first()
-                    .into_iter()
-                    .rev()
-                    .map(|e| e.cmd.clone())
-                    .collect();
-                st.history_cache_dirty = false;
-            }
-            return;
-        }
+        return;
     }
     let raw_history = sym.collect_history();
     st.history_lines_cache = if cfg.history.scrub_secrets {

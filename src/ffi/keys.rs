@@ -6,8 +6,10 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Instant;
 
 use crate::config::LumosConfig;
+use crate::db::{ExecutionRecord, resolve_actor_and_agent};
 use crate::edit::{find_alias_tip, toggle_sudo};
 use crate::expand::expand_line;
 use crate::history::{
@@ -19,8 +21,8 @@ use crate::suggest::next_suggestion_word;
 
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{
-    current_effective_config, effective_config, ensure_history_lines_cache, is_attached,
-    lock_state, try_lock_state,
+    PendingExecution, current_effective_config, effective_config, ensure_history_lines_cache,
+    is_attached, lock_state, try_lock_state,
 };
 use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
 
@@ -297,6 +299,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         let prev_expanded_prefix = {
             let mut st = lock_state();
             st.clear_suggestions();
+            st.synced_this_prompt = false;
             st.last_expanded_prefix.take()
         };
         if prev_expanded_prefix
@@ -380,39 +383,72 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
     );
     let secret = cfg.history.scrub_secrets && (contains_secret(raw_line) || contains_secret(line));
     if ignored || secret {
+        lock_state().pending_execution = None;
         return;
     }
 
     let now = now_epoch();
+    let started_at = Instant::now();
     let cwd = std::env::current_dir().ok();
-    let mut st = lock_state();
-    let scope = cwd
+    let cwd_str = cwd
         .as_deref()
-        .map(|d| st.cached_scope_for(d))
+        .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let (actor, agent) =
+        resolve_actor_and_agent(|name| CString::new(name).ok().and_then(|cs| shell_var(&cs)));
+    let raw_trimmed = trim_trailing_unescaped_whitespace(raw_line);
+    let raw_if_different = (raw_trimmed != line).then_some(raw_trimmed);
+
+    let mut st = lock_state();
+    let (git_root, scope) = cwd
+        .as_deref()
+        .map_or_else(|| (None, String::new()), |d| st.cached_repo_context_for(d));
+
     if cfg.history.enabled {
-        let hpath = st.history_path.clone();
-        let raw_if_different = (raw_line.trim_end_matches([' ', '\t']) != line).then_some(raw_line);
-        let _ = st.history.record(
-            hpath.as_deref(),
-            line,
-            raw_if_different,
-            &scope,
-            now,
-            0,
-            cfg.history.max_entries,
-        );
+        st.history
+            .record_in_memory(line, raw_if_different, &scope, now, 0);
         st.push_history_line_cache(line);
     }
     if cfg.features.frecency {
         st.stats
             .record_with_scope(line, (!scope.is_empty()).then_some(scope.as_str()), now);
         st.stats_seeded = true;
-        if let Some(path) = st.stats_path.clone() {
-            let _ = st.stats.flush_to_file(&path, now);
-        }
     }
-    st.last_submitted_cmd = Some(line.to_string());
+
+    let host = st.hostname.clone();
+    let session_id = st.session_id.clone();
+    let event_id = if let Some(ref mut db) = st.db {
+        db.record_execution(
+            &ExecutionRecord {
+                timestamp: now,
+                duration_ms: None,
+                exit_code: None,
+                cwd: &cwd_str,
+                git_root: git_root.as_deref(),
+                scope: &scope,
+                host: &host,
+                session_id: &session_id,
+                actor: &actor,
+                agent: agent.as_deref(),
+                raw_cmd: Some(raw_trimmed),
+                expanded_cmd: line,
+            },
+            cfg.history.enabled,
+            cfg.features.frecency,
+            cfg.history.max_entries,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+
+    st.pending_execution = Some(PendingExecution {
+        event_id,
+        expanded_cmd: line.to_string(),
+        timestamp: now,
+        started_at,
+    });
 }
 
 unsafe fn print_alias_tip(

@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_int;
-use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -10,11 +9,12 @@ use crate::config::schema::{
     find_missing_options, format_config_diff, render_default_config, sync_config_toml,
 };
 use crate::config::{LumosConfig, default_config_path, read_bounded_regular_file};
-use crate::fs_util::{
-    atomic_write_config_preserving_symlink, atomic_write_private_state, should_persist_state,
+use crate::db::{
+    MigrationSources, StateDb, default_db_path, default_state_dir, generate_session_id,
 };
-use crate::history::{HistoryStore, dedup_history_file, default_history_path};
-use crate::stats::{StatsStore, default_stats_path};
+use crate::fs_util::{atomic_write_config_preserving_symlink, should_persist_state};
+use crate::history::{HistoryStore, dedup_history_file};
+use crate::stats::{StatsStore, now_epoch};
 
 use super::keys::{
     on_accept_line, on_end_or_accept, on_expand_line, on_forward_or_accept,
@@ -25,11 +25,11 @@ use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
 use super::redisplay::on_redisplay;
 use super::state::{
     RuntimeState, effective_config, lock_state, refresh_caches, reload_config, set_attached,
-    spawn_catalog_cache_load,
+    spawn_catalog_cache_load, sync_hot_cache_from_db,
 };
 use super::symbols::{
-    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, is_effective_root, is_interactive_tty,
-    no_color_enabled, pin_self_dso, shell_var, symbols, term_is_dumb,
+    EXECUTION_FAILURE, EXECUTION_SUCCESS, Symbols, current_hostname, is_effective_root,
+    is_interactive_tty, no_color_enabled, pin_self_dso, shell_var, symbols, term_is_dumb,
 };
 
 pub(super) fn dispatch_subcommand(args: &[String]) -> c_int {
@@ -190,35 +190,21 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
     let xdg_state_home = shell_var(c"XDG_STATE_HOME");
     let home = shell_var(c"HOME");
 
-    let is_root = is_effective_root();
-    let stats_path = default_stats_path(
-        lumos_state_dir.as_deref(),
-        xdg_state_home.as_deref(),
-        home.as_deref(),
-    );
-    if let Some(ref path) = stats_path {
-        st.stats = StatsStore::load_file(path);
+    if st.session_id.is_empty() {
+        st.session_id = generate_session_id();
     }
-    st.stats_path = stats_path.filter(|p| {
-        p.parent()
-            .is_some_and(|dir| should_persist_state(dir, is_root))
-    });
-    st.stats_seeded = st.stats.total_entries() > 0;
+    st.hostname = current_hostname();
 
-    let history_path = default_history_path(
+    let is_root = is_effective_root();
+    let state_dir = default_state_dir(
         lumos_state_dir.as_deref(),
         xdg_state_home.as_deref(),
         home.as_deref(),
     );
-    let can_persist_history = history_path
+    let can_persist = state_dir
         .as_deref()
-        .and_then(std::path::Path::parent)
         .is_some_and(|dir| should_persist_state(dir, is_root));
-    st.history_path = if can_persist_history {
-        history_path.clone()
-    } else {
-        None
-    };
+    st.state_dir = can_persist.then(|| state_dir.clone()).flatten();
 
     let histfile_path = shell_var(c"HISTFILE").map(PathBuf::from).or_else(|| {
         home.as_deref()
@@ -227,67 +213,61 @@ fn init_stats_and_history(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfi
     let histcontrol = shell_var(c"HISTCONTROL").unwrap_or_default();
     let histignore = shell_var(c"HISTIGNORE").unwrap_or_default();
 
-    if cfg.history.enabled
-        && let Some(hpath) = history_path
+    let db_path = default_db_path(
+        lumos_state_dir.as_deref(),
+        xdg_state_home.as_deref(),
+        home.as_deref(),
+    );
+
+    if can_persist
+        && (cfg.history.enabled || cfg.features.frecency)
+        && let Some(ref path) = db_path
+        && let Ok(mut db) = StateDb::open(path)
     {
-        if hpath.exists() {
-            st.history = HistoryStore::load_or_init(&hpath);
-        } else {
-            let mut imported = HistoryStore::new();
-            if let Some(ref hf) = histfile_path
-                && let Ok(bytes) = fs::read(hf)
-            {
-                let raw = String::from_utf8_lossy(&bytes);
-                imported.import_bash_history_with_control(
-                    &raw,
-                    &st.aliases_map,
-                    cfg,
-                    &histcontrol,
-                    &histignore,
-                );
-            }
-            let mem_hist = sym.collect_history_with_timestamps();
-            if !mem_hist.is_empty() {
-                let mut buf = String::new();
-                for (line, ts_opt) in mem_hist {
-                    if let Some(ts) = ts_opt {
-                        let _ = writeln!(buf, "#{ts}");
-                    }
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
-                imported.import_bash_history_with_control(
-                    &buf,
-                    &st.aliases_map,
-                    cfg,
-                    &histcontrol,
-                    &histignore,
-                );
-            }
-            if can_persist_history {
-                let _ = imported.compact_to_file(&hpath, cfg.history.max_entries);
-            }
-            st.history = imported;
-        }
-        if can_persist_history && cfg.history.expand_historical {
+        let legacy_history_tsv = state_dir.as_ref().map(|d| d.join("history.tsv"));
+        let legacy_stats_tsv = state_dir.as_ref().map(|d| d.join("stats.tsv"));
+        let mem_hist = sym.collect_history_with_timestamps();
+        let sources = MigrationSources {
+            legacy_history_tsv: legacy_history_tsv.as_deref(),
+            legacy_stats_tsv: legacy_stats_tsv.as_deref(),
+            bash_history_file: histfile_path.as_deref(),
+            mem_history: &mem_hist,
+            aliases: &st.aliases_map,
+            cfg,
+            histcontrol: &histcontrol,
+            histignore: &histignore,
+            now: now_epoch(),
+        };
+        let _ = db.migrate_legacy_if_needed(&sources);
+
+        if cfg.history.enabled && cfg.history.expand_historical {
             let fp = expansion_fingerprint(&st.aliases_map, cfg);
-            let fp_path = hpath.parent().map(|p| p.join("expand.fp"));
-            let unchanged = fp_path
-                .as_deref()
-                .and_then(|p| fs::read_to_string(p).ok())
-                .is_some_and(|raw| raw.trim() == fp);
-            if !unchanged {
-                let aliases_snapshot = st.aliases_map.clone();
-                if st
-                    .history
-                    .expand_all(Some(&hpath), &aliases_snapshot, cfg)
-                    .is_ok()
-                    && let Some(ref p) = fp_path
-                {
-                    let _ = atomic_write_private_state(p, format!("{fp}\n").as_bytes(), "fp");
-                }
+            let unchanged = db
+                .get_meta("expand_fp")
+                .ok()
+                .flatten()
+                .is_some_and(|saved| saved == fp);
+            if !unchanged && db.expand_all(&st.aliases_map, cfg).is_ok() {
+                let _ = db.set_meta("expand_fp", &fp);
             }
         }
+
+        if let Ok((hist, stats)) = db.load_hot_cache() {
+            st.history = hist;
+            st.stats = stats;
+        }
+        st.stats_seeded = st.stats.total_entries() > 0;
+        st.db = Some(db);
+        st.db_path = Some(path.clone());
+        st.synced_this_prompt = true;
+        st.invalidate_history_cache();
+    } else {
+        st.db = None;
+        st.db_path = None;
+        st.history = HistoryStore::new();
+        st.stats = StatsStore::new();
+        st.stats_seeded = false;
+        st.synced_this_prompt = true;
         st.invalidate_history_cache();
     }
 
@@ -347,14 +327,17 @@ fn cmd_reload() -> c_int {
         refresh_caches(sym, &mut st, true);
     }
     let cfg = effective_config(&st);
-    if cfg.history.enabled
-        && cfg.history.expand_historical
-        && let Some(hpath) = st.history_path.clone()
-    {
+    sync_hot_cache_from_db(&mut st);
+    if cfg.history.enabled && cfg.history.expand_historical {
         let aliases_snapshot = st.aliases_map.clone();
-        let _ = st.history.sync_from_disk(&hpath);
-        let _ = st.history.expand_all(Some(&hpath), &aliases_snapshot, &cfg);
-        st.invalidate_history_cache();
+        if let Some(ref mut db) = st.db
+            && db.expand_all(&aliases_snapshot, &cfg).unwrap_or(0) > 0
+            && let Ok((hist, stats)) = db.load_hot_cache()
+        {
+            st.history = hist;
+            st.stats = stats;
+            st.invalidate_history_cache();
+        }
     }
     EXECUTION_SUCCESS
 }
@@ -364,11 +347,7 @@ fn cmd_status() -> c_int {
         let mut st = lock_state();
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
-        if cfg.history.enabled
-            && let Some(hpath) = st.history_path.clone()
-        {
-            let _ = st.history.sync_from_disk(&hpath);
-        }
+        sync_hot_cache_from_db(&mut st);
         let path_str = st
             .config_path
             .as_ref()
@@ -418,7 +397,7 @@ fn cmd_doctor() -> c_int {
         .unwrap_or_else(|| "unknown".to_string());
     let hook_ok = sym_opt.is_some_and(|s| s.is_redisplay_hook_active(on_redisplay));
 
-    let (attached, cfg_path_opt, hist_path, stats_path, theme_info) = {
+    let (attached, cfg_path_opt, db_path, theme_info) = {
         let mut st = lock_state();
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
@@ -430,10 +409,7 @@ fn cmd_doctor() -> c_int {
         (
             st.attached,
             st.config_path.clone(),
-            st.history_path
-                .as_ref()
-                .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
-            st.stats_path
+            st.db_path
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
             theme_info,
@@ -468,8 +444,7 @@ fn cmd_doctor() -> c_int {
             Ok(_) => {}
         }
     }
-    println!("  history_store:   {hist_path}");
-    println!("  stats_store:     {stats_path}");
+    println!("  state_db:        {db_path}");
     if attached && !hook_ok {
         println!(
             "  warning:         rl_redisplay_function was overwritten after `lumos init` (load Lumos at the end of ~/.bashrc)"
@@ -635,10 +610,10 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
         let mut st = lock_state();
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
-        if st.history_path.is_none() {
+        if st.db.is_none() {
             let lumos_state_dir = shell_var(c"LUMOS_STATE_DIR");
             let xdg_state_home = shell_var(c"XDG_STATE_HOME");
-            st.history_path = default_history_path(
+            let path = default_db_path(
                 lumos_state_dir.as_deref(),
                 xdg_state_home.as_deref(),
                 home.as_deref(),
@@ -647,25 +622,32 @@ fn cmd_import_history(explicit_path: Option<&str>) -> c_int {
                 p.parent()
                     .is_some_and(|dir| should_persist_state(dir, is_root))
             });
+            if let Some(ref p) = path
+                && let Ok(db) = StateDb::open(p)
+            {
+                st.db = Some(db);
+                st.db_path = Some(p.clone());
+            }
         }
-        let Some(hpath) = st.history_path.clone() else {
+        let Some(ref mut db) = st.db else {
             eprintln!("lumos: refusing to persist history store in current state directory");
             return EXECUTION_FAILURE;
         };
-        let _ = st.history.sync_from_disk(&hpath);
-        let added = st.history.import_bash_history_with_control(
-            &raw,
-            &live_aliases,
-            &cfg,
-            &histcontrol,
-            &histignore,
-        );
+        let added =
+            match db.import_bash_history_text(&raw, &live_aliases, &cfg, &histcontrol, &histignore)
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    eprintln!("lumos: failed to import into lumos.db: {err}");
+                    return EXECUTION_FAILURE;
+                }
+            };
         if cfg.history.expand_historical {
-            let _ = st.history.expand_all(None, &live_aliases, &cfg);
+            let _ = db.expand_all(&live_aliases, &cfg);
         }
-        if let Err(err) = st.history.compact_to_file(&hpath, cfg.history.max_entries) {
-            eprintln!("lumos: failed to write {}: {err}", hpath.display());
-            return EXECUTION_FAILURE;
+        if let Ok((hist, stats)) = db.load_hot_cache() {
+            st.history = hist;
+            st.stats = stats;
         }
         st.invalidate_history_cache();
         (added, st.history.len())

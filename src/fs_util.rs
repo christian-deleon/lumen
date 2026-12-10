@@ -1,7 +1,7 @@
 //! Safe filesystem helpers enforcing private birth permissions (`0600`/`0700`),
 //! symlink refusal (`O_NOFOLLOW`), atomic replacement, and root/`sudo -s` persistence guards.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -129,21 +129,51 @@ pub fn atomic_write_private_state(target: &Path, contents: &[u8], tag: &str) -> 
     atomic_write_with_mode(target, contents, 0o600, tag)
 }
 
-/// Open a private (`0600`) state file for append without following symlinks (`O_NOFOLLOW`).
-pub fn open_private_append(path: &Path) -> io::Result<File> {
+/// Ensure `path` (and its parent directory) exists as a private (`0600` file, `0700` dir)
+/// regular file before SQLite opens it, rejecting symlinks on `path`, `<path>-wal`, and `<path>-shm`.
+pub fn prepare_private_db_path(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_state_dir(parent)?;
     }
+
+    for suffix in ["", "-wal", "-shm"] {
+        let candidate = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            let mut os = path.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to use symlink for SQLite database or sidecar file",
+                ));
+            }
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SQLite database or sidecar path exists and is not a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+    }
+
     let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
+    opts.write(true).create(true);
     #[cfg(unix)]
     opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(path)?;
     #[cfg(unix)]
     {
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Atomically write a user config file, following symlinks so dotfiles links stay intact
@@ -196,7 +226,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_and_append_enforce_0600_and_reject_symlinks() {
+    fn atomic_write_enforces_0600_and_rejects_symlinks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("state").join("data.tsv");
         atomic_write_private_state(&target, b"hello\n", "test").expect("atomic write");
@@ -211,7 +241,6 @@ mod tests {
 
         let link = dir.path().join("state").join("link.tsv");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
-        assert!(open_private_append(&link).is_err());
         assert!(atomic_write_private_state(&link, b"bad", "test").is_err());
     }
 
@@ -267,5 +296,48 @@ mod tests {
         );
         let mode = fs::metadata(&real_file).expect("meta").permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_private_db_path_enforces_0600_and_rejects_db_or_sidecar_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("state").join("lumos.db");
+        prepare_private_db_path(&db).expect("prepare new db path");
+
+        let db_mode = fs::metadata(&db).expect("db meta").permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600);
+        let dir_mode = fs::metadata(db.parent().expect("parent"))
+            .expect("dir meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).expect("loosen db");
+        let wal = dir.path().join("state").join("lumos.db-wal");
+        fs::write(&wal, b"").expect("create wal");
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).expect("loosen wal");
+        prepare_private_db_path(&db).expect("re-clamp existing db and wal");
+        assert_eq!(
+            fs::metadata(&db).expect("db meta").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&wal).expect("wal meta").permissions().mode() & 0o777,
+            0o600
+        );
+
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"secret").expect("victim");
+
+        let link_db = dir.path().join("state").join("symlink.db");
+        std::os::unix::fs::symlink(&victim, &link_db).expect("symlink db");
+        assert!(prepare_private_db_path(&link_db).is_err());
+
+        let sidecar_db = dir.path().join("state").join("sidecar.db");
+        let sidecar_shm = dir.path().join("state").join("sidecar.db-shm");
+        std::os::unix::fs::symlink(&victim, &sidecar_shm).expect("symlink shm");
+        assert!(prepare_private_db_path(&sidecar_db).is_err());
     }
 }

@@ -130,14 +130,14 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         key: "enabled",
         aliases: &[],
         default_toml: "true",
-        description: "Enable structured history store (history.tsv)",
+        description: "Enable structured history store (lumos.db)",
     },
     ConfigOption {
         section: Some("history"),
         key: "max_entries",
         aliases: &[],
-        default_toml: "25000",
-        description: "Maximum entries retained in history.tsv",
+        default_toml: "100000",
+        description: "Maximum execution events retained in lumos.db",
     },
     ConfigOption {
         section: Some("history"),

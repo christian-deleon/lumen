@@ -6,6 +6,7 @@ mod bash_histfile;
 mod hygiene;
 mod store;
 
+pub(crate) use bash_histfile::is_timestamp_line;
 pub use bash_histfile::{
     dedup_history_bytes, dedup_history_file, dedup_history_text, delete_history_entry_bytes,
     delete_history_entry_file, delete_history_entry_text,
@@ -13,4 +14,4 @@ pub use bash_histfile::{
 pub use hygiene::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
-pub use store::{HistoryEntry, HistoryStore, default_history_path};
+pub use store::{HistoryEntry, HistoryStore};

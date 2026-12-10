@@ -2,7 +2,7 @@
 name = "lumos"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Christian De Leon <christian@deleon.me>"]
 license = "MIT"
 description = "Fast native Bash line-editor plugin: ghost + fuzzy autosuggestions, syntax highlighting, and native inline fuzzy pickers (Ctrl+R, Tab, Shift+Tab)"
@@ -17,6 +17,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1.2"
 unicode-width = "0.2"
