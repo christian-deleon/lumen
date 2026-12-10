@@ -19,7 +19,7 @@ use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
     maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
-    sync_hot_cache_from_db, try_lock_state,
+    sync_hot_cache_from_db, sync_scoped_suggest_cache, try_lock_state,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -156,6 +156,7 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     let Some(mut st) = try_lock_state() else {
         return;
     };
+    let cwd = std::env::current_dir().ok();
     if in_sighandler {
         st.synced_this_prompt = false;
     } else if !st.suppress_ghost {
@@ -164,7 +165,9 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
             finalize_previous_command(sym, &mut st, &cfg);
         }
         if !st.synced_this_prompt {
-            sync_hot_cache_from_db(&mut st);
+            let db_changed = sync_hot_cache_from_db(&mut st);
+            let cfg = effective_config(&st);
+            sync_scoped_suggest_cache(&mut st, &cfg, cwd.as_deref(), db_changed);
             st.synced_this_prompt = true;
         }
     }
@@ -190,12 +193,18 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     }
 
     let home = shell_var(c"HOME");
-    let display_ghost =
-        compute_display_ghost(sym, &mut st, &cfg, line, cursor_byte, home.as_deref());
+    let display_ghost = compute_display_ghost(
+        sym,
+        &mut st,
+        &cfg,
+        line,
+        cursor_byte,
+        cwd.as_deref(),
+        home.as_deref(),
+    );
     let prev_had_ghost = st.last_had_display_ghost;
     st.last_had_display_ghost = display_ghost.is_some();
 
-    let cwd = std::env::current_dir().ok();
     let color_disabled = no_color_enabled();
     let spans = if cfg.features.highlight && !color_disabled {
         st.prepare_fs_memo_caches(cwd.as_deref());
@@ -252,6 +261,7 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosCo
     if exit_code == 127 && cfg.history.drop_not_found {
         st.history.delete_in_memory(&pending.expanded_cmd);
         st.remove_session_command(&pending.expanded_cmd);
+        st.scoped_suggest.remove(&pending.expanded_cmd);
         st.invalidate_history_cache();
         st.stats.remove_line(&pending.expanded_cmd);
         if let Some(ref mut db) = st.db {
@@ -279,6 +289,7 @@ fn compute_display_ghost(
     cfg: &LumosConfig,
     line: &str,
     cursor_byte: usize,
+    cwd: Option<&std::path::Path>,
     home: Option<&str>,
 ) -> Option<String> {
     let at_eol = !line.is_empty() && cursor_byte == line.len();
@@ -296,7 +307,6 @@ fn compute_display_ghost(
             None
         };
 
-    let cwd = std::env::current_dir().ok();
     let mut history_synced = false;
     let ghost_opt = if preview_opt.is_none() && want_ghost && at_eol {
         ensure_history_lines_cache(sym, st, cfg);
@@ -317,8 +327,9 @@ fn compute_display_ghost(
             now,
             commands: &st.all_commands,
             aliases: &st.aliases_map,
-            cwd: cwd.as_deref(),
+            cwd,
             home,
+            scope_stats: Some(st.scoped_suggest.as_scope_stats()),
         })
         .filter(|g| !has_terminal_control_chars(g))
     } else {
@@ -357,7 +368,7 @@ fn compute_display_ghost(
                 commands: &st.all_commands,
                 aliases: &st.aliases_map,
                 catalog: &st.catalog_paths,
-                cwd: cwd.as_deref(),
+                cwd,
                 first_word_valid,
                 limit: 8,
             })

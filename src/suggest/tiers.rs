@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 
 use crate::edit::{QuoteContext, quote_filename_for_shell};
 use crate::path_cache::is_slow_path_dir;
-use crate::stats::StatsStore;
+use crate::stats::{StatEntry, StatsStore};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::TreeIndex;
 
-use super::expand_leading_alias_prefix;
+use super::{SuggestScopeStats, expand_leading_alias_prefix};
 
 const MAX_DIR_ENTRIES: usize = 500;
 
@@ -56,9 +56,39 @@ pub(super) fn match_history_frecency(
     history: &[&str],
     stats: Option<&StatsStore>,
     aliases: &HashMap<String, String>,
+    scope_stats: Option<SuggestScopeStats<'_>>,
     now: u64,
 ) -> Option<String> {
     let expanded_prefix = expand_leading_alias_prefix(line, aliases);
+    let use_frecency = stats.is_some();
+
+    if let Some(scopes) = scope_stats {
+        if let Some(git_repo) = scopes.git_repo
+            && let Some(suffix) = match_scoped_history(
+                line,
+                expanded_prefix.as_deref(),
+                git_repo,
+                scopes.directory,
+                use_frecency,
+                now,
+            )
+        {
+            return Some(suffix);
+        }
+        if let Some(directory) = scopes.directory
+            && let Some(suffix) = match_scoped_history(
+                line,
+                expanded_prefix.as_deref(),
+                directory,
+                None,
+                use_frecency,
+                now,
+            )
+        {
+            return Some(suffix);
+        }
+    }
+
     let Some(stats_store) = stats else {
         return history
             .iter()
@@ -102,6 +132,63 @@ pub(super) fn match_history_frecency(
     }
 
     best.map(|(suffix, _, _, _)| suffix.to_string())
+}
+
+fn match_scoped_history(
+    line: &str,
+    expanded_prefix: Option<&str>,
+    scope_map: &HashMap<String, StatEntry>,
+    dir_tiebreak: Option<&HashMap<String, StatEntry>>,
+    use_frecency: bool,
+    now: u64,
+) -> Option<String> {
+    // Tuple: (entry, suffix, score, last_seen, count, in_dir_tiebreak)
+    let mut best: Option<(&str, &str, f64, u64, u64, bool)> = None;
+    for (entry, &stat) in scope_map {
+        let Some(suffix) = history_suffix(entry, line, expanded_prefix) else {
+            continue;
+        };
+        let score = if use_frecency {
+            stat.frecency(now)
+        } else {
+            0.0
+        };
+        let in_dir = dir_tiebreak.is_some_and(|d| d.contains_key(entry));
+        let cand = (
+            entry.as_str(),
+            suffix,
+            score,
+            stat.last_seen,
+            stat.count,
+            in_dir,
+        );
+        let is_better = match best {
+            None => true,
+            Some(cur) => {
+                if use_frecency {
+                    match cand.2.total_cmp(&cur.2) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => match (cand.3, cand.5).cmp(&(cur.3, cur.5)) {
+                            Ordering::Greater => true,
+                            Ordering::Less => false,
+                            Ordering::Equal => cand.0 < cur.0,
+                        },
+                    }
+                } else {
+                    match (cand.3, cand.4, cand.5).cmp(&(cur.3, cur.4, cur.5)) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => cand.0 < cur.0,
+                    }
+                }
+            }
+        };
+        if is_better {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, suffix, _, _, _, _)| suffix.to_string())
 }
 
 fn is_better_history(a: (&str, f64, u64, usize), b: (&str, f64, u64, usize)) -> bool {

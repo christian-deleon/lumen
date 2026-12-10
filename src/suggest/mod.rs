@@ -8,7 +8,7 @@ mod tiers;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::stats::StatsStore;
+use crate::stats::{StatEntry, StatsStore};
 use crate::tree::TreeIndex;
 
 pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
@@ -17,6 +17,14 @@ use tiers::{
     CursorRole, active_segment, classify_position, match_command, match_history_frecency,
     match_nested_subcommand, match_path, match_subcommand, resolve_alias_cmd,
 };
+
+/// In-memory per-scope command usage stats for ranking ghost-text candidates by
+/// current git repository, then current directory, then global history.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SuggestScopeStats<'a> {
+    pub git_repo: Option<&'a HashMap<String, StatEntry>>,
+    pub directory: Option<&'a HashMap<String, StatEntry>>,
+}
 
 /// Inputs needed to compute the best inline ghost suggestion for the current buffer.
 pub struct SuggestContext<'a> {
@@ -30,10 +38,11 @@ pub struct SuggestContext<'a> {
     pub aliases: &'a HashMap<String, String>,
     pub cwd: Option<&'a Path>,
     pub home: Option<&'a str>,
+    pub scope_stats: Option<SuggestScopeStats<'a>>,
 }
 
 /// Compute the ghost suffix for `ctx.line` using a 4-tier fallback:
-/// 1. Frecency-ranked history / stats match (or pure recency when `stats` is `None`).
+/// 1. Scope- and frecency-ranked history / stats match (git repo -> directory -> global).
 /// 2. Installed command / alias / function / builtin name match (ranked by frecency).
 /// 3. Subcommand match (learned + local `justfile`/`Makefile` + built-in catalog, ranked by frecency).
 /// 4. Local filesystem path match.
@@ -42,9 +51,14 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         return None;
     }
 
-    if let Some(suffix) =
-        match_history_frecency(ctx.line, ctx.history, ctx.stats, ctx.aliases, ctx.now)
-    {
+    if let Some(suffix) = match_history_frecency(
+        ctx.line,
+        ctx.history,
+        ctx.stats,
+        ctx.aliases,
+        ctx.scope_stats,
+        ctx.now,
+    ) {
         return Some(suffix);
     }
 
@@ -259,6 +273,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx).as_deref(), Some("ns"));
 
@@ -277,6 +292,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_ranked).as_deref(), Some("ctl get pods"));
 
@@ -291,6 +307,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_sudo).as_deref(), Some("ctl"));
     }
@@ -319,6 +336,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx).as_deref(), Some("atus"));
     }
@@ -348,6 +366,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx).as_deref(), Some("et"));
 
@@ -362,6 +381,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_alias).as_deref(), Some("escribe"));
 
@@ -380,6 +400,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_freq).as_deref(), Some("elete pod foo"));
 
@@ -394,6 +415,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_flux).as_deref(), Some("tomization"));
 
@@ -408,6 +430,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_k_pods).as_deref(), Some("ds"));
     }
@@ -434,6 +457,7 @@ mod tests {
             aliases: &aliases,
             cwd: Some(dir.path()),
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_just).as_deref(), Some("loy"));
 
@@ -448,6 +472,7 @@ mod tests {
             aliases: &aliases,
             cwd: Some(dir.path()),
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_cd).as_deref(), Some("nifests/"));
 
@@ -462,6 +487,7 @@ mod tests {
             aliases: &aliases,
             cwd: Some(dir.path()),
             home: None,
+            scope_stats: None,
         };
         assert_eq!(suggest_ghost(&ctx_cat).as_deref(), Some("in.rs"));
     }
@@ -497,6 +523,7 @@ mod tests {
             aliases: &aliases,
             cwd: None,
             home: None,
+            scope_stats: None,
         });
         assert_eq!(ghost.as_deref(), Some("n kube-system"));
 
@@ -547,6 +574,7 @@ mod tests {
             aliases: &aliases,
             cwd: Some(dir.path()),
             home: None,
+            scope_stats: None,
         });
         assert_eq!(semi_ghost.as_deref(), Some(r"tes\;\ touch\ pwned"));
 
@@ -561,7 +589,166 @@ mod tests {
             aliases: &aliases,
             cwd: Some(dir.path()),
             home: None,
+            scope_stats: None,
         });
         assert_eq!(nl_ghost.as_deref(), Some("v$'\\n'pwnhelper"));
+    }
+
+    #[test]
+    fn suggest_ghost_prefers_git_repo_then_directory_then_global() {
+        use crate::stats::StatEntry;
+
+        let now = 1_700_000_000;
+        let mut stats = StatsStore::new();
+        for i in 0..20 {
+            stats.record("cargo test -p global-app", now - 60 - i);
+        }
+        stats.record("cargo test -p dir-only", now - 3_600);
+        stats.record("cargo test -p repo-app", now - 7_200);
+
+        let history = [
+            "cargo test -p repo-app",
+            "cargo test -p dir-only",
+            "cargo test -p global-app",
+        ];
+        let commands = HashSet::new();
+        let aliases = HashMap::new();
+
+        let git_repo = HashMap::from([(
+            "cargo test -p repo-app".to_string(),
+            StatEntry {
+                count: 1,
+                last_seen: now - 7_200,
+            },
+        )]);
+        let directory = HashMap::from([(
+            "cargo test -p dir-only".to_string(),
+            StatEntry {
+                count: 5,
+                last_seen: now - 30,
+            },
+        )]);
+
+        // Git repo outranks both directory and higher-frecency global.
+        let ctx_repo = SuggestContext {
+            line: "cargo test -p ",
+            cursor_byte: 14,
+            history: &history,
+            stats: Some(&stats),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: Some(&git_repo),
+                directory: Some(&directory),
+            }),
+        };
+        assert_eq!(suggest_ghost(&ctx_repo).as_deref(), Some("repo-app"));
+
+        // Without a matching git repo entry, current directory outranks global.
+        let ctx_dir = SuggestContext {
+            line: "cargo test -p ",
+            cursor_byte: 14,
+            history: &history,
+            stats: Some(&stats),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: None,
+                directory: Some(&directory),
+            }),
+        };
+        assert_eq!(suggest_ghost(&ctx_dir).as_deref(), Some("dir-only"));
+
+        // When neither git repo nor directory matches the prefix, fall back to global.
+        let ctx_global = SuggestContext {
+            line: "cargo test -p gl",
+            cursor_byte: 16,
+            history: &history,
+            stats: Some(&stats),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: Some(&git_repo),
+                directory: Some(&directory),
+            }),
+        };
+        assert_eq!(suggest_ghost(&ctx_global).as_deref(), Some("obal-app"));
+    }
+
+    #[test]
+    fn suggest_ghost_ranks_within_scope_by_frecency_or_recency_and_supports_aliases() {
+        use crate::stats::StatEntry;
+
+        let now = 1_700_000_000;
+        let stats = StatsStore::new();
+        let commands = HashSet::new();
+        let aliases = HashMap::from([("kp".to_string(), "kubectl get pods".to_string())]);
+
+        let git_repo = HashMap::from([
+            (
+                "kubectl get pods -n staging".to_string(),
+                StatEntry {
+                    count: 10,
+                    last_seen: now - 4_000,
+                },
+            ),
+            (
+                "kubectl get pods -n dev".to_string(),
+                StatEntry {
+                    count: 1,
+                    last_seen: now - 10,
+                },
+            ),
+        ]);
+
+        // With frecency enabled, frequent staging command beats recent one-off dev command.
+        let ctx_frec = SuggestContext {
+            line: "kp -n ",
+            cursor_byte: 6,
+            history: &["kubectl get pods -n prod"],
+            stats: Some(&stats),
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: Some(&git_repo),
+                directory: None,
+            }),
+        };
+        assert_eq!(suggest_ghost(&ctx_frec).as_deref(), Some("staging"));
+
+        // With frecency disabled (`stats: None`), recency (`last_seen`) wins inside the scope.
+        let ctx_recency = SuggestContext {
+            line: "kp -n ",
+            cursor_byte: 6,
+            history: &["kubectl get pods -n prod"],
+            stats: None,
+            trees: None,
+            now,
+            commands: &commands,
+            aliases: &aliases,
+            cwd: None,
+            home: None,
+            scope_stats: Some(SuggestScopeStats {
+                git_repo: Some(&git_repo),
+                directory: None,
+            }),
+        };
+        assert_eq!(suggest_ghost(&ctx_recency).as_deref(), Some("dev"));
     }
 }

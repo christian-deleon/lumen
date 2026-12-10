@@ -416,6 +416,8 @@ fn record_accepted_command(raw_line: &str, line: &str, cfg: &LumosConfig) {
         .map_or_else(|| (None, String::new()), |d| st.cached_repo_context_for(d));
 
     st.record_session_command(line, now);
+    st.scoped_suggest
+        .record(line, cwd.as_deref(), git_root.as_deref(), now);
     if cfg.history.enabled {
         st.history
             .record_in_memory(line, raw_if_different, &scope, now, 0);

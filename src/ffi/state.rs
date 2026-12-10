@@ -38,6 +38,72 @@ pub(super) struct PendingExecution {
     pub(super) started_at: Instant,
 }
 
+#[derive(Default)]
+pub(super) struct ScopedSuggestCache {
+    pub(super) cwd: Option<PathBuf>,
+    pub(super) git_root: Option<String>,
+    pub(super) git_repo: HashMap<String, StatEntry>,
+    pub(super) directory: HashMap<String, StatEntry>,
+    pub(super) dirty: bool,
+}
+
+impl ScopedSuggestCache {
+    pub(super) fn needs_refresh(&self, cwd: Option<&Path>, git_root: Option<&str>) -> bool {
+        self.dirty || self.cwd.as_deref() != cwd || self.git_root.as_deref() != git_root
+    }
+
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub(super) fn record(
+        &mut self,
+        cmd: &str,
+        cwd: Option<&Path>,
+        git_root: Option<&str>,
+        now: u64,
+    ) {
+        let clean = trim_trailing_unescaped_whitespace(cmd);
+        if clean.is_empty() {
+            return;
+        }
+        if git_root.is_some() && self.git_root.as_deref() == git_root {
+            bump_stat(&mut self.git_repo, clean, now);
+        }
+        if cwd.is_some() && self.cwd.as_deref() == cwd {
+            bump_stat(&mut self.directory, clean, now);
+        }
+    }
+
+    pub(super) fn remove(&mut self, cmd: &str) {
+        let clean = trim_trailing_unescaped_whitespace(cmd);
+        if clean.is_empty() {
+            return;
+        }
+        self.git_repo.remove(clean);
+        self.directory.remove(clean);
+    }
+
+    pub(super) fn as_scope_stats(&self) -> crate::suggest::SuggestScopeStats<'_> {
+        crate::suggest::SuggestScopeStats {
+            git_repo: (!self.git_repo.is_empty()).then_some(&self.git_repo),
+            directory: (!self.directory.is_empty()).then_some(&self.directory),
+        }
+    }
+}
+
+fn bump_stat(map: &mut HashMap<String, StatEntry>, cmd: &str, now: u64) {
+    map.entry(cmd.to_string())
+        .and_modify(|e| {
+            e.count = e.count.saturating_add(1);
+            e.last_seen = e.last_seen.max(now);
+        })
+        .or_insert(StatEntry {
+            count: 1,
+            last_seen: now,
+        });
+}
+
 struct PathScanSnapshot {
     path_raw: String,
     bins: HashSet<String>,
@@ -120,6 +186,7 @@ pub(super) struct RuntimeState {
     pub(super) local_subcmds_cwd: Option<PathBuf>,
     pub(super) local_subcmds_at: Option<Instant>,
     pub(super) repo_cache: Option<(PathBuf, Instant, Option<String>, String)>,
+    pub(super) scoped_suggest: ScopedSuggestCache,
 }
 
 impl RuntimeState {
@@ -134,6 +201,7 @@ impl RuntimeState {
 
     pub(super) fn invalidate_history_cache(&mut self) {
         self.history_cache_dirty = true;
+        self.scoped_suggest.mark_dirty();
     }
 
     /// Incrementally append a newly accepted command to `history_lines_cache` so the first
@@ -291,6 +359,64 @@ pub(super) fn sync_hot_cache_from_db(st: &mut RuntimeState) -> bool {
         }
         Ok(false) | Err(_) => false,
     }
+}
+
+/// Hydrate `st.scoped_suggest` for the current `(cwd, git_root)` at prompt boundaries so
+/// keystroke ghost-text lookups stay strictly in-memory.
+pub(super) fn sync_scoped_suggest_cache(
+    st: &mut RuntimeState,
+    cfg: &LumosConfig,
+    cwd: Option<&Path>,
+    force: bool,
+) {
+    let git_root = cwd.and_then(|d| st.cached_repo_context_for(d).0);
+    if !force && !st.scoped_suggest.needs_refresh(cwd, git_root.as_deref()) {
+        return;
+    }
+
+    let Some(dir) = cwd else {
+        st.scoped_suggest.cwd = None;
+        st.scoped_suggest.git_root = None;
+        st.scoped_suggest.git_repo.clear();
+        st.scoped_suggest.directory.clear();
+        st.scoped_suggest.dirty = false;
+        return;
+    };
+
+    let cwd_str = dir.to_string_lossy();
+    let (git_repo_map, dir_map) = if cfg.history.enabled
+        && let Some(ref mut db) = st.db
+    {
+        let maps = db
+            .load_suggest_scope_stats(&cwd_str, git_root.as_deref())
+            .unwrap_or_default();
+        (maps.git_repo, maps.directory)
+    } else {
+        let repo_map = git_root
+            .as_deref()
+            .map(|r| {
+                st.stats
+                    .iter_scope_lines(r)
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let d_map = if cwd_str.is_empty() {
+            HashMap::new()
+        } else {
+            st.stats
+                .iter_scope_lines(&cwd_str)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect()
+        };
+        (repo_map, d_map)
+    };
+
+    st.scoped_suggest.cwd = Some(dir.to_path_buf());
+    st.scoped_suggest.git_root = git_root;
+    st.scoped_suggest.git_repo = git_repo_map;
+    st.scoped_suggest.directory = dir_map;
+    st.scoped_suggest.dirty = false;
 }
 
 static STATE: OnceLock<Mutex<RuntimeState>> = OnceLock::new();

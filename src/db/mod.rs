@@ -115,6 +115,13 @@ pub struct ScopedCommandStats {
     pub host: HashMap<String, StatEntry>,
 }
 
+/// Per-command `(count, last_seen)` aggregates for the current git repository and directory.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SuggestScopeMaps {
+    pub git_repo: HashMap<String, StatEntry>,
+    pub directory: HashMap<String, StatEntry>,
+}
+
 /// Inputs for one-time auto-migration from legacy TSV files and `.bash_history`.
 pub struct MigrationSources<'a> {
     pub legacy_history_tsv: Option<&'a Path>,
@@ -713,6 +720,44 @@ impl StateDb {
             directory,
             git_repo,
             host: host_map,
+        })
+    }
+
+    /// Aggregate `(count, last_seen)` per command for the current git repository and working
+    /// directory in a single WAL read snapshot for the prompt-boundary ghost-suggestion cache.
+    pub fn load_suggest_scope_stats(
+        &mut self,
+        cwd: &str,
+        git_root: Option<&str>,
+    ) -> Result<SuggestScopeMaps, DbError> {
+        let tx = self.conn.transaction()?;
+        let git_repo = match git_root.filter(|s| !s.is_empty()) {
+            Some(root) => query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE git_root = ?1
+                 GROUP BY expanded_cmd",
+                root,
+            )?,
+            None => HashMap::new(),
+        };
+        let directory = if cwd.is_empty() {
+            HashMap::new()
+        } else {
+            query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE cwd = ?1
+                 GROUP BY expanded_cmd",
+                cwd,
+            )?
+        };
+        tx.commit()?;
+        Ok(SuggestScopeMaps {
+            git_repo,
+            directory,
         })
     }
 }
@@ -1765,6 +1810,95 @@ mod tests {
         assert!(no_repo.git_repo.is_empty());
         assert_eq!(
             no_repo.directory.get("echo remote"),
+            Some(&StatEntry {
+                count: 1,
+                last_seen: 1200
+            })
+        );
+    }
+
+    #[test]
+    fn loads_suggest_scope_stats_for_git_repo_and_directory() {
+        let mut db = StateDb::open_in_memory().expect("open mem db");
+        let events = [
+            (
+                1000,
+                "/repos/app/sub",
+                Some("/repos/app"),
+                "cargo test -p sub",
+            ),
+            (
+                1050,
+                "/repos/app/sub",
+                Some("/repos/app"),
+                "cargo test -p sub",
+            ),
+            (
+                1100,
+                "/repos/app",
+                Some("/repos/app"),
+                "cargo test --workspace",
+            ),
+            (1200, "/tmp/scratch", None, "cargo test -p scratch"),
+        ];
+        for (ts, cwd, git_root, cmd) in events {
+            let scope = git_root.unwrap_or(cwd);
+            db.record_execution(
+                &ExecutionRecord {
+                    timestamp: ts,
+                    duration_ms: Some(10),
+                    exit_code: Some(0),
+                    cwd,
+                    git_root,
+                    scope,
+                    host: "host-a",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some(cmd),
+                    expanded_cmd: cmd,
+                },
+                true,
+                true,
+                1000,
+            )
+            .expect("record");
+        }
+
+        let scoped = db
+            .load_suggest_scope_stats("/repos/app/sub", Some("/repos/app"))
+            .expect("load repo+dir");
+        assert_eq!(
+            scoped.git_repo.get("cargo test -p sub"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert_eq!(
+            scoped.git_repo.get("cargo test --workspace"),
+            Some(&StatEntry {
+                count: 1,
+                last_seen: 1100
+            })
+        );
+        assert!(!scoped.git_repo.contains_key("cargo test -p scratch"));
+
+        assert_eq!(
+            scoped.directory.get("cargo test -p sub"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert!(!scoped.directory.contains_key("cargo test --workspace"));
+
+        let scratch = db
+            .load_suggest_scope_stats("/tmp/scratch", None)
+            .expect("load dir only");
+        assert!(scratch.git_repo.is_empty());
+        assert_eq!(
+            scratch.directory.get("cargo test -p scratch"),
             Some(&StatEntry {
                 count: 1,
                 last_seen: 1200
