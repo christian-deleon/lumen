@@ -11,11 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::config::{ColorsConfig, LumosConfig};
-use crate::db::ScopedCommandStats;
+use crate::db::{PickerHistorySnapshot, ScopedCommandStats};
 use crate::edit::{detect_completion_token, format_completed_token};
 use crate::highlight::{HighlightEnv, LsColors};
 use crate::history::{contains_secret, delete_history_entry_file};
-use crate::picker::{ItemScopeEntry, ItemScopes, ItemSource, PickerItem, PickerState, ScopeLabels};
+use crate::picker::{
+    ItemScopeEntry, ItemScopes, ItemSource, PickerExecution, PickerItem, PickerState, ScopeLabels,
+};
 use crate::stats::{StatEntry, now_epoch, scope_label};
 use crate::tree::{
     MAX_FANOUT_FOR_DEEP_CRAWL, TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
@@ -54,30 +56,35 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
 
-        let (history_items, catalog_items, scope_labels, path_bins, aliases_map, ls_colors) =
-            collect_history_picker_snapshot(sym, &cfg, cwd.as_deref(), &cwd_str, now);
-
+        let snapshot = collect_history_picker_snapshot(sym, &cfg, cwd.as_deref(), &cwd_str, now);
+        let tz_offset_secs = local_utc_offset_secs(now);
         let home = shell_var(c"HOME");
         let env = LiveEnv {
             sym,
-            path_bins: &path_bins,
-            aliases: &aliases_map,
-            ls_colors: &ls_colors,
+            path_bins: &snapshot.path_bins,
+            aliases: &snapshot.aliases_map,
+            ls_colors: &snapshot.ls_colors,
             stats: None,
             trees: None,
             cwd: cwd.as_deref(),
-            home,
+            home: home.clone(),
             path_style_cache: None,
             local_subcmds_cache: None,
         };
         let mut picker = PickerState::new(
-            history_items,
-            catalog_items,
+            snapshot.history_items,
+            snapshot.catalog_items,
             &initial_query,
-            scope_labels,
+            snapshot.scope_labels,
             now,
         )
-        .with_aliases(aliases_map.clone());
+        .with_aliases(snapshot.aliases_map.clone())
+        .with_filter_context(
+            snapshot.cwd_pool,
+            (!cwd_str.is_empty()).then_some(cwd_str),
+            home,
+            tz_offset_secs,
+        );
         let chosen = with_cooked_tty(sym, || {
             run_native_picker(
                 &mut picker,
@@ -100,14 +107,15 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
     .unwrap_or(0)
 }
 
-type HistoryPickerSnapshot = (
-    Vec<PickerItem>,
-    Vec<PickerItem>,
-    ScopeLabels,
-    HashSet<String>,
-    HashMap<String, String>,
-    LsColors,
-);
+struct HistoryPickerSnapshot {
+    history_items: Vec<PickerItem>,
+    catalog_items: Vec<PickerItem>,
+    scope_labels: ScopeLabels,
+    cwd_pool: Vec<String>,
+    path_bins: HashSet<String>,
+    aliases_map: HashMap<String, String>,
+    ls_colors: LsColors,
+}
 
 struct HistoryScopeContext<'a> {
     cwd: &'a str,
@@ -115,6 +123,18 @@ struct HistoryScopeContext<'a> {
     scope: &'a str,
     host: &'a str,
     scoped: &'a ScopedCommandStats,
+}
+
+fn local_utc_offset_secs(now: u64) -> i64 {
+    let t = libc::time_t::try_from(now).unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ptr = unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
+    if ptr.is_null() {
+        0
+    } else {
+        #[allow(clippy::useless_conversion)]
+        i64::from(tm.tm_gmtoff)
+    }
 }
 
 fn collect_history_picker_snapshot(
@@ -136,16 +156,16 @@ fn collect_history_picker_snapshot(
         cwd.map_or_else(|| (None, String::new()), |d| st.cached_repo_context_for(d));
     let session_id = st.session_id.clone();
     let host = st.hostname.clone();
-    let scoped = if cfg.history.enabled {
+    let mut db_snap = if cfg.history.enabled {
         st.db
             .as_mut()
             .and_then(|db| {
-                db.load_scoped_command_stats(&session_id, cwd_str, git_root.as_deref(), &host)
+                db.load_picker_history_snapshot(&session_id, cwd_str, git_root.as_deref(), &host)
                     .ok()
             })
             .unwrap_or_default()
     } else {
-        ScopedCommandStats::default()
+        PickerHistorySnapshot::default()
     };
 
     let scope_labels = ScopeLabels {
@@ -159,18 +179,26 @@ fn collect_history_picker_snapshot(
         git_root: git_root.as_deref(),
         scope: &scope,
         host: &host,
-        scoped: &scoped,
+        scoped: &db_snap.scoped,
     };
-    let hist_items = build_history_items(&st, cfg, raw_history, &scope_ctx, now);
+    let hist_items = build_history_items(
+        &st,
+        cfg,
+        raw_history,
+        &scope_ctx,
+        &mut db_snap.executions,
+        now,
+    );
     let cat_items = build_catalog_items(&st);
-    (
-        hist_items,
-        cat_items,
+    HistoryPickerSnapshot {
+        history_items: hist_items,
+        catalog_items: cat_items,
         scope_labels,
-        st.path_bins.clone(),
-        st.aliases_map.clone(),
-        st.ls_colors.clone(),
-    )
+        cwd_pool: db_snap.cwd_pool,
+        path_bins: st.path_bins.clone(),
+        aliases_map: st.aliases_map.clone(),
+        ls_colors: st.ls_colors.clone(),
+    }
 }
 
 fn to_scope_entry(stat: StatEntry, now: u64) -> ItemScopeEntry {
@@ -258,6 +286,7 @@ fn build_item_scopes(
 fn build_structured_history_items(
     st: &RuntimeState,
     scope_ctx: &HistoryScopeContext<'_>,
+    executions: &mut HashMap<String, Vec<PickerExecution>>,
     now: u64,
 ) -> Vec<PickerItem> {
     let scope = scope_ctx.scope;
@@ -290,6 +319,7 @@ fn build_structured_history_items(
             || scopes.git_repo.is_some()
             || legacy_in_scope
             || dir_opt.is_some();
+        let item_executions = executions.remove(&entry.cmd).unwrap_or_default();
         hist_items.push(PickerItem {
             text: entry.cmd.clone(),
             description: String::new(),
@@ -302,6 +332,7 @@ fn build_structured_history_items(
             dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
             in_current_scope: in_scope,
             scopes,
+            executions: item_executions,
             source: ItemSource::History,
         });
         rank += 1;
@@ -314,10 +345,11 @@ fn build_history_items(
     cfg: &LumosConfig,
     raw_history: Vec<(String, Option<u64>)>,
     scope_ctx: &HistoryScopeContext<'_>,
+    executions: &mut HashMap<String, Vec<PickerExecution>>,
     now: u64,
 ) -> Vec<PickerItem> {
     if cfg.history.enabled && !st.history.is_empty() {
-        return build_structured_history_items(st, scope_ctx, now);
+        return build_structured_history_items(st, scope_ctx, executions, now);
     }
 
     let scope = scope_ctx.scope;
@@ -350,6 +382,7 @@ fn build_history_items(
                 || scopes.directory.is_some()
                 || scopes.git_repo.is_some(),
             scopes,
+            executions: Vec::new(),
             source: ItemSource::History,
         });
         rank += 1;
@@ -381,6 +414,7 @@ fn build_history_items(
                 || scopes.directory.is_some()
                 || scopes.git_repo.is_some(),
             scopes,
+            executions: Vec::new(),
             source: ItemSource::History,
         });
         rank += 1;
@@ -406,6 +440,7 @@ fn build_catalog_items(st: &RuntimeState) -> Vec<PickerItem> {
             dir_frecency: 0.0,
             in_current_scope: false,
             scopes: ItemScopes::default(),
+            executions: Vec::new(),
             source: ItemSource::Catalog,
         })
         .collect()

@@ -46,8 +46,20 @@ impl FuzzyScratch {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermKind {
+    Fuzzy,
+    Exact,
+    Prefix,
+    Suffix,
+    ExactFull,
+}
+
 #[derive(Debug, Clone)]
 struct QueryToken {
+    kind: TermKind,
+    negated: bool,
+    case_sensitive: bool,
     chars: Vec<char>,
     lower: Vec<char>,
 }
@@ -71,7 +83,13 @@ impl PreparedQuery {
             let chars: Vec<char> = tok.chars().collect();
             let lower: Vec<char> = chars.iter().map(char::to_ascii_lowercase).collect();
             non_space_len += chars.len();
-            tokens.push(QueryToken { chars, lower });
+            tokens.push(QueryToken {
+                kind: TermKind::Fuzzy,
+                negated: false,
+                case_sensitive: false,
+                chars,
+                lower,
+            });
         }
         let first_lower = tokens.first().and_then(|t| t.lower.first().copied());
         Self {
@@ -80,6 +98,50 @@ impl PreparedQuery {
             non_space_len,
             first_lower,
         }
+    }
+
+    /// Build an extended-mode query from pre-scanned tokens supporting fzf-style operators:
+    /// `^prefix`, `suffix$`, `^exact$`, `'exact`, and `!negate` (`!'term`, `!^prefix`,
+    /// `!suffix$`, `!^exact$`).
+    ///
+    /// Operator tokens use per-token smart-case (case-sensitive if the token body contains an
+    /// ASCII uppercase letter); plain fuzzy tokens remain case-insensitive with exact-case bonuses.
+    /// Bare operator stubs (`^`, `$`, `^$`, `'`, `!`, `!^`, `!$`, `!'`, `!^$`) are ignored.
+    pub fn from_extended_terms<I, S>(terms: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut tokens = Vec::new();
+        let mut non_space_len = 0usize;
+        for raw in terms {
+            if let Some(tok) = parse_extended_token(raw.as_ref()) {
+                if !tok.negated {
+                    non_space_len += tok.chars.len();
+                }
+                tokens.push(tok);
+            }
+        }
+        let first_lower = tokens
+            .iter()
+            .find(|t| !t.negated)
+            .and_then(|t| t.lower.first().copied());
+        Self {
+            trimmed: String::new(),
+            tokens,
+            non_space_len,
+            first_lower,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_positive_terms(&self) -> bool {
+        self.tokens.iter().any(|t| !t.negated)
     }
 
     /// Match this pre-parsed query against `candidate` using reusable `scratch` buffers.
@@ -94,14 +156,19 @@ impl PreparedQuery {
                 positions: Vec::new(),
             });
         }
+        let has_positive = self.has_positive_terms();
         if candidate.is_empty() {
-            return None;
+            return (!has_positive).then(|| FuzzyMatch {
+                score: 0,
+                positions: Vec::new(),
+            });
         }
-        // Zero-allocation fast reject: every token must exist as a subsequence within the
-        // capped candidate prefix before we materialize char/bonus/DP buffers.
+        // Zero-allocation fast reject: every positive token must exist as a subsequence within
+        // the capped candidate prefix before we materialize char/bonus/DP buffers.
         if !self
             .tokens
             .iter()
+            .filter(|tok| !tok.negated)
             .all(|tok| is_subsequence_str(&tok.lower, candidate))
         {
             return None;
@@ -109,16 +176,32 @@ impl PreparedQuery {
 
         scratch.load_candidate(candidate);
 
-        if self.tokens.len() == 1 {
-            let mut m = score_single_token(&self.tokens[0], scratch, 0)?;
+        for tok in self.tokens.iter().filter(|t| t.negated) {
+            if token_matches(tok, scratch) {
+                return None;
+            }
+        }
+
+        if !has_positive {
+            return Some(FuzzyMatch {
+                score: 0,
+                positions: Vec::new(),
+            });
+        }
+
+        let positive_count = self.tokens.iter().filter(|t| !t.negated).count();
+        if positive_count == 1
+            && let Some(tok) = self.tokens.iter().find(|t| !t.negated)
+        {
+            let mut m = score_token(tok, scratch)?;
             m.score -= length_penalty(scratch.cand_chars.len());
             return Some(m);
         }
 
         let mut total_score = 0i32;
         let mut all_positions: Vec<usize> = Vec::with_capacity(self.non_space_len);
-        for tok in &self.tokens {
-            let m = score_single_token(tok, scratch, 0)?;
+        for tok in self.tokens.iter().filter(|t| !t.negated) {
+            let m = score_token(tok, scratch)?;
             total_score += m.score;
             all_positions.extend(m.positions);
         }
@@ -331,6 +414,140 @@ fn is_subsequence(q_lower: &[char], cand_lower: &[char], start_idx: usize) -> bo
         }
     }
     false
+}
+
+fn parse_extended_token(raw: &str) -> Option<QueryToken> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (negated, rest) = match raw.strip_prefix('!') {
+        Some(r) => (true, r),
+        None => (false, raw),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+
+    let (kind, body) = if let Some(b) = rest.strip_prefix('\'') {
+        (TermKind::Exact, b)
+    } else if let Some(inner) = rest.strip_prefix('^').and_then(|s| s.strip_suffix('$')) {
+        (TermKind::ExactFull, inner)
+    } else if let Some(b) = rest.strip_prefix('^') {
+        (TermKind::Prefix, b)
+    } else if let Some(b) = rest.strip_suffix('$') {
+        (TermKind::Suffix, b)
+    } else if negated {
+        (TermKind::Exact, rest)
+    } else {
+        (TermKind::Fuzzy, rest)
+    };
+
+    if body.is_empty() {
+        return None;
+    }
+
+    let chars: Vec<char> = body.chars().collect();
+    let lower: Vec<char> = chars.iter().map(char::to_ascii_lowercase).collect();
+    let case_sensitive =
+        (kind != TermKind::Fuzzy || negated) && chars.iter().any(char::is_ascii_uppercase);
+
+    Some(QueryToken {
+        kind,
+        negated,
+        case_sensitive,
+        chars,
+        lower,
+    })
+}
+
+fn matches_slice_at(token: &QueryToken, scratch: &FuzzyScratch, start: usize) -> bool {
+    let end = start + token.chars.len();
+    if token.case_sensitive {
+        scratch.cand_chars[start..end] == token.chars[..]
+    } else {
+        scratch.cand_lower[start..end] == token.lower[..]
+    }
+}
+
+fn score_contiguous_at(token: &QueryToken, scratch: &FuzzyScratch, start: usize) -> i32 {
+    let leading_pen = if start == 0 {
+        0
+    } else {
+        (PENALTY_GAP_START + PENALTY_GAP_EXTEND * i32::try_from(start).unwrap_or(64)).max(-18)
+    };
+    let mut score = leading_pen;
+    for (i, &q_ch) in token.chars.iter().enumerate() {
+        let ci = start + i;
+        let exact_bonus = if scratch.cand_chars[ci] == q_ch {
+            BONUS_EXACT_CASE
+        } else {
+            0
+        };
+        let consec = if i > 0 { BONUS_CONSECUTIVE } else { 0 };
+        score += SCORE_MATCH + scratch.bonuses[ci] + exact_bonus + consec;
+    }
+    score
+}
+
+fn token_matches(token: &QueryToken, scratch: &FuzzyScratch) -> bool {
+    let q_len = token.chars.len();
+    let c_len = scratch.cand_chars.len();
+    if q_len == 0 || c_len < q_len {
+        return false;
+    }
+    match token.kind {
+        TermKind::Fuzzy => is_subsequence(&token.lower, &scratch.cand_lower, 0),
+        TermKind::Prefix => matches_slice_at(token, scratch, 0),
+        TermKind::Suffix => matches_slice_at(token, scratch, c_len - q_len),
+        TermKind::ExactFull => c_len == q_len && matches_slice_at(token, scratch, 0),
+        TermKind::Exact => {
+            (0..=(c_len - q_len)).any(|start| matches_slice_at(token, scratch, start))
+        }
+    }
+}
+
+fn score_token(token: &QueryToken, scratch: &mut FuzzyScratch) -> Option<FuzzyMatch> {
+    let q_len = token.chars.len();
+    let c_len = scratch.cand_chars.len();
+    if q_len == 0 || c_len < q_len {
+        return None;
+    }
+    match token.kind {
+        TermKind::Fuzzy => score_single_token(token, scratch, 0),
+        TermKind::Prefix => matches_slice_at(token, scratch, 0).then(|| FuzzyMatch {
+            score: score_contiguous_at(token, scratch, 0),
+            positions: (0..q_len).collect(),
+        }),
+        TermKind::Suffix => {
+            let start = c_len - q_len;
+            matches_slice_at(token, scratch, start).then(|| FuzzyMatch {
+                score: score_contiguous_at(token, scratch, start),
+                positions: (start..c_len).collect(),
+            })
+        }
+        TermKind::ExactFull => {
+            (c_len == q_len && matches_slice_at(token, scratch, 0)).then(|| FuzzyMatch {
+                score: score_contiguous_at(token, scratch, 0),
+                positions: (0..q_len).collect(),
+            })
+        }
+        TermKind::Exact => {
+            let mut best: Option<(usize, i32)> = None;
+            for start in 0..=(c_len - q_len) {
+                if !matches_slice_at(token, scratch, start) {
+                    continue;
+                }
+                let s = score_contiguous_at(token, scratch, start);
+                if best.is_none_or(|(_, prev)| s > prev) {
+                    best = Some((start, s));
+                }
+            }
+            best.map(|(start, score)| FuzzyMatch {
+                score,
+                positions: (start..start + q_len).collect(),
+            })
+        }
+    }
 }
 
 /// Optimal subsequence alignment using O(Q * C) dynamic programming with O(1) affine gap tracking.
@@ -584,5 +801,198 @@ mod tests {
             fuzzy_match_inline("ku g sec", "kubectl get secrets")
         );
         assert!(multi.match_inline("git status", &mut scratch).is_none());
+    }
+
+    #[test]
+    fn extended_prefix_suffix_and_full_exact_operators() {
+        let mut scratch = FuzzyScratch::new();
+
+        let prefix = PreparedQuery::from_extended_terms(["^git"]);
+        assert!(prefix.has_positive_terms());
+        let m = prefix
+            .match_candidate("git status", &mut scratch)
+            .expect("prefix should match");
+        assert_eq!(m.positions, vec![0, 1, 2]);
+        assert!(
+            prefix
+                .match_candidate("echo git status", &mut scratch)
+                .is_none()
+        );
+
+        let suffix = PreparedQuery::from_extended_terms(["main$"]);
+        let m = suffix
+            .match_candidate("git checkout main", &mut scratch)
+            .expect("suffix should match");
+        assert_eq!(m.positions, vec![13, 14, 15, 16]);
+        assert!(
+            suffix
+                .match_candidate("git checkout main-dev", &mut scratch)
+                .is_none()
+        );
+
+        let dollar_var = PreparedQuery::from_extended_terms(["$PATH"]);
+        assert!(
+            dollar_var
+                .match_candidate("echo $PATH", &mut scratch)
+                .is_some(),
+            "$PATH should remain a normal fuzzy token"
+        );
+
+        let full = PreparedQuery::from_extended_terms(["^git status$"]);
+        let m = full
+            .match_candidate("git status", &mut scratch)
+            .expect("exact full should match");
+        assert_eq!(m.positions, (0..10).collect::<Vec<_>>());
+        assert!(
+            full.match_candidate("git status -s", &mut scratch)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extended_exact_substring_prefers_word_boundary_and_rejects_scattered() {
+        let mut scratch = FuzzyScratch::new();
+        let q = PreparedQuery::from_extended_terms(["'test"]);
+
+        assert!(
+            q.match_candidate("touch east", &mut scratch).is_none(),
+            "exact substring must not match scattered subsequence"
+        );
+        let m = q
+            .match_candidate("protest cargo test", &mut scratch)
+            .expect("should match");
+        // Word-boundary occurrence "test" at index 14..18 beats mid-word "protest" at 3..7.
+        assert_eq!(m.positions, vec![14, 15, 16, 17]);
+    }
+
+    #[test]
+    fn extended_negation_operators_exclude_without_highlighting() {
+        let mut scratch = FuzzyScratch::new();
+
+        let neg_sub = PreparedQuery::from_extended_terms(["git", "!prod"]);
+        assert!(neg_sub.has_positive_terms());
+        let m = neg_sub
+            .match_candidate("git push origin dev", &mut scratch)
+            .expect("non-prod should pass");
+        assert_eq!(m.positions, vec![0, 1, 2]);
+        assert!(
+            neg_sub
+                .match_candidate("git push origin prod", &mut scratch)
+                .is_none()
+        );
+        // Scattered p..r..o..d must NOT be excluded by !prod.
+        assert!(
+            neg_sub
+                .match_candidate("git pull remote origin dev", &mut scratch)
+                .is_some()
+        );
+
+        let neg_prefix = PreparedQuery::from_extended_terms(["!^sudo"]);
+        assert!(!neg_prefix.has_positive_terms());
+        assert!(
+            neg_prefix
+                .match_candidate("sudo rm -rf /", &mut scratch)
+                .is_none()
+        );
+        let m = neg_prefix
+            .match_candidate("echo sudo", &mut scratch)
+            .expect("mid-line sudo should not be excluded by !^sudo");
+        assert_eq!(m.score, 0);
+        assert_eq!(m.positions, Vec::<usize>::new());
+
+        let neg_suffix = PreparedQuery::from_extended_terms(["!.bak$"]);
+        assert!(
+            neg_suffix
+                .match_candidate("cp a a.bak", &mut scratch)
+                .is_none()
+        );
+        assert!(
+            neg_suffix
+                .match_candidate("cp a.bak b", &mut scratch)
+                .is_some()
+        );
+
+        let neg_full = PreparedQuery::from_extended_terms(["!^ls$"]);
+        assert!(neg_full.match_candidate("ls", &mut scratch).is_none());
+        assert!(neg_full.match_candidate("ls -la", &mut scratch).is_some());
+
+        let neg_exact = PreparedQuery::from_extended_terms(["!'rm -rf"]);
+        assert!(
+            neg_exact
+                .match_candidate("rm -rf tmp", &mut scratch)
+                .is_none()
+        );
+        assert!(
+            neg_exact
+                .match_candidate("rm -r tmp", &mut scratch)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn extended_operators_use_smart_case_while_plain_fuzzy_stays_case_insensitive() {
+        let mut scratch = FuzzyScratch::new();
+
+        // Lowercase operator -> case-insensitive.
+        let lower_exact = PreparedQuery::from_extended_terms(["'readme"]);
+        assert!(
+            lower_exact
+                .match_candidate("cat README.md", &mut scratch)
+                .is_some()
+        );
+
+        // Uppercase in operator -> case-sensitive.
+        let upper_exact = PreparedQuery::from_extended_terms(["'-D"]);
+        assert!(
+            upper_exact
+                .match_candidate("git branch -D old", &mut scratch)
+                .is_some()
+        );
+        assert!(
+            upper_exact
+                .match_candidate("git branch -d old", &mut scratch)
+                .is_none()
+        );
+
+        let upper_neg = PreparedQuery::from_extended_terms(["!-V"]);
+        assert!(upper_neg.match_candidate("curl -V", &mut scratch).is_none());
+        assert!(upper_neg.match_candidate("curl -v", &mut scratch).is_some());
+
+        let upper_prefix = PreparedQuery::from_extended_terms(["^Docker"]);
+        assert!(
+            upper_prefix
+                .match_candidate("Docker ps", &mut scratch)
+                .is_some()
+        );
+        assert!(
+            upper_prefix
+                .match_candidate("docker ps", &mut scratch)
+                .is_none()
+        );
+
+        // Plain fuzzy token stays case-insensitive even with uppercase.
+        let plain_fuzzy = PreparedQuery::from_extended_terms(["README"]);
+        assert!(
+            plain_fuzzy
+                .match_candidate("cat readme.md", &mut scratch)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn bare_operator_stubs_are_pending_noops() {
+        let mut scratch = FuzzyScratch::new();
+        for stub in ["^", "$", "^$", "'", "!", "!^", "!$", "!'", "!^$"] {
+            let q = PreparedQuery::from_extended_terms([stub]);
+            assert!(
+                !q.has_positive_terms(),
+                "stub {stub:?} should not be positive"
+            );
+            let m = q
+                .match_candidate("git status", &mut scratch)
+                .expect("stub should match everything");
+            assert_eq!(m.score, 0);
+            assert_eq!(m.positions, Vec::<usize>::new());
+        }
     }
 }
