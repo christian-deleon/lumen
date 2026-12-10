@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::config::SuggestConfig;
-use crate::stats::{OutcomeStats, StatEntry, StatsStore};
+use crate::stats::{OutcomeStats, StatEntry, StatsStore, adjusted_frecency};
 use crate::tree::TreeIndex;
 
 pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
@@ -46,34 +46,6 @@ pub struct SuggestContext<'a> {
     pub home: Option<&'a str>,
     pub scope_stats: Option<SuggestScopeStats<'a>>,
     pub suggest_cfg: Option<&'a SuggestConfig>,
-}
-
-pub(super) fn adjusted_frecency(
-    stat: StatEntry,
-    outcome: Option<OutcomeStats>,
-    now: u64,
-    failure_ranking: bool,
-) -> f64 {
-    if !failure_ranking {
-        return stat.frecency(now);
-    }
-    let Some(out) = outcome else {
-        return stat.frecency(now);
-    };
-    if out.failures == 0 {
-        return stat.frecency(now);
-    }
-    let recency_weight = StatEntry {
-        count: 1,
-        last_seen: stat.last_seen,
-    }
-    .frecency(now);
-    #[allow(clippy::cast_precision_loss)]
-    let effective_count = (out.good_runs() as f64) + 0.25 * (out.failures as f64);
-    #[allow(clippy::cast_precision_loss)]
-    let reliability =
-        (out.successes as f64 + 1.0) / (out.successes as f64 + out.failures as f64 + 1.0);
-    effective_count * recency_weight * reliability
 }
 
 pub(super) fn is_majority_failing(outcome: Option<OutcomeStats>) -> bool {

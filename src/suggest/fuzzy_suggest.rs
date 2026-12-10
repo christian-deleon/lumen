@@ -213,12 +213,9 @@ fn failure_penalty(outcome: Option<OutcomeStats>, failure_ranking: bool) -> i32 
     if out.failures == 0 {
         return 0;
     }
-    #[allow(clippy::cast_precision_loss)]
-    let reliability =
-        (out.successes as f64 + 1.0) / (out.successes as f64 + out.failures as f64 + 1.0);
     #[allow(clippy::cast_possible_truncation)]
     {
-        ((1.0 - reliability) * 45.0) as i32
+        ((1.0 - out.reliability()) * 45.0) as i32
     }
 }
 

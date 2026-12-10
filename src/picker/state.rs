@@ -4,11 +4,145 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::fuzzy::{FuzzyScratch, PreparedQuery};
+use crate::stats::OutcomeStats;
 
 use super::query::{QueryContext, parse_picker_query};
 use super::{
-    ItemScopes, ItemSource, PickerAction, PickerItem, PickerKey, ScopeLabels, ScopeMode, SortMode,
+    ItemScopes, ItemSource, PickerAction, PickerItem, PickerKey, SCOPE_DIRECTORY, SCOPE_GIT_REPO,
+    SCOPE_HOST, SCOPE_SESSION, ScopeLabels, ScopeMode, SortMode,
 };
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ScopeOutcome {
+    stats: OutcomeStats,
+    /// Most recent non-neutral exit code (`0` or `1..=127`) in this scope, if any.
+    last_completed_exit: Option<i32>,
+}
+
+impl ScopeOutcome {
+    const fn is_never_succeeded(self) -> bool {
+        self.stats.failures > 0 && self.stats.good_runs() == 0
+    }
+
+    const fn is_unrecovered_failing(self) -> bool {
+        self.stats.failures > self.stats.good_runs() && !matches!(self.last_completed_exit, Some(0))
+    }
+
+    const fn suppresses_local_priority(self) -> bool {
+        self.is_never_succeeded() || self.is_unrecovered_failing()
+    }
+
+    fn search_penalty(self) -> i32 {
+        if self.is_never_succeeded() {
+            let extra =
+                i32::try_from(self.stats.failures.saturating_sub(1).min(5)).unwrap_or(5) * 5;
+            35 + extra
+        } else if self.is_unrecovered_failing() {
+            #[allow(clippy::cast_possible_truncation)]
+            let scaled = ((1.0 - self.stats.reliability()) * 36.0).round() as i32;
+            scaled.clamp(18, 36)
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ScopeOutcomeBuilder {
+    stats: OutcomeStats,
+    last_completed_ts: Option<u64>,
+    last_completed_exit: Option<i32>,
+}
+
+impl ScopeOutcomeBuilder {
+    fn record(&mut self, ts: u64, exit_code: Option<i32>) {
+        self.stats.record(exit_code);
+        if let Some(code) = exit_code
+            && (code == 0 || (1..=127).contains(&code))
+            && self.last_completed_ts.is_none_or(|prev| ts > prev)
+        {
+            self.last_completed_ts = Some(ts);
+            self.last_completed_exit = Some(code);
+        }
+    }
+
+    const fn finish(self) -> ScopeOutcome {
+        ScopeOutcome {
+            stats: self.stats,
+            last_completed_exit: self.last_completed_exit,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ItemOutcomeSummary {
+    global: ScopeOutcome,
+    session: ScopeOutcome,
+    directory: ScopeOutcome,
+    git_repo: ScopeOutcome,
+    host: ScopeOutcome,
+}
+
+impl ItemOutcomeSummary {
+    fn from_item(item: &PickerItem, fallback: Option<OutcomeStats>) -> Self {
+        if item.executions.is_empty() {
+            let Some(stats) = fallback else {
+                return Self::default();
+            };
+            let out = ScopeOutcome {
+                stats,
+                last_completed_exit: (stats.failures > 0 && stats.good_runs() == 0).then_some(1),
+            };
+            return Self {
+                global: out,
+                session: out,
+                directory: out,
+                git_repo: out,
+                host: out,
+            };
+        }
+
+        let mut global = ScopeOutcomeBuilder::default();
+        let mut session = ScopeOutcomeBuilder::default();
+        let mut directory = ScopeOutcomeBuilder::default();
+        let mut git_repo = ScopeOutcomeBuilder::default();
+        let mut host = ScopeOutcomeBuilder::default();
+
+        for &exec in &item.executions {
+            global.record(exec.timestamp, exec.exit_code);
+            if (exec.scope_mask & SCOPE_SESSION) != 0 {
+                session.record(exec.timestamp, exec.exit_code);
+            }
+            if (exec.scope_mask & SCOPE_DIRECTORY) != 0 {
+                directory.record(exec.timestamp, exec.exit_code);
+            }
+            if (exec.scope_mask & SCOPE_GIT_REPO) != 0 {
+                git_repo.record(exec.timestamp, exec.exit_code);
+            }
+            if (exec.scope_mask & SCOPE_HOST) != 0 {
+                host.record(exec.timestamp, exec.exit_code);
+            }
+        }
+
+        Self {
+            global: global.finish(),
+            session: session.finish(),
+            directory: directory.finish(),
+            git_repo: git_repo.finish(),
+            host: host.finish(),
+        }
+    }
+
+    const fn for_scope(self, mode: ScopeMode) -> ScopeOutcome {
+        match mode {
+            ScopeMode::Global => self.global,
+            ScopeMode::Session => self.session,
+            ScopeMode::Directory => self.directory,
+            ScopeMode::GitRepo => self.git_repo,
+            ScopeMode::Host => self.host,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct FilteredEntry {
@@ -16,6 +150,7 @@ pub(super) struct FilteredEntry {
     pub(super) fuzzy_score: i32,
     pub(super) positions: Vec<usize>,
     pub(super) matched_timestamp: Option<u64>,
+    outcome: ScopeOutcome,
 }
 
 pub struct PickerState {
@@ -26,6 +161,7 @@ pub struct PickerState {
     pub current_cwd: Option<String>,
     pub home: Option<String>,
     pub tz_offset_secs: i64,
+    pub failure_ranking: bool,
     pub query: String,
     pub cursor_byte: usize,
     pub sort_mode: SortMode,
@@ -37,6 +173,8 @@ pub struct PickerState {
     pub scroll_offset: usize,
     pub loading: bool,
     pub status_notice: Option<String>,
+    fallback_outcomes: HashMap<String, OutcomeStats>,
+    item_outcomes: Vec<ItemOutcomeSummary>,
     pub(super) filtered: Vec<FilteredEntry>,
 }
 
@@ -58,6 +196,7 @@ impl PickerState {
             current_cwd: None,
             home: None,
             tz_offset_secs: 0,
+            failure_ranking: true,
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -69,8 +208,11 @@ impl PickerState {
             scroll_offset: 0,
             loading: false,
             status_notice: None,
+            fallback_outcomes: HashMap::new(),
+            item_outcomes: Vec::new(),
             filtered: Vec::new(),
         };
+        st.rebuild_item_outcomes();
         st.refilter();
         st
     }
@@ -117,6 +259,7 @@ impl PickerState {
             current_cwd: None,
             home: None,
             tz_offset_secs: 0,
+            failure_ranking: false,
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
@@ -128,6 +271,8 @@ impl PickerState {
             scroll_offset: 0,
             loading,
             status_notice: None,
+            fallback_outcomes: HashMap::new(),
+            item_outcomes: Vec::new(),
             filtered: Vec::new(),
         };
         st.refilter();
@@ -159,6 +304,35 @@ impl PickerState {
         self.tz_offset_secs = tz_offset_secs;
         self.refilter();
         self
+    }
+
+    /// Enable or disable failure-aware demotion for `Ctrl+R` history ranking.
+    #[must_use]
+    pub fn with_failure_ranking(mut self, enabled: bool) -> Self {
+        self.failure_ranking = enabled;
+        self.refilter();
+        self
+    }
+
+    /// Attach aggregate per-command outcomes used when structured execution metadata is absent
+    /// (for example when `history.enabled = false`).
+    #[must_use]
+    pub fn with_fallback_outcomes(mut self, outcomes: HashMap<String, OutcomeStats>) -> Self {
+        self.fallback_outcomes = outcomes;
+        self.rebuild_item_outcomes();
+        self.refilter();
+        self
+    }
+
+    fn rebuild_item_outcomes(&mut self) {
+        self.item_outcomes = self
+            .history_items
+            .iter()
+            .map(|item| {
+                let fallback = self.fallback_outcomes.get(&item.text).copied();
+                ItemOutcomeSummary::from_item(item, fallback)
+            })
+            .collect();
     }
 
     /// Append newly streamed subcommand-tree items and refilter while preserving the current query.
@@ -198,6 +372,58 @@ impl PickerState {
         self.active_items().get(entry.item_idx)
     }
 
+    fn match_history_item(
+        &self,
+        idx: usize,
+        item: &PickerItem,
+        parsed: &super::query::ParsedPickerQuery,
+        has_filters: bool,
+        filter_by_scope: bool,
+        cwd_matches: Option<&[bool]>,
+    ) -> Option<(Option<u64>, ScopeOutcome)> {
+        let scope_mode = self.scope_mode;
+        if !has_filters {
+            if filter_by_scope && !item.in_scope(scope_mode) {
+                return None;
+            }
+            let out = self
+                .item_outcomes
+                .get(idx)
+                .map_or_else(ScopeOutcome::default, |s| s.for_scope(scope_mode));
+            return Some((item.timestamp_for(scope_mode), out));
+        }
+
+        if !item.executions.is_empty() {
+            let mut matched_any = false;
+            let mut newest_ts: Option<u64> = None;
+            let mut out_builder = ScopeOutcomeBuilder::default();
+            for &exec in &item.executions {
+                if parsed.matches_execution(exec, scope_mode, cwd_matches) {
+                    matched_any = true;
+                    out_builder.record(exec.timestamp, exec.exit_code);
+                    if exec.timestamp > 0 {
+                        newest_ts =
+                            Some(newest_ts.map_or(exec.timestamp, |prev| prev.max(exec.timestamp)));
+                    }
+                }
+            }
+            return matched_any.then_some((newest_ts, out_builder.finish()));
+        }
+
+        if filter_by_scope && !item.in_scope(scope_mode) {
+            return None;
+        }
+        let ts = item.timestamp_for(scope_mode);
+        if !parsed.matches_fallback_timestamp(ts) {
+            return None;
+        }
+        let out = self
+            .item_outcomes
+            .get(idx)
+            .map_or_else(ScopeOutcome::default, |s| s.for_scope(scope_mode));
+        Some((ts, out))
+    }
+
     pub fn refilter(&mut self) {
         let items = match self.source_mode {
             ItemSource::History => &self.history_items,
@@ -218,6 +444,7 @@ impl PickerState {
         let parsed = parse_picker_query(&self.query, ctx, is_history);
         let has_filters = is_history && parsed.has_filters();
         let has_positive_text = parsed.has_positive_text();
+        let failure_demotion = is_history && self.failure_ranking && !parsed.has_exit_filter();
         let cwd_matches = has_filters
             .then(|| parsed.precompute_cwd_matches(&self.cwd_pool))
             .flatten();
@@ -232,40 +459,17 @@ impl PickerState {
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| {
-                let matched_timestamp = if !is_history {
-                    None
-                } else if !has_filters {
-                    if filter_by_scope && !item.in_scope(scope_mode) {
-                        return None;
-                    }
-                    item.timestamp_for(scope_mode)
-                } else if !item.executions.is_empty() {
-                    let mut matched_any = false;
-                    let mut newest_ts: Option<u64> = None;
-                    for &exec in &item.executions {
-                        if parsed.matches_execution(exec, scope_mode, cwd_matches.as_deref()) {
-                            matched_any = true;
-                            if exec.timestamp > 0 {
-                                newest_ts = Some(
-                                    newest_ts
-                                        .map_or(exec.timestamp, |prev| prev.max(exec.timestamp)),
-                                );
-                            }
-                        }
-                    }
-                    if !matched_any {
-                        return None;
-                    }
-                    newest_ts
+                let (matched_timestamp, outcome) = if is_history {
+                    self.match_history_item(
+                        idx,
+                        item,
+                        &parsed,
+                        has_filters,
+                        filter_by_scope,
+                        cwd_matches.as_deref(),
+                    )?
                 } else {
-                    if filter_by_scope && !item.in_scope(scope_mode) {
-                        return None;
-                    }
-                    let ts = item.timestamp_for(scope_mode);
-                    if !parsed.matches_fallback_timestamp(ts) {
-                        return None;
-                    }
-                    ts
+                    (None, ScopeOutcome::default())
                 };
 
                 score_item(
@@ -274,6 +478,7 @@ impl PickerState {
                     prepared_query,
                     prepared_expanded.as_ref(),
                     matched_timestamp,
+                    outcome,
                     &mut scratch,
                 )
             })
@@ -292,6 +497,7 @@ impl PickerState {
                 scope_mode,
                 has_positive_text,
                 use_matched_timestamp,
+                failure_demotion,
             )
         });
 
@@ -481,6 +687,7 @@ impl PickerState {
         };
         let text = self.history_items[entry.item_idx].text.clone();
         self.history_items.retain(|it| it.text != text);
+        self.rebuild_item_outcomes();
         self.refilter();
         self.status_notice = Some("deleted".to_string());
         PickerAction::Delete(text)
@@ -505,6 +712,7 @@ fn score_item(
     query: Option<&PreparedQuery>,
     expanded_query: Option<&PreparedQuery>,
     matched_timestamp: Option<u64>,
+    outcome: ScopeOutcome,
     scratch: &mut FuzzyScratch,
 ) -> Option<FilteredEntry> {
     let Some(q) = query else {
@@ -513,6 +721,7 @@ fn score_item(
             fuzzy_score: 0,
             positions: Vec::new(),
             matched_timestamp,
+            outcome,
         });
     };
 
@@ -529,6 +738,7 @@ fn score_item(
             fuzzy_score: m.score + 12,
             positions: m.positions,
             matched_timestamp,
+            outcome,
         });
     }
 
@@ -546,6 +756,7 @@ fn score_item(
                 fuzzy_score: m.score,
                 positions: pos,
                 matched_timestamp,
+                outcome,
             });
         }
     }
@@ -563,6 +774,7 @@ fn compare_entries(
     scope_mode: ScopeMode,
     has_positive_text: bool,
     use_matched_timestamp: bool,
+    failure_demotion: bool,
 ) -> Ordering {
     let ia = &items[a.item_idx];
     let ib = &items[b.item_idx];
@@ -586,24 +798,49 @@ fn compare_entries(
         }
     };
 
+    let pen_a = if failure_demotion {
+        a.outcome.search_penalty()
+    } else {
+        0
+    };
+    let pen_b = if failure_demotion {
+        b.outcome.search_penalty()
+    } else {
+        0
+    };
+    let mult_a = if failure_demotion {
+        a.outcome.stats.frecency_multiplier()
+    } else {
+        1.0
+    };
+    let mult_b = if failure_demotion {
+        b.outcome.stats.frecency_multiplier()
+    } else {
+        1.0
+    };
+
     match sort_mode {
         SortMode::Recency => {
             if has_positive_text {
-                let sa = a.fuzzy_score + i32::from(ia.is_local_priority(scope_mode)) * 10;
-                let sb = b.fuzzy_score + i32::from(ib.is_local_priority(scope_mode)) * 10;
+                let local_a = ia.is_local_priority(scope_mode)
+                    && !(failure_demotion && a.outcome.suppresses_local_priority());
+                let local_b = ib.is_local_priority(scope_mode)
+                    && !(failure_demotion && b.outcome.suppresses_local_priority());
+                let sa = a.fuzzy_score + i32::from(local_a) * 10 - pen_a;
+                let sb = b.fuzzy_score + i32::from(local_b) * 10 - pen_b;
                 sb.cmp(&sa).then_with(recency_cmp)
             } else {
                 recency_cmp()
             }
         }
         SortMode::Frecency => {
-            let fa = ia.frecency_for(scope_mode);
-            let fb = ib.frecency_for(scope_mode);
+            let fa = ia.frecency_for(scope_mode) * mult_a;
+            let fb = ib.frecency_for(scope_mode) * mult_b;
             if has_positive_text {
                 #[allow(clippy::cast_possible_truncation)]
-                let sa = a.fuzzy_score + (fa.ln_1p() * 18.0).min(80.0) as i32;
+                let sa = a.fuzzy_score + (fa.ln_1p() * 18.0).min(80.0) as i32 - pen_a;
                 #[allow(clippy::cast_possible_truncation)]
-                let sb = b.fuzzy_score + (fb.ln_1p() * 18.0).min(80.0) as i32;
+                let sb = b.fuzzy_score + (fb.ln_1p() * 18.0).min(80.0) as i32 - pen_b;
                 sb.cmp(&sa)
                     .then_with(|| fb.total_cmp(&fa))
                     .then_with(recency_cmp)
@@ -611,21 +848,29 @@ fn compare_entries(
                 fb.total_cmp(&fa).then_with(recency_cmp)
             }
         }
-        SortMode::DirFirst => ib
-            .is_local_priority(scope_mode)
-            .cmp(&ia.is_local_priority(scope_mode))
-            .then_with(|| {
-                if has_positive_text {
-                    b.fuzzy_score.cmp(&a.fuzzy_score)
-                } else {
-                    Ordering::Equal
-                }
-            })
-            .then_with(|| {
-                ib.local_frecency(scope_mode)
-                    .total_cmp(&ia.local_frecency(scope_mode))
-            })
-            .then_with(recency_cmp),
+        SortMode::DirFirst => {
+            let failing_a = failure_demotion && a.outcome.suppresses_local_priority();
+            let failing_b = failure_demotion && b.outcome.suppresses_local_priority();
+            let local_frec_a = ia.local_frecency(scope_mode) * mult_a;
+            let local_frec_b = ib.local_frecency(scope_mode) * mult_b;
+            if has_positive_text {
+                failing_a
+                    .cmp(&failing_b)
+                    .then_with(|| {
+                        ib.is_local_priority(scope_mode)
+                            .cmp(&ia.is_local_priority(scope_mode))
+                    })
+                    .then_with(|| (b.fuzzy_score - pen_b).cmp(&(a.fuzzy_score - pen_a)))
+                    .then_with(|| local_frec_b.total_cmp(&local_frec_a))
+                    .then_with(recency_cmp)
+            } else {
+                ib.is_local_priority(scope_mode)
+                    .cmp(&ia.is_local_priority(scope_mode))
+                    .then_with(|| failing_a.cmp(&failing_b))
+                    .then_with(|| local_frec_b.total_cmp(&local_frec_a))
+                    .then_with(recency_cmp)
+            }
+        }
     }
 }
 
@@ -1295,5 +1540,409 @@ mod tests {
         );
         // No executions recorded -> exit:0 matches nothing.
         assert_eq!(st_exit.filtered_len(), 0);
+    }
+
+    fn exec(ts: u64, exit_code: Option<i32>, scope_mask: u8) -> super::super::PickerExecution {
+        super::super::PickerExecution {
+            timestamp: ts,
+            duration_ms: Some(100),
+            exit_code,
+            cwd_id: None,
+            scope_mask,
+        }
+    }
+
+    fn hist_item(
+        text: &str,
+        recency_rank: usize,
+        ts: u64,
+        frecency: f64,
+        local: bool,
+        executions: Vec<super::super::PickerExecution>,
+    ) -> PickerItem {
+        let dir_entry = local.then_some(ItemScopeEntry {
+            timestamp: Some(ts),
+            frecency,
+        });
+        PickerItem {
+            text: text.to_string(),
+            description: String::new(),
+            recency_rank,
+            timestamp: Some(ts),
+            frecency,
+            dir_frecency: if local { frecency } else { 0.0 },
+            in_current_scope: local,
+            scopes: ItemScopes {
+                directory: dir_entry,
+                ..ItemScopes::default()
+            },
+            executions,
+            source: ItemSource::History,
+        }
+    }
+
+    #[test]
+    fn failure_aware_recent_search_demotes_failed_typos_and_preserves_empty_recency() {
+        let now = 20_000_000;
+        let items = vec![
+            hist_item(
+                "tofu appyl",
+                0,
+                now - 10_800,
+                4.0,
+                true,
+                vec![exec(now - 10_800, Some(1), SCOPE_DIRECTORY)],
+            ),
+            hist_item(
+                "just tofu appyl",
+                1,
+                now - 10_900,
+                4.0,
+                true,
+                vec![exec(now - 10_900, Some(1), SCOPE_DIRECTORY)],
+            ),
+            hist_item(
+                "tofu apply",
+                2,
+                now - 7_776_000,
+                1.0,
+                false,
+                vec![exec(now - 7_776_000, Some(0), 0)],
+            ),
+            hist_item(
+                "just tofu apply platform/infra",
+                3,
+                now - 12_960_000,
+                0.5,
+                false,
+                vec![exec(now - 12_960_000, Some(0), 0)],
+            ),
+        ];
+
+        // Searching `app` must rank both working commands above both failed typos.
+        let st = PickerState::new(items.clone(), Vec::new(), "app", sample_labels(), now);
+        let texts: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|e| st.history_items[e.item_idx].text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "tofu apply",
+                "just tofu apply platform/infra",
+                "tofu appyl",
+                "just tofu appyl",
+            ]
+        );
+
+        // Searching directly for `appyl` still surfaces `tofu appyl` at the top.
+        let st_typo = PickerState::new(items.clone(), Vec::new(), "appyl", sample_labels(), now);
+        assert_eq!(
+            st_typo.selected_item().map(|i| i.text.as_str()),
+            Some("tofu appyl")
+        );
+
+        // Empty query in [HIST RECENT] stays strictly chronological.
+        let st_empty = PickerState::new(items, Vec::new(), "", sample_labels(), now);
+        let empty_texts: Vec<&str> = st_empty
+            .filtered
+            .iter()
+            .map(|e| st_empty.history_items[e.item_idx].text.as_str())
+            .collect();
+        assert_eq!(
+            empty_texts,
+            vec![
+                "tofu appyl",
+                "just tofu appyl",
+                "tofu apply",
+                "just tofu apply platform/infra",
+            ]
+        );
+    }
+
+    #[test]
+    fn failure_aware_search_respects_recovery_tdd_and_sigint() {
+        let now = 10_000;
+        // 1. Recovered command (3 failures then latest exit 0) keeps normal rank + local boost.
+        let recovered = vec![
+            hist_item(
+                "deploy app-local",
+                0,
+                now - 10,
+                8.0,
+                true,
+                vec![
+                    exec(now - 10, Some(0), SCOPE_DIRECTORY),
+                    exec(now - 20, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 30, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 40, Some(1), SCOPE_DIRECTORY),
+                ],
+            ),
+            hist_item(
+                "deploy app-other",
+                1,
+                now - 500,
+                4.0,
+                false,
+                vec![exec(now - 500, Some(0), 0)],
+            ),
+        ];
+        let st = PickerState::new(recovered, Vec::new(), "deploy app", sample_labels(), now);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("deploy app-local")
+        );
+
+        // 2. Unrecovered majority-failing (1 old pass, 4 recent fails) loses to working peer.
+        let unrecovered = vec![
+            hist_item(
+                "deploy app-broken",
+                0,
+                now - 10,
+                10.0,
+                true,
+                vec![
+                    exec(now - 10, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 20, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 30, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 40, Some(1), SCOPE_DIRECTORY),
+                    exec(now - 500, Some(0), SCOPE_DIRECTORY),
+                ],
+            ),
+            hist_item(
+                "deploy app-stable",
+                1,
+                now - 500,
+                4.0,
+                false,
+                vec![exec(now - 500, Some(0), 0)],
+            ),
+        ];
+        let st2 = PickerState::new(unrecovered, Vec::new(), "deploy app", sample_labels(), now);
+        assert_eq!(
+            st2.selected_item().map(|i| i.text.as_str()),
+            Some("deploy app-stable")
+        );
+
+        // 3. SIGINT (130) is neutral and keeps normal rank + local boost.
+        let sigint = vec![
+            hist_item(
+                "serve app-dev",
+                0,
+                now - 10,
+                4.0,
+                true,
+                vec![exec(now - 10, Some(130), SCOPE_DIRECTORY)],
+            ),
+            hist_item(
+                "serve app-old",
+                1,
+                now - 500,
+                4.0,
+                false,
+                vec![exec(now - 500, Some(0), 0)],
+            ),
+        ];
+        let st3 = PickerState::new(sigint, Vec::new(), "serve app", sample_labels(), now);
+        assert_eq!(
+            st3.selected_item().map(|i| i.text.as_str()),
+            Some("serve app-dev")
+        );
+    }
+
+    #[test]
+    fn failure_aware_frecency_dir_first_scopes_exit_filter_and_delete() {
+        let now = 20_000;
+        let labels = ScopeLabels {
+            directory: Some("sub".to_string()),
+            git_repo: Some("repo_a".to_string()),
+            host: Some("box".to_string()),
+        };
+        let mask_both = SCOPE_DIRECTORY | SCOPE_GIT_REPO;
+        let mut appyl = hist_item(
+            "tofu appyl",
+            0,
+            now - 10,
+            24.0,
+            true,
+            (1..=6)
+                .map(|i| exec(now - i * 10, Some(1), mask_both))
+                .collect(),
+        );
+        appyl.scopes.git_repo = appyl.scopes.directory;
+        let mut apply = hist_item(
+            "tofu apply",
+            1,
+            now - 100,
+            8.0,
+            false,
+            vec![
+                exec(now - 100, Some(0), SCOPE_GIT_REPO),
+                exec(now - 200, Some(0), SCOPE_GIT_REPO),
+                exec(now - 300, Some(1), 0),
+                exec(now - 400, Some(1), 0),
+                exec(now - 500, Some(1), 0),
+            ],
+        );
+        apply.scopes.git_repo = Some(ItemScopeEntry {
+            timestamp: Some(now - 100),
+            frecency: 8.0,
+        });
+        let mut plan = hist_item(
+            "tofu plan",
+            2,
+            now - 200,
+            4.0,
+            true,
+            vec![exec(now - 200, Some(0), mask_both)],
+        );
+        plan.scopes.git_repo = plan.scopes.directory;
+        let items = vec![appyl, apply, plan];
+
+        // 1. Frecency sort without query: working commands beat retry-inflated failing typo.
+        let mut st = PickerState::new(items.clone(), Vec::new(), "", labels.clone(), now);
+        st.handle_key(PickerKey::CycleSort, 10);
+        assert_eq!(st.sort_mode, SortMode::Frecency);
+        assert_ne!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("tofu appyl")
+        );
+
+        // 2. DirFirst empty query: local working `tofu plan` comes before local failing `tofu appyl`,
+        //    and both local items still come before non-local `tofu apply`.
+        st.handle_key(PickerKey::CycleSort, 10);
+        assert_eq!(st.sort_mode, SortMode::DirFirst);
+        let dir_empty: Vec<&str> = st
+            .filtered
+            .iter()
+            .map(|e| st.history_items[e.item_idx].text.as_str())
+            .collect();
+        assert_eq!(dir_empty, vec!["tofu plan", "tofu appyl", "tofu apply"]);
+
+        // 3. DirFirst with search query `app`: working non-local `tofu apply` beats failing local `tofu appyl`.
+        st.query = "app".to_string();
+        st.cursor_byte = 3;
+        st.refilter();
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("tofu apply")
+        );
+
+        // 4. Explicit `exit:1` filter bypasses failure demotion so newest failed run stays #1.
+        let st_exit =
+            PickerState::new(items.clone(), Vec::new(), "exit:1 app", labels.clone(), now);
+        assert_eq!(
+            st_exit.selected_item().map(|i| i.text.as_str()),
+            Some("tofu appyl")
+        );
+
+        // 5. Deleting a history item keeps per-item outcome summaries aligned.
+        let mut st_del = PickerState::new(items, Vec::new(), "app", labels, now);
+        assert_eq!(
+            st_del.selected_item().map(|i| i.text.as_str()),
+            Some("tofu apply")
+        );
+        assert_eq!(
+            st_del.handle_key(PickerKey::DeleteEntry, 10),
+            PickerAction::Delete("tofu apply".to_string())
+        );
+        assert_eq!(
+            st_del.selected_item().map(|i| i.text.as_str()),
+            Some("tofu appyl")
+        );
+    }
+
+    #[test]
+    fn failure_aware_scope_isolation_toggle_and_fallback_outcomes() {
+        let now = 20_000;
+        let labels = ScopeLabels {
+            directory: Some("sub".to_string()),
+            git_repo: Some("repo_a".to_string()),
+            host: None,
+        };
+        let mut api_a = hist_item(
+            "deploy api-a",
+            0,
+            now - 10,
+            10.0,
+            true,
+            vec![
+                exec(now - 10, Some(1), 0),
+                exec(now - 20, Some(1), 0),
+                exec(now - 30, Some(1), 0),
+                exec(now - 50, Some(0), SCOPE_GIT_REPO),
+            ],
+        );
+        api_a.scopes.git_repo = Some(ItemScopeEntry {
+            timestamp: Some(now - 50),
+            frecency: 8.0,
+        });
+        let mut api_b = hist_item(
+            "deploy api-b",
+            1,
+            now - 200,
+            4.0,
+            false,
+            vec![exec(now - 200, Some(0), SCOPE_GIT_REPO)],
+        );
+        api_b.scopes.git_repo = Some(ItemScopeEntry {
+            timestamp: Some(now - 200),
+            frecency: 4.0,
+        });
+        let items = vec![api_a, api_b];
+
+        // Globally, `deploy api-a` is unrecovered-failing (3 recent failures outside repo_a),
+        // so `deploy api-b` wins.
+        let mut st = PickerState::new(items.clone(), Vec::new(), "deploy api", labels.clone(), now);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("deploy api-b")
+        );
+
+        // Switching to GitRepo scope evaluates only repo_a runs, where `deploy api-a` succeeded.
+        st.scope_mode = ScopeMode::GitRepo;
+        st.refilter();
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("deploy api-a")
+        );
+
+        // Disabling failure_ranking restores legacy unpenalized ranking globally.
+        let st_off = PickerState::new(items, Vec::new(), "deploy api", labels, now)
+            .with_failure_ranking(false);
+        assert_eq!(
+            st_off.selected_item().map(|i| i.text.as_str()),
+            Some("deploy api-a")
+        );
+
+        // Fallback outcomes demote failing commands when `executions` is empty.
+        let fallback_items = vec![
+            hist_item("tofu appyl", 0, now - 10, 4.0, true, Vec::new()),
+            hist_item("tofu apply", 1, now - 500, 2.0, false, Vec::new()),
+        ];
+        let mut outcomes = HashMap::new();
+        outcomes.insert(
+            "tofu appyl".to_string(),
+            OutcomeStats {
+                total: 2,
+                successes: 0,
+                failures: 2,
+            },
+        );
+        outcomes.insert(
+            "tofu apply".to_string(),
+            OutcomeStats {
+                total: 2,
+                successes: 2,
+                failures: 0,
+            },
+        );
+        let st_fb = PickerState::new(fallback_items, Vec::new(), "app", sample_labels(), now)
+            .with_fallback_outcomes(outcomes);
+        assert_eq!(
+            st_fb.selected_item().map(|i| i.text.as_str()),
+            Some("tofu apply")
+        );
     }
 }

@@ -49,6 +49,58 @@ impl OutcomeStats {
     pub const fn good_runs(self) -> u64 {
         self.total.saturating_sub(self.failures)
     }
+
+    /// Laplace-smoothed reliability ratio in `(0.0, 1.0]` based on recorded successes vs failures.
+    #[must_use]
+    pub fn reliability(self) -> f64 {
+        if self.failures == 0 {
+            return 1.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            (self.successes as f64 + 1.0) / (self.successes as f64 + self.failures as f64 + 1.0)
+        }
+    }
+
+    /// Multiplicative discount applied to frecency scores when failure-aware ranking is enabled,
+    /// discounting both retry-count inflation and high historical failure rates.
+    #[must_use]
+    pub fn frecency_multiplier(self) -> f64 {
+        if self.failures == 0 || self.total == 0 {
+            return 1.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let effective_ratio =
+            (self.good_runs() as f64 + 0.25 * self.failures as f64) / (self.total as f64);
+        effective_ratio * self.reliability()
+    }
+}
+
+/// Compute a command's frecency score, optionally discounted by historical non-zero exit rates.
+#[must_use]
+pub fn adjusted_frecency(
+    stat: StatEntry,
+    outcome: Option<OutcomeStats>,
+    now: u64,
+    failure_ranking: bool,
+) -> f64 {
+    if !failure_ranking {
+        return stat.frecency(now);
+    }
+    let Some(out) = outcome else {
+        return stat.frecency(now);
+    };
+    if out.failures == 0 {
+        return stat.frecency(now);
+    }
+    let recency_weight = StatEntry {
+        count: 1,
+        last_seen: stat.last_seen,
+    }
+    .frecency(now);
+    #[allow(clippy::cast_precision_loss)]
+    let effective_count = (out.good_runs() as f64) + 0.25 * (out.failures as f64);
+    effective_count * recency_weight * out.reliability()
 }
 
 impl StatEntry {
@@ -802,5 +854,18 @@ mod tests {
 
         store.remove_line("cargo test");
         assert_eq!(store.line_outcome("cargo test"), None);
+
+        let clean = OutcomeStats {
+            total: 3,
+            successes: 3,
+            failures: 0,
+        };
+        let failing = OutcomeStats {
+            total: 3,
+            successes: 0,
+            failures: 3,
+        };
+        assert!((clean.frecency_multiplier() - 1.0).abs() < f64::EPSILON);
+        assert!(failing.frecency_multiplier() < 0.1);
     }
 }
