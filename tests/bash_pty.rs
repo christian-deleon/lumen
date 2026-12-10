@@ -297,7 +297,7 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     );
     master.write_all(b"\x15").expect("clear line");
 
-    // Execute a command and verify stats.tsv is written.
+    // Execute a command and verify lumos.db records both history and frecency stats.
     transcript.clear();
     master
         .write_all(b"echo frecency_probe\r")
@@ -305,10 +305,24 @@ fn interactive_bash_suggests_commands_subcommands_and_persists_frecency_stats() 
     expect_out(&mut master, &mut transcript, "frecency_probe\r\n");
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
-    let stats_content =
-        fs::read_to_string(state_dir.join("stats.tsv")).expect("stats.tsv persisted");
-    assert!(stats_content.contains("L\t1\t"));
-    assert!(stats_content.contains("\techo frecency_probe\n"));
+    let mut db = lumos::db::StateDb::open(&state_dir.join("lumos.db")).expect("lumos.db persisted");
+    let (hist, stats) = db.load_hot_cache().expect("load hot cache");
+    assert!(hist.get("echo frecency_probe").is_some());
+    assert!(
+        stats
+            .line_score("echo frecency_probe", lumos::stats::now_epoch())
+            .is_some()
+    );
+    let events = db.recent_events(5).expect("recent events");
+    let ev = events
+        .iter()
+        .find(|e| e.expanded_cmd == "echo frecency_probe")
+        .expect("frecency_probe event");
+    assert_eq!(ev.exit_code, Some(0));
+    assert!(ev.duration_ms.is_some());
+    assert_ne!(ev.session_id, "");
+    assert_eq!(ev.actor, "human");
+    assert!(ev.agent.is_none());
 
     let _ = master.write_all(b"exit\r");
     drop(master);
@@ -352,10 +366,14 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     expect_out(&mut master, &mut transcript, "history=1");
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
-    // 1. Imported & expanded entry is persisted in history.tsv.
-    let initial_hist =
-        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv migrated");
-    assert!(initial_hist.contains("echo expanded_prefix seeded_target"));
+    // 1. Imported & expanded entry is persisted in lumos.db.
+    let mut db = lumos::db::StateDb::open(&state_dir.join("lumos.db")).expect("lumos.db migrated");
+    let (initial_hist, _) = db.load_hot_cache().expect("initial hot cache");
+    assert!(
+        initial_hist
+            .get("echo expanded_prefix seeded_target")
+            .is_some()
+    );
 
     // 2. Alias-aware ghost suggestion: typing `myecho seed` suggests `ed_target`.
     transcript.clear();
@@ -363,14 +381,14 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     expect_out(&mut master, &mut transcript, "ed_target");
     master.write_all(b"\x15").expect("clear line");
 
-    // 3. Running a nonexistent command (exit 127) auto-prunes it from history.tsv.
+    // 3. Running a nonexistent command (exit 127) auto-prunes it from lumos.db.
     transcript.clear();
     master
         .write_all(b"nonexistent_lumos_typo_999\r")
         .expect("run typo");
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
-    // 4. Running a command with a literal secret executes cleanly but never lands in history.tsv or stats.tsv.
+    // 4. Running a command with a literal secret executes cleanly but never lands in lumos.db.
     transcript.clear();
     master
         .write_all(b"GITHUB_TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwx echo secret_ok\r")
@@ -378,7 +396,7 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     expect_out(&mut master, &mut transcript, "secret_ok\r\n");
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
-    // 5. Running a normal command persists to history.tsv with trailing whitespace trimmed.
+    // 5. Running a normal command persists to lumos.db with trailing whitespace trimmed.
     transcript.clear();
     master
         .write_all(b"echo kept_clean_cmd   \r")
@@ -386,14 +404,25 @@ fn interactive_bash_runs_structured_history_hygiene_and_exit_127_pruning() {
     expect_out(&mut master, &mut transcript, "kept_clean_cmd\r\n");
     expect_out(&mut master, &mut transcript, "LUMOS_PROMPT> ");
 
-    let final_hist =
-        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv readable");
-    assert!(final_hist.contains("echo kept_clean_cmd\n"));
-    assert!(final_hist.contains("D\tnonexistent_lumos_typo_999\n"));
-    assert!(!final_hist.contains("ghp_1234567890"));
-    if let Ok(stats_raw) = fs::read_to_string(state_dir.join("stats.tsv")) {
-        assert!(!stats_raw.contains("ghp_1234567890"));
-    }
+    let (final_hist, final_stats) = db.load_hot_cache().expect("final hot cache");
+    assert!(final_hist.get("echo kept_clean_cmd").is_some());
+    assert!(final_hist.get("nonexistent_lumos_typo_999").is_none());
+    let events = db.recent_events(20).expect("events");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.expanded_cmd.contains("nonexistent_lumos_typo_999"))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.expanded_cmd.contains("ghp_1234567890"))
+    );
+    assert!(
+        !final_stats
+            .iter_lines()
+            .any(|(line, _)| line.contains("ghp_1234567890"))
+    );
 
     let _ = master.write_all(b"exit\r");
     drop(master);
@@ -462,11 +491,12 @@ fn enable_unload_and_vi_mode_do_not_crash_or_lose_keybindings() {
     master.write_all(b"viexp\x1b\r").expect("vi normal enter");
     expect_out(&mut master, &mut transcript, "VI_EXPANDED_OK\r\n");
     expect_out(&mut master, &mut transcript, "VI_PROMPT> ");
-    let hist_saved =
-        fs::read_to_string(state_dir.join("history.tsv")).expect("history.tsv recorded in vi mode");
+    let mut vi_db = lumos::db::StateDb::open(&state_dir.join("lumos.db"))
+        .expect("lumos.db recorded in vi mode");
+    let (vi_hist, _) = vi_db.load_hot_cache().expect("vi hot cache");
     assert!(
-        hist_saved.contains("echo VI_EXPANDED_OK"),
-        "expected vi-command Enter to expand and record command, got:\n{hist_saved}"
+        vi_hist.get("echo VI_EXPANDED_OK").is_some(),
+        "expected vi-command Enter to expand and record command"
     );
 
     let _ = master.write_all(b"exit\r");
@@ -698,20 +728,27 @@ fn read_e_heredocs_multiline_strings_and_unload_are_isolated_from_lumos() {
         "first\nk second"
     );
 
-    if let Ok(hist) = fs::read_to_string(state_dir.join("history.tsv")) {
+    if state_dir.join("lumos.db").exists() {
+        let mut db = lumos::db::StateDb::open(&state_dir.join("lumos.db")).expect("open lumos.db");
+        let events = db.recent_events(50).expect("events");
         assert!(
-            !hist.contains("correct horse battery"),
-            "read -e input leaked into history.tsv: {hist}"
+            !events
+                .iter()
+                .any(|e| e.expanded_cmd.contains("correct horse battery")),
+            "read -e input leaked into lumos.db: {events:?}"
         );
         assert!(
-            !hist.contains("k is a letter"),
-            "heredoc body leaked into history.tsv: {hist}"
+            !events
+                .iter()
+                .any(|e| e.expanded_cmd.contains("k is a letter")),
+            "heredoc body leaked into lumos.db: {events:?}"
         );
-    }
-    if let Ok(stats) = fs::read_to_string(state_dir.join("stats.tsv")) {
+        let (_, stats) = db.load_hot_cache().expect("stats");
         assert!(
-            !stats.contains("correct horse battery"),
-            "read -e input leaked into stats.tsv: {stats}"
+            !stats
+                .iter_lines()
+                .any(|(line, _)| line.contains("correct horse battery")),
+            "read -e input leaked into frecency_stats"
         );
     }
 
@@ -1026,7 +1063,7 @@ fn lumos_config_default_diff_sync_and_doctor_hint() {
 
     transcript.clear();
     master.write_all(b"lumos doctor\r").expect("doctor after");
-    expect_out(&mut master, &mut transcript, "stats_store:");
+    expect_out(&mut master, &mut transcript, "state_db:");
     expect_out(&mut master, &mut transcript, "CFG_PROMPT$ ");
     assert!(
         !transcript.contains("config_updates:"),
@@ -1037,4 +1074,157 @@ fn lumos_config_default_diff_sync_and_doctor_hint() {
     drop(master);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn interactive_bash_auto_migrates_legacy_tsvs_and_syncs_across_panes() {
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+
+    let legacy_hist = "# lumos history v1 gen=0000000000000001\n\
+        S\t1700000100\t0\t3\t/tmp\t\techo legacy_migrated_marker\n";
+    let legacy_stats = "# lumos stats v1\n\
+        C\t3\t1700000100\techo\n\
+        L\t3\t1700000100\techo legacy_migrated_marker\n";
+    fs::write(state_dir.join("history.tsv"), legacy_hist).expect("write legacy history.tsv");
+    fs::write(state_dir.join("stats.tsv"), legacy_stats).expect("write legacy stats.tsv");
+
+    let rc = tmp.path().join("bashrc_sync");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='SYNC_PROMPT> '\n\
+             HISTFILE='{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            tmp.path().join("empty_hist").display(),
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master1, mut child1) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut t1 = String::new();
+    expect_out(&mut master1, &mut t1, "SYNC_PROMPT> ");
+
+    // Legacy TSVs remain untouched on disk while migrated entries power ghost suggestions immediately.
+    assert_eq!(
+        fs::read_to_string(state_dir.join("history.tsv")).expect("legacy hist"),
+        legacy_hist
+    );
+    assert_eq!(
+        fs::read_to_string(state_dir.join("stats.tsv")).expect("legacy stats"),
+        legacy_stats
+    );
+    t1.clear();
+    master1
+        .write_all(b"echo legacy_mig")
+        .expect("type legacy prefix");
+    expect_out(&mut master1, &mut t1, "rated_marker");
+    master1.write_all(b"\x15").expect("clear");
+
+    // Open a second Bash pane sharing the same SQLite DB.
+    let (mut master2, mut child2) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut t2 = String::new();
+    expect_out(&mut master2, &mut t2, "SYNC_PROMPT> ");
+
+    // Pane 1 runs a brand-new command.
+    t1.clear();
+    master1
+        .write_all(b"echo cross_pane_sqlite_sync\r")
+        .expect("run in pane 1");
+    expect_out(&mut master1, &mut t1, "cross_pane_sqlite_sync\r\n");
+    expect_out(&mut master1, &mut t1, "SYNC_PROMPT> ");
+
+    // Pane 2 crosses a prompt boundary (empty Enter), syncing via PRAGMA data_version,
+    // and then immediately suggests Pane 1's command from its in-memory hot cache.
+    t2.clear();
+    master2
+        .write_all(b"\r")
+        .expect("empty enter prompt boundary");
+    expect_out(&mut master2, &mut t2, "SYNC_PROMPT> ");
+    t2.clear();
+    master2
+        .write_all(b"echo cross_pane_")
+        .expect("type cross-pane prefix");
+    expect_out(&mut master2, &mut t2, "sqlite_sync");
+
+    let _ = master1.write_all(b"exit\r");
+    let _ = master2.write_all(b"exit\r");
+    drop(master1);
+    drop(master2);
+    let _ = child1.kill();
+    let _ = child2.kill();
+    let _ = child1.wait();
+    let _ = child2.wait();
+}
+
+#[test]
+fn shared_library_hides_sqlite_symbols_and_avoids_dynamic_sqlite_or_readline() {
+    let lib = shared_lib_path();
+
+    #[cfg(target_os = "linux")]
+    {
+        let dynsyms = Command::new("nm")
+            .args(["-D", "--defined-only"])
+            .arg(&lib)
+            .output()
+            .expect("run nm -D");
+        assert!(dynsyms.status.success(), "nm -D failed");
+        let stdout = String::from_utf8_lossy(&dynsyms.stdout);
+        assert!(
+            !stdout.contains("sqlite3_"),
+            "liblumos.so must not export sqlite3_* symbols globally:\n{stdout}"
+        );
+        assert!(stdout.contains("lumos_struct"));
+        assert!(stdout.contains("lumos_builtin"));
+
+        let dynamic = Command::new("readelf")
+            .arg("-d")
+            .arg(&lib)
+            .output()
+            .expect("run readelf -d");
+        assert!(dynamic.status.success(), "readelf -d failed");
+        let dyn_out = String::from_utf8_lossy(&dynamic.stdout);
+        assert!(
+            !dyn_out.contains("libsqlite3"),
+            "liblumos.so must not dynamically link libsqlite3:\n{dyn_out}"
+        );
+        assert!(
+            !dyn_out.contains("libreadline"),
+            "liblumos.so must not dynamically link libreadline:\n{dyn_out}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let dynsyms = Command::new("nm")
+            .args(["-gU"])
+            .arg(&lib)
+            .output()
+            .expect("run nm -gU");
+        assert!(dynsyms.status.success(), "nm -gU failed");
+        let stdout = String::from_utf8_lossy(&dynsyms.stdout);
+        assert!(
+            !stdout.contains("sqlite3_"),
+            "liblumos.dylib must not export sqlite3_* symbols globally:\n{stdout}"
+        );
+
+        let otool = Command::new("otool")
+            .arg("-L")
+            .arg(&lib)
+            .output()
+            .expect("run otool -L");
+        assert!(otool.status.success(), "otool -L failed");
+        let otool_out = String::from_utf8_lossy(&otool.stdout);
+        assert!(!otool_out.contains("libsqlite3"));
+        assert!(!otool_out.contains("libreadline"));
+    }
 }

@@ -280,7 +280,7 @@ fn format_mtime(meta: &fs::Metadata) -> String {
     }
 }
 
-pub(super) fn is_timestamp_line(line: &str) -> bool {
+pub(crate) fn is_timestamp_line(line: &str) -> bool {
     let Some(rest) = line.strip_prefix('#') else {
         return false;
     };

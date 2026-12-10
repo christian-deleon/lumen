@@ -1,0 +1,1503 @@
+//! Bundled SQLite state store (`lumos.db`) with WAL mode, `PRAGMA user_version` schema
+//! migrations, FTS5 command indexing, multi-pane `PRAGMA data_version` sync, and one-time
+//! legacy TSV / `.bash_history` auto-migration.
+
+mod migrate;
+mod schema;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::hash::BuildHasher;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+
+use crate::config::LumosConfig;
+use crate::expand::expand_line;
+use crate::fs_util::prepare_private_db_path;
+use crate::history::{
+    HistoryEntry, HistoryStore, contains_secret, trim_trailing_unescaped_whitespace,
+};
+use crate::stats::{
+    MAX_COMMANDS, MAX_DIR_LINES, MAX_LINES, MAX_SUBCOMMANDS, StatEntry, StatsStore,
+    extract_cmd_and_subs,
+};
+
+pub const SCHEMA_VERSION: i32 = 1;
+const BUSY_TIMEOUT_MS: u64 = 250;
+const MAX_SCOPES_PER_ENTRY: usize = 8;
+const PRUNE_BATCH_SLACK: usize = 250;
+const FRECENCY_PRUNE_INTERVAL: usize = 200;
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub enum DbError {
+    Io(io::Error),
+    Sqlite(rusqlite::Error),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "database I/O error: {err}"),
+            Self::Sqlite(err) => write!(f, "SQLite error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            Self::Sqlite(err) => Some(err),
+        }
+    }
+}
+
+impl From<io::Error> for DbError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl From<rusqlite::Error> for DbError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+/// Per-execution command payload written on Enter and finalized at the next prompt boundary.
+#[derive(Debug, Clone)]
+pub struct ExecutionRecord<'a> {
+    pub timestamp: u64,
+    pub duration_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub cwd: &'a str,
+    pub git_root: Option<&'a str>,
+    pub scope: &'a str,
+    pub host: &'a str,
+    pub session_id: &'a str,
+    pub actor: &'a str,
+    pub agent: Option<&'a str>,
+    pub raw_cmd: Option<&'a str>,
+    pub expanded_cmd: &'a str,
+}
+
+/// Materialized row from `history_events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionRow {
+    pub id: i64,
+    pub timestamp: u64,
+    pub duration_ms: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub cwd: String,
+    pub git_root: Option<String>,
+    pub host: String,
+    pub session_id: String,
+    pub actor: String,
+    pub agent: Option<String>,
+    pub raw_cmd: Option<String>,
+    pub expanded_cmd: String,
+}
+
+/// Inputs for one-time auto-migration from legacy TSV files and `.bash_history`.
+pub struct MigrationSources<'a> {
+    pub legacy_history_tsv: Option<&'a Path>,
+    pub legacy_stats_tsv: Option<&'a Path>,
+    pub bash_history_file: Option<&'a Path>,
+    pub mem_history: &'a [(String, Option<u64>)],
+    pub aliases: &'a HashMap<String, String>,
+    pub cfg: &'a LumosConfig,
+    pub histcontrol: &'a str,
+    pub histignore: &'a str,
+    pub now: u64,
+}
+
+/// Resolve the Lumos state directory (`LUMOS_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`).
+pub fn default_state_dir(
+    lumos_state_dir: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(dir) = lumos_state_dir.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(xdg).join("lumos"));
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("state").join("lumos"))
+}
+
+/// Resolve the default SQLite database path (`<state_dir>/lumos.db`).
+pub fn default_db_path(
+    lumos_state_dir: Option<&str>,
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    default_state_dir(lumos_state_dir, xdg_state_home, home).map(|dir| dir.join("lumos.db"))
+}
+
+/// Generate a unique per-shell session identifier.
+pub fn generate_session_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    let pid = u64::from(std::process::id());
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let hi = nanos ^ pid.rotate_left(21);
+    let lo = seq
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(pid.rotate_right(7));
+    format!("{hi:016x}{lo:016x}")
+}
+
+/// Resolve `(actor, agent)` metadata from environment variables (`LUMOS_AGENT` / `LUMOS_ACTOR`).
+pub fn resolve_actor_and_agent<F>(get: F) -> (String, Option<String>)
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(agent) = get("LUMOS_AGENT")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return ("agent".to_string(), Some(agent));
+    }
+    if let Some(actor) = get("LUMOS_ACTOR")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        return (actor, None);
+    }
+    ("human".to_string(), None)
+}
+
+/// Persistent bundled-SQLite handle backing Lumos's prompt-boundary persistence and multi-pane sync.
+pub struct StateDb {
+    conn: Connection,
+    last_data_version: i64,
+    approx_event_count: usize,
+    writes_since_frecency_prune: usize,
+}
+
+impl StateDb {
+    /// Open (or create) `lumos.db` at `path` with `0600` permissions, WAL mode, and schema v1.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        prepare_private_db_path(path)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        Self::init_connection(conn, true)
+    }
+
+    /// Open an in-memory SQLite database initialized to schema v1 (for unit tests).
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_connection(conn, false)
+    }
+
+    fn init_connection(mut conn: Connection, enable_wal: bool) -> Result<Self, DbError> {
+        conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS))?;
+        if enable_wal {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        schema::migrate_schema(&mut conn)?;
+
+        let last_data_version: i64 =
+            conn.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let approx_event_count = query_event_count(&conn)?;
+        Ok(Self {
+            conn,
+            last_data_version,
+            approx_event_count,
+            writes_since_frecency_prune: 0,
+        })
+    }
+
+    pub fn schema_version(&self) -> Result<i32, DbError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?)
+    }
+
+    pub fn journal_mode(&self) -> Result<String, DbError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?)
+    }
+
+    pub fn data_version(&self) -> Result<i64, DbError> {
+        Ok(self
+            .conn
+            .pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, DbError> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Run one-time auto-migration from legacy `history.tsv`, `stats.tsv`, and `.bash_history`.
+    /// Leaves legacy TSV files untouched on disk.
+    pub fn migrate_legacy_if_needed(
+        &mut self,
+        sources: &MigrationSources<'_>,
+    ) -> Result<bool, DbError> {
+        let migrated = migrate::migrate_legacy_if_needed(&mut self.conn, sources)?;
+        if migrated {
+            self.approx_event_count = query_event_count(&self.conn)?;
+            self.last_data_version = self.data_version()?;
+        }
+        Ok(migrated)
+    }
+
+    /// Hydrate the in-memory `HistoryStore` and `StatsStore` hot caches from SQLite within a single
+    /// consistent WAL read snapshot.
+    pub fn load_hot_cache(&mut self) -> Result<(HistoryStore, StatsStore), DbError> {
+        let tx = self.conn.transaction()?;
+        let dv: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let history = load_history_store(&tx)?;
+        let stats = load_stats_store(&tx)?;
+        let event_count = query_event_count(&tx)?;
+        tx.commit()?;
+        self.last_data_version = dv;
+        self.approx_event_count = event_count;
+        Ok((history, stats))
+    }
+
+    /// Check `PRAGMA data_version` and refresh the in-memory hot caches only when another
+    /// connection has committed changes since the last sync.
+    pub fn sync_if_changed(
+        &mut self,
+        history: &mut HistoryStore,
+        stats: &mut StatsStore,
+    ) -> Result<bool, DbError> {
+        let tx = self.conn.transaction()?;
+        let dv: i64 = tx.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        if dv == self.last_data_version {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let next_history = load_history_store(&tx)?;
+        let next_stats = load_stats_store(&tx)?;
+        let event_count = query_event_count(&tx)?;
+        tx.commit()?;
+        *history = next_history;
+        *stats = next_stats;
+        self.last_data_version = dv;
+        self.approx_event_count = event_count;
+        Ok(true)
+    }
+
+    /// Persist a command execution event, summary row, and frecency counters in one transaction.
+    pub fn record_execution(
+        &mut self,
+        rec: &ExecutionRecord<'_>,
+        record_history: bool,
+        record_frecency: bool,
+        max_entries: usize,
+    ) -> Result<Option<i64>, DbError> {
+        let clean_cmd = trim_trailing_unescaped_whitespace(rec.expanded_cmd);
+        if clean_cmd.is_empty() || (!record_history && !record_frecency) {
+            return Ok(None);
+        }
+        let clean_raw = rec
+            .raw_cmd
+            .map(trim_trailing_unescaped_whitespace)
+            .filter(|r| !r.is_empty());
+        let summary_raw = clean_raw.filter(|r| *r != clean_cmd);
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut inserted_id = None;
+
+        if record_history {
+            tx.execute(
+                "INSERT INTO history_events
+                    (timestamp, duration_ms, exit_code, cwd, git_root, host, session_id, actor, agent, raw_cmd, expanded_cmd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    i64::try_from(rec.timestamp).unwrap_or(i64::MAX),
+                    rec.duration_ms.map(|d| i64::try_from(d).unwrap_or(i64::MAX)),
+                    rec.exit_code,
+                    rec.cwd,
+                    rec.git_root,
+                    rec.host,
+                    rec.session_id,
+                    rec.actor,
+                    rec.agent,
+                    clean_raw,
+                    clean_cmd,
+                ],
+            )?;
+            inserted_id = Some(tx.last_insert_rowid());
+
+            let cmd_id = upsert_command_in_tx(
+                &tx,
+                clean_cmd,
+                summary_raw,
+                rec.timestamp,
+                rec.exit_code,
+                1,
+                rec.scope,
+            )?;
+            if !rec.scope.is_empty() {
+                insert_command_scope_bounded(&tx, cmd_id, rec.scope)?;
+            }
+
+            self.approx_event_count = self.approx_event_count.saturating_add(1);
+            let prune_limit = if max_entries <= 1000 {
+                max_entries
+            } else {
+                max_entries.saturating_add(PRUNE_BATCH_SLACK)
+            };
+            if max_entries > 0 && self.approx_event_count > prune_limit {
+                prune_events_in_tx(&tx, max_entries)?;
+                self.approx_event_count = query_event_count(&tx)?;
+            }
+        }
+
+        if record_frecency {
+            record_frecency_in_tx(&tx, clean_cmd, rec.scope, rec.timestamp)?;
+            self.writes_since_frecency_prune += 1;
+            if self.writes_since_frecency_prune >= FRECENCY_PRUNE_INTERVAL {
+                prune_frecency_in_tx(&tx)?;
+                self.writes_since_frecency_prune = 0;
+            }
+        }
+
+        tx.commit()?;
+        Ok(inserted_id)
+    }
+
+    /// Record the final `exit_code` and `duration_ms` for an execution at the next prompt boundary.
+    pub fn finalize_execution(
+        &mut self,
+        event_id: Option<i64>,
+        expanded_cmd: &str,
+        timestamp: u64,
+        exit_code: i32,
+        duration_ms: u64,
+    ) -> Result<(), DbError> {
+        let clean_cmd = trim_trailing_unescaped_whitespace(expanded_cmd);
+        if clean_cmd.is_empty() && event_id.is_none() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(id) = event_id {
+            tx.execute(
+                "UPDATE history_events SET exit_code = ?1, duration_ms = ?2 WHERE id = ?3",
+                params![
+                    exit_code,
+                    i64::try_from(duration_ms).unwrap_or(i64::MAX),
+                    id
+                ],
+            )?;
+        }
+        if !clean_cmd.is_empty() {
+            tx.execute(
+                "UPDATE commands SET last_exit_code = ?1 WHERE expanded_cmd = ?2 AND last_timestamp <= ?3",
+                params![
+                    exit_code,
+                    clean_cmd,
+                    i64::try_from(timestamp).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete every occurrence of `cmd` from `history_events`, `commands` (and `commands_fts` /
+    /// `command_scopes`), and line/dir-line `frecency_stats`.
+    pub fn delete_command(&mut self, cmd: &str) -> Result<bool, DbError> {
+        let clean = trim_trailing_unescaped_whitespace(cmd);
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted_events = tx.execute(
+            "DELETE FROM history_events WHERE expanded_cmd = ?1 OR raw_cmd = ?1",
+            [clean],
+        )?;
+        let deleted_cmds = tx.execute(
+            "DELETE FROM commands WHERE expanded_cmd = ?1 OR raw_cmd = ?1",
+            [clean],
+        )?;
+        let deleted_stats = tx.execute(
+            "DELETE FROM frecency_stats WHERE kind IN ('L', 'D') AND key = ?1",
+            [clean],
+        )?;
+        tx.commit()?;
+        if deleted_events > 0 {
+            self.approx_event_count = self.approx_event_count.saturating_sub(deleted_events);
+        }
+        Ok(deleted_events > 0 || deleted_cmds > 0 || deleted_stats > 0)
+    }
+
+    /// Retroactively expand stored commands under current `aliases` and `cfg`, merging colliding
+    /// command summaries and updating `history_events` in one transaction.
+    pub fn expand_all<S: BuildHasher>(
+        &mut self,
+        aliases: &HashMap<String, String, S>,
+        cfg: &LumosConfig,
+    ) -> Result<usize, DbError> {
+        if !cfg.history.expand_historical {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = load_command_rows(&tx)?;
+        if existing.is_empty() {
+            return Ok(0);
+        }
+
+        let mut rewrites: Vec<(i64, String, String, Option<String>)> = Vec::new();
+        for row in &existing {
+            let res = expand_line(&row.expanded_cmd, aliases, cfg);
+            let new_cmd = trim_trailing_unescaped_whitespace(&res.line);
+            let introduces_secret = cfg.history.scrub_secrets && contains_secret(new_cmd);
+            if res.changed
+                && !new_cmd.is_empty()
+                && new_cmd != row.expanded_cmd
+                && !introduces_secret
+            {
+                let new_raw = row
+                    .raw_cmd
+                    .clone()
+                    .or_else(|| Some(row.expanded_cmd.clone()));
+                rewrites.push((
+                    row.id,
+                    row.expanded_cmd.clone(),
+                    new_cmd.to_string(),
+                    new_raw,
+                ));
+            }
+        }
+        if rewrites.is_empty() {
+            return Ok(0);
+        }
+
+        for (old_id, old_cmd, target_cmd, new_raw) in &rewrites {
+            merge_expanded_command_in_tx(&tx, *old_id, old_cmd, target_cmd, new_raw.as_deref())?;
+        }
+        tx.commit()?;
+        Ok(rewrites.len())
+    }
+
+    /// Import raw `.bash_history` text into `lumos.db`, returning the number of newly added
+    /// unique commands.
+    pub fn import_bash_history_text<S: BuildHasher>(
+        &mut self,
+        content: &str,
+        aliases: &HashMap<String, String, S>,
+        cfg: &LumosConfig,
+        histcontrol: &str,
+        histignore: &str,
+    ) -> Result<usize, DbError> {
+        let entries =
+            migrate::parse_bash_history_entries(content, aliases, cfg, histcontrol, histignore);
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before: i64 = tx.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+
+        for item in &entries {
+            tx.execute(
+                "INSERT INTO history_events
+                    (timestamp, duration_ms, exit_code, cwd, git_root, host, session_id, actor, agent, raw_cmd, expanded_cmd)
+                 VALUES (?1, NULL, NULL, '', NULL, '', '', 'human', NULL, ?2, ?3)",
+                params![
+                    i64::try_from(item.timestamp).unwrap_or(i64::MAX),
+                    item.raw_cmd.as_deref(),
+                    item.expanded_cmd,
+                ],
+            )?;
+            let _ = upsert_command_in_tx(
+                &tx,
+                &item.expanded_cmd,
+                item.raw_cmd.as_deref(),
+                item.timestamp,
+                None,
+                1,
+                "",
+            )?;
+        }
+
+        if cfg.history.max_entries > 0 {
+            prune_events_in_tx(&tx, cfg.history.max_entries)?;
+        }
+        let after: i64 = tx.query_row("SELECT COUNT(*) FROM commands", [], |r| r.get(0))?;
+        self.approx_event_count = query_event_count(&tx)?;
+        tx.commit()?;
+
+        let added = usize::try_from(after.saturating_sub(before)).unwrap_or(0);
+        Ok(added)
+    }
+
+    /// Search unique commands using the bundled FTS5 index (`commands_fts`).
+    pub fn fts_search(&self, query: &str, limit: usize) -> Result<Vec<String>, DbError> {
+        let fts_query = build_fts_query(query);
+        if fts_query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT c.expanded_cmd
+             FROM commands_fts f
+             JOIN commands c ON c.id = f.rowid
+             WHERE commands_fts MATCH ?1
+             ORDER BY bm25(commands_fts), c.last_timestamp DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![fts_query, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |row| row.get::<_, String>(0),
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Run SQLite FTS5's built-in `'integrity-check'` against `commands_fts` and `commands`.
+    pub fn verify_fts_integrity(&self) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO commands_fts(commands_fts) VALUES('integrity-check')",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Return the most recent `limit` execution events ordered newest-first.
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<ExecutionRow>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, timestamp, duration_ms, exit_code, cwd, git_root, host, session_id, actor, agent, raw_cmd, expanded_cmd
+             FROM history_events
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            let ts: i64 = row.get(1)?;
+            let dur: Option<i64> = row.get(2)?;
+            Ok(ExecutionRow {
+                id: row.get(0)?,
+                timestamp: u64::try_from(ts).unwrap_or(0),
+                duration_ms: dur.map(|d| u64::try_from(d).unwrap_or(0)),
+                exit_code: row.get(3)?,
+                cwd: row.get(4)?,
+                git_root: row.get(5)?,
+                host: row.get(6)?,
+                session_id: row.get(7)?,
+                actor: row.get(8)?,
+                agent: row.get(9)?,
+                raw_cmd: row.get(10)?,
+                expanded_cmd: row.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Total number of per-execution event rows currently stored in `history_events`.
+    pub fn event_count(&self) -> Result<usize, DbError> {
+        query_event_count(&self.conn)
+    }
+}
+
+struct CommandRow {
+    id: i64,
+    expanded_cmd: String,
+    raw_cmd: Option<String>,
+}
+
+fn merge_expanded_command_in_tx(
+    tx: &Transaction<'_>,
+    old_id: i64,
+    old_cmd: &str,
+    target_cmd: &str,
+    new_raw: Option<&str>,
+) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE history_events
+         SET raw_cmd = COALESCE(raw_cmd, expanded_cmd), expanded_cmd = ?1
+         WHERE expanded_cmd = ?2",
+        params![target_cmd, old_cmd],
+    )?;
+
+    let target_existing: Option<(i64, i64, i32, i64, String, Option<String>)> = tx
+        .query_row(
+            "SELECT id, last_timestamp, last_exit_code, count, last_scope, raw_cmd
+             FROM commands WHERE expanded_cmd = ?1",
+            [target_cmd],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((target_id, t_ts, t_exit, t_cnt, t_scope, t_raw)) = target_existing {
+        let Some((o_ts, o_exit, o_cnt, o_scope)): Option<(i64, i32, i64, String)> = tx
+            .query_row(
+                "SELECT last_timestamp, last_exit_code, count, last_scope FROM commands WHERE id = ?1",
+                [old_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let (merged_ts, merged_exit, merged_scope) = if o_ts >= t_ts {
+            (
+                o_ts,
+                o_exit,
+                if o_scope.is_empty() { t_scope } else { o_scope },
+            )
+        } else {
+            (t_ts, t_exit, t_scope)
+        };
+        let merged_raw = t_raw.or_else(|| new_raw.map(str::to_string));
+        tx.execute(
+            "UPDATE commands
+             SET count = ?1, last_timestamp = ?2, last_exit_code = ?3, last_scope = ?4, raw_cmd = ?5
+             WHERE id = ?6",
+            params![
+                t_cnt.saturating_add(o_cnt),
+                merged_ts,
+                merged_exit,
+                merged_scope,
+                merged_raw,
+                target_id,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO command_scopes (command_id, scope)
+             SELECT ?1, scope FROM command_scopes WHERE command_id = ?2",
+            params![target_id, old_id],
+        )?;
+        tx.execute("DELETE FROM commands WHERE id = ?1", [old_id])?;
+    } else {
+        tx.execute(
+            "UPDATE commands SET expanded_cmd = ?1, raw_cmd = ?2 WHERE id = ?3",
+            params![target_cmd, new_raw, old_id],
+        )?;
+    }
+    Ok(())
+}
+
+fn load_command_rows(conn: &Connection) -> Result<Vec<CommandRow>, DbError> {
+    let mut stmt = conn.prepare("SELECT id, expanded_cmd, raw_cmd FROM commands")?;
+    let rows = stmt.query_map([], |row| {
+        Ok(CommandRow {
+            id: row.get(0)?,
+            expanded_cmd: row.get(1)?,
+            raw_cmd: row.get(2)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn query_event_count(conn: &Connection) -> Result<usize, DbError> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM history_events", [], |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn load_history_store(conn: &Connection) -> Result<HistoryStore, DbError> {
+    let mut scope_map: HashMap<i64, HashSet<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT command_id, scope FROM command_scopes")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            let (cmd_id, scope) = r?;
+            if !scope.is_empty() {
+                scope_map.entry(cmd_id).or_default().insert(scope);
+            }
+        }
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, expanded_cmd, raw_cmd, last_timestamp, last_exit_code, count, last_scope
+         FROM commands
+         ORDER BY last_timestamp ASC, id ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let id: i64 = row.get(0)?;
+        let cmd: String = row.get(1)?;
+        let raw_cmd: Option<String> = row.get(2)?;
+        let ts: i64 = row.get(3)?;
+        let exit_code: i32 = row.get(4)?;
+        let count: i64 = row.get(5)?;
+        let last_scope: String = row.get(6)?;
+        Ok((id, cmd, raw_cmd, ts, exit_code, count, last_scope))
+    })?;
+
+    let mut entries = Vec::new();
+    for r in rows {
+        let (id, cmd, raw_cmd, ts, exit_code, count, last_scope) = r?;
+        let mut scopes = scope_map.remove(&id).unwrap_or_default();
+        if !last_scope.is_empty() {
+            scopes.insert(last_scope.clone());
+        }
+        entries.push(HistoryEntry {
+            raw_cmd: raw_cmd.filter(|r| !r.is_empty() && r != &cmd),
+            cmd,
+            timestamp: u64::try_from(ts).unwrap_or(0),
+            exit_code,
+            count: u64::try_from(count).unwrap_or(1).max(1),
+            last_scope,
+            scopes,
+        });
+    }
+    Ok(HistoryStore::from_entries(entries))
+}
+
+fn load_stats_store(conn: &Connection) -> Result<StatsStore, DbError> {
+    let mut store = StatsStore::new();
+    let mut stmt = conn.prepare("SELECT kind, key, scope, count, last_seen FROM frecency_stats")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    for r in rows {
+        let (kind, key, scope, count, last_seen) = r?;
+        store.insert_loaded(
+            &kind,
+            &key,
+            &scope,
+            StatEntry {
+                count: u64::try_from(count).unwrap_or(0),
+                last_seen: u64::try_from(last_seen).unwrap_or(0),
+            },
+        );
+    }
+    Ok(store)
+}
+
+pub(super) fn upsert_command_in_tx(
+    tx: &Transaction<'_>,
+    expanded_cmd: &str,
+    raw_cmd: Option<&str>,
+    timestamp: u64,
+    exit_code: Option<i32>,
+    delta_count: u64,
+    scope: &str,
+) -> Result<i64, DbError> {
+    let ts_i64 = i64::try_from(timestamp).unwrap_or(i64::MAX);
+    let cnt_i64 = i64::try_from(delta_count.max(1)).unwrap_or(i64::MAX);
+    let clean_raw = raw_cmd.filter(|r| !r.is_empty() && *r != expanded_cmd);
+    let exit_val = exit_code.unwrap_or(0);
+
+    tx.execute(
+        "INSERT INTO commands (expanded_cmd, raw_cmd, last_timestamp, last_exit_code, count, last_scope)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(expanded_cmd) DO UPDATE SET
+             count = commands.count + excluded.count,
+             raw_cmd = COALESCE(excluded.raw_cmd, commands.raw_cmd),
+             last_exit_code = CASE
+                 WHEN excluded.last_timestamp >= commands.last_timestamp AND ?7 THEN excluded.last_exit_code
+                 ELSE commands.last_exit_code
+             END,
+             last_scope = CASE
+                 WHEN excluded.last_timestamp >= commands.last_timestamp AND excluded.last_scope != '' THEN excluded.last_scope
+                 ELSE commands.last_scope
+             END,
+             last_timestamp = MAX(commands.last_timestamp, excluded.last_timestamp)",
+        params![
+            expanded_cmd,
+            clean_raw,
+            ts_i64,
+            exit_val,
+            cnt_i64,
+            scope,
+            exit_code.is_some(),
+        ],
+    )?;
+
+    let id: i64 = tx.query_row(
+        "SELECT id FROM commands WHERE expanded_cmd = ?1",
+        [expanded_cmd],
+        |row| row.get(0),
+    )?;
+    Ok(id)
+}
+
+fn insert_command_scope_bounded(
+    tx: &Transaction<'_>,
+    command_id: i64,
+    scope: &str,
+) -> Result<(), DbError> {
+    let count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM command_scopes WHERE command_id = ?1",
+        [command_id],
+        |row| row.get(0),
+    )?;
+    if usize::try_from(count).unwrap_or(0) < MAX_SCOPES_PER_ENTRY {
+        tx.execute(
+            "INSERT OR IGNORE INTO command_scopes (command_id, scope) VALUES (?1, ?2)",
+            params![command_id, scope],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn upsert_frecency_key_in_tx(
+    tx: &Transaction<'_>,
+    kind: &str,
+    key: &str,
+    scope: &str,
+    delta_count: u64,
+    last_seen: u64,
+) -> Result<(), DbError> {
+    if key.is_empty() || delta_count == 0 {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT INTO frecency_stats (kind, key, scope, count, last_seen)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(kind, key, scope) DO UPDATE SET
+             count = frecency_stats.count + excluded.count,
+             last_seen = MAX(frecency_stats.last_seen, excluded.last_seen)",
+        params![
+            kind,
+            key,
+            scope,
+            i64::try_from(delta_count).unwrap_or(i64::MAX),
+            i64::try_from(last_seen).unwrap_or(i64::MAX),
+        ],
+    )?;
+    Ok(())
+}
+
+fn record_frecency_in_tx(
+    tx: &Transaction<'_>,
+    raw_line: &str,
+    scope: &str,
+    now: u64,
+) -> Result<(), DbError> {
+    if raw_line.is_empty()
+        || raw_line.starts_with(char::is_whitespace)
+        || raw_line.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Ok(());
+    }
+    let trimmed = raw_line.trim_end();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    upsert_frecency_key_in_tx(tx, "L", trimmed, "", 1, now)?;
+    if !scope.is_empty() && !scope.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        upsert_frecency_key_in_tx(tx, "D", trimmed, scope, 1, now)?;
+    }
+    if let Some((cmd, sub, sub2)) = extract_cmd_and_subs(trimmed) {
+        upsert_frecency_key_in_tx(tx, "C", cmd, "", 1, now)?;
+        if let Some(sub_word) = sub {
+            let pair = format!("{cmd} {sub_word}");
+            upsert_frecency_key_in_tx(tx, "S", &pair, "", 1, now)?;
+            if let Some(sub2_word) = sub2 {
+                let triple = format!("{cmd} {sub_word} {sub2_word}");
+                upsert_frecency_key_in_tx(tx, "S", &triple, "", 1, now)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prune_events_in_tx(tx: &Transaction<'_>, max_entries: usize) -> Result<(), DbError> {
+    tx.execute(
+        "DELETE FROM history_events
+         WHERE id IN (
+             SELECT id FROM history_events
+             ORDER BY timestamp DESC, id DESC
+             LIMIT -1 OFFSET ?1
+         )",
+        [i64::try_from(max_entries).unwrap_or(i64::MAX)],
+    )?;
+    tx.execute(
+        "DELETE FROM commands
+         WHERE NOT EXISTS (
+             SELECT 1 FROM history_events h WHERE h.expanded_cmd = commands.expanded_cmd
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn prune_frecency_in_tx(tx: &Transaction<'_>) -> Result<(), DbError> {
+    for (kind, limit) in [
+        ("L", MAX_LINES),
+        ("D", MAX_DIR_LINES),
+        ("C", MAX_COMMANDS),
+        ("S", MAX_SUBCOMMANDS),
+    ] {
+        tx.execute(
+            "DELETE FROM frecency_stats
+             WHERE kind = ?1
+               AND (key, scope) IN (
+                   SELECT key, scope FROM frecency_stats
+                   WHERE kind = ?1
+                   ORDER BY count DESC, last_seen DESC
+                   LIMIT -1 OFFSET ?2
+               )",
+            params![kind, i64::try_from(limit).unwrap_or(i64::MAX)],
+        )?;
+    }
+    Ok(())
+}
+
+fn build_fts_query(raw: &str) -> String {
+    let mut terms = Vec::new();
+    for tok in raw.split_whitespace() {
+        let escaped = tok.replace('"', "\"\"");
+        if !escaped.is_empty() {
+            terms.push(format!("\"{escaped}\"*"));
+        }
+    }
+    terms.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn default_db_path_follows_lumos_state_dir_xdg_and_home_precedence() {
+        assert_eq!(
+            default_db_path(Some("/tmp/lumos"), Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/tmp/lumos/lumos.db"))
+        );
+        assert_eq!(
+            default_db_path(None, Some("/xdg"), Some("/home/u")),
+            Some(PathBuf::from("/xdg/lumos/lumos.db"))
+        );
+        assert_eq!(
+            default_db_path(None, None, Some("/home/u")),
+            Some(PathBuf::from("/home/u/.local/state/lumos/lumos.db"))
+        );
+        assert_eq!(default_db_path(None, None, None), None);
+    }
+
+    #[test]
+    fn resolve_actor_and_agent_defaults_to_human_and_reads_env() {
+        assert_eq!(
+            resolve_actor_and_agent(|_| None),
+            ("human".to_string(), None)
+        );
+        assert_eq!(
+            resolve_actor_and_agent(|k| (k == "LUMOS_AGENT").then(|| "codex".to_string())),
+            ("agent".to_string(), Some("codex".to_string()))
+        );
+        assert_eq!(
+            resolve_actor_and_agent(|k| (k == "LUMOS_ACTOR").then(|| "automation".to_string())),
+            ("automation".to_string(), None)
+        );
+    }
+
+    #[test]
+    fn open_sets_wal_mode_user_version_and_private_0600_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("state").join("lumos.db");
+        let db = StateDb::open(&db_path).expect("open db");
+
+        assert_eq!(db.schema_version().expect("user_version"), SCHEMA_VERSION);
+        assert_eq!(
+            db.journal_mode()
+                .expect("journal_mode")
+                .to_ascii_lowercase(),
+            "wal"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&db_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn records_per_execution_metadata_finalizes_duration_and_indexes_fts5() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+
+        let id1 = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 1_700_000_001,
+                    duration_ms: None,
+                    exit_code: None,
+                    cwd: "/repos/lumos/src",
+                    git_root: Some("/repos/lumos"),
+                    scope: "/repos/lumos",
+                    host: "devbox",
+                    session_id: "sess-1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("kp -n prod"),
+                    expanded_cmd: "kubectl get pods -n prod",
+                },
+                true,
+                true,
+                100_000,
+            )
+            .expect("record 1");
+        assert!(id1.is_some());
+
+        db.finalize_execution(id1, "kubectl get pods -n prod", 1_700_000_001, 0, 42)
+            .expect("finalize 1");
+
+        let id2 = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 1_700_000_010,
+                    duration_ms: None,
+                    exit_code: None,
+                    cwd: "/repos/lumos",
+                    git_root: Some("/repos/lumos"),
+                    scope: "/repos/lumos",
+                    host: "devbox",
+                    session_id: "sess-1",
+                    actor: "agent",
+                    agent: Some("claude-code"),
+                    raw_cmd: Some("kubectl get pods -n prod"),
+                    expanded_cmd: "kubectl get pods -n prod",
+                },
+                true,
+                true,
+                100_000,
+            )
+            .expect("record 2");
+        db.finalize_execution(id2, "kubectl get pods -n prod", 1_700_000_010, 1, 135)
+            .expect("finalize 2");
+
+        let events = db.recent_events(10).expect("recent events");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].exit_code, Some(1));
+        assert_eq!(events[0].duration_ms, Some(135));
+        assert_eq!(events[0].actor, "agent");
+        assert_eq!(events[0].agent.as_deref(), Some("claude-code"));
+        assert_eq!(events[1].exit_code, Some(0));
+        assert_eq!(events[1].duration_ms, Some(42));
+        assert_eq!(events[1].cwd, "/repos/lumos/src");
+        assert_eq!(events[1].git_root.as_deref(), Some("/repos/lumos"));
+        assert_eq!(events[1].host, "devbox");
+        assert_eq!(events[1].session_id, "sess-1");
+        assert_eq!(events[1].raw_cmd.as_deref(), Some("kp -n prod"));
+
+        let hits = db.fts_search("kubectl pods", 5).expect("fts search");
+        assert_eq!(hits, vec!["kubectl get pods -n prod".to_string()]);
+        db.verify_fts_integrity().expect("fts integrity");
+
+        assert!(
+            db.delete_command("kubectl get pods -n prod")
+                .expect("delete")
+        );
+        assert_eq!(db.event_count().expect("event count"), 0);
+        assert_eq!(
+            db.fts_search("kubectl", 5).expect("fts after delete"),
+            Vec::<String>::new()
+        );
+        db.verify_fts_integrity()
+            .expect("fts integrity after delete");
+    }
+
+    #[test]
+    fn multi_pane_sync_uses_data_version_and_updates_hot_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lumos.db");
+
+        let mut pane1 = StateDb::open(&db_path).expect("pane1");
+        let mut pane2 = StateDb::open(&db_path).expect("pane2");
+        let (mut hist2, mut stats2) = pane2.load_hot_cache().expect("load pane2");
+        assert!(
+            !pane2
+                .sync_if_changed(&mut hist2, &mut stats2)
+                .expect("idle sync")
+        );
+
+        let id = pane1
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 2000,
+                    duration_ms: None,
+                    exit_code: None,
+                    cwd: "/repo/a",
+                    git_root: Some("/repo/a"),
+                    scope: "/repo/a",
+                    host: "h1",
+                    session_id: "s1",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("gs"),
+                    expanded_cmd: "git status",
+                },
+                true,
+                true,
+                100_000,
+            )
+            .expect("record pane1");
+        pane1
+            .finalize_execution(id, "git status", 2000, 0, 18)
+            .expect("finalize pane1");
+
+        assert!(
+            pane2
+                .sync_if_changed(&mut hist2, &mut stats2)
+                .expect("sync after pane1 write")
+        );
+        assert!(
+            !pane2
+                .sync_if_changed(&mut hist2, &mut stats2)
+                .expect("no-op second sync")
+        );
+        let entry = hist2.get("git status").expect("git status in hot cache");
+        assert_eq!(entry.raw_cmd.as_deref(), Some("gs"));
+        assert!(entry.scopes.contains("/repo/a"));
+        assert!(stats2.line_score("git status", 2005).is_some());
+        assert!(
+            stats2
+                .dir_line_score("/repo/a", "git status", 2005)
+                .is_some()
+        );
+
+        assert!(pane1.delete_command("git status").expect("delete pane1"));
+        assert!(
+            pane2
+                .sync_if_changed(&mut hist2, &mut stats2)
+                .expect("sync after delete")
+        );
+        assert!(hist2.get("git status").is_none());
+        assert!(stats2.line_score("git status", 2010).is_none());
+    }
+
+    #[test]
+    fn prunes_oldest_execution_events_and_orphaned_commands_at_max_entries() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        for i in 1..=7u64 {
+            let cmd = format!("echo cmd_{i}");
+            let _ = db
+                .record_execution(
+                    &ExecutionRecord {
+                        timestamp: 1000 + i,
+                        duration_ms: Some(5),
+                        exit_code: Some(0),
+                        cwd: "/tmp",
+                        git_root: None,
+                        scope: "/tmp",
+                        host: "h",
+                        session_id: "s",
+                        actor: "human",
+                        agent: None,
+                        raw_cmd: Some(&cmd),
+                        expanded_cmd: &cmd,
+                    },
+                    true,
+                    true,
+                    4,
+                )
+                .expect("record");
+        }
+        assert_eq!(db.event_count().expect("count"), 4);
+        let (hist, _) = db.load_hot_cache().expect("hot cache");
+        assert_eq!(hist.len(), 4);
+        assert!(hist.get("echo cmd_1").is_none());
+        assert!(hist.get("echo cmd_4").is_some());
+        assert!(hist.get("echo cmd_7").is_some());
+        db.verify_fts_integrity()
+            .expect("fts integrity after prune");
+    }
+
+    #[test]
+    fn auto_migrates_legacy_tsvs_and_bash_history_once_without_modifying_tsvs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hist_tsv = dir.path().join("history.tsv");
+        let stats_tsv = dir.path().join("stats.tsv");
+        let bash_hist = dir.path().join(".bash_history");
+        let db_path = dir.path().join("lumos.db");
+
+        let hist_tsv_raw = "# lumos history v1 gen=0000000000000001\n\
+            S\t200\t0\t5\t/repo/a\tgs\tgit status\n\
+            A\t210\t2\t/repo/b\t\tcargo test\n";
+        let stats_tsv_raw = "# lumos stats v1\n\
+            C\t5\t200\tgit\n\
+            S\t5\t200\tgit status\n\
+            L\t5\t200\tgit status\n\
+            D\t5\t200\t/repo/a\tgit status\n";
+        let bash_hist_raw = "#100\n\
+            gs\n\
+            #250\n\
+            kubectl get nodes\n";
+
+        fs::write(&hist_tsv, hist_tsv_raw).expect("write history.tsv");
+        fs::write(&stats_tsv, stats_tsv_raw).expect("write stats.tsv");
+        fs::write(&bash_hist, bash_hist_raw).expect("write .bash_history");
+
+        let cfg = LumosConfig::default();
+        let aliases = HashMap::from([("gs".to_string(), "git status".to_string())]);
+        let sources = MigrationSources {
+            legacy_history_tsv: Some(&hist_tsv),
+            legacy_stats_tsv: Some(&stats_tsv),
+            bash_history_file: Some(&bash_hist),
+            mem_history: &[],
+            aliases: &aliases,
+            cfg: &cfg,
+            histcontrol: "",
+            histignore: "",
+            now: 300,
+        };
+
+        let mut db = StateDb::open(&db_path).expect("open db");
+        assert!(
+            db.migrate_legacy_if_needed(&sources)
+                .expect("first migrate")
+        );
+        assert!(
+            !db.migrate_legacy_if_needed(&sources)
+                .expect("second migrate is no-op")
+        );
+
+        assert_eq!(
+            fs::read_to_string(&hist_tsv).expect("read hist"),
+            hist_tsv_raw
+        );
+        assert_eq!(
+            fs::read_to_string(&stats_tsv).expect("read stats"),
+            stats_tsv_raw
+        );
+
+        let (hist, stats) = db.load_hot_cache().expect("hot cache");
+        let gs = hist.get("git status").expect("git status migrated");
+        assert_eq!(gs.count, 5);
+        assert_eq!(gs.timestamp, 200);
+        assert_eq!(gs.raw_cmd.as_deref(), Some("gs"));
+        assert!(gs.scopes.contains("/repo/a"));
+
+        let ct = hist.get("cargo test").expect("cargo test migrated");
+        assert_eq!(ct.exit_code, 2);
+        assert!(hist.get("kubectl get nodes").is_some());
+
+        let events = db.recent_events(20).expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.expanded_cmd == "git status" && e.timestamp == 100)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.expanded_cmd == "git status" && e.timestamp == 200)
+        );
+
+        assert!(stats.dir_line_score("/repo/a", "git status", 300).is_some());
+        assert!(stats.has_subcommand("git", "status"));
+        db.verify_fts_integrity()
+            .expect("fts integrity after migrate");
+    }
+
+    #[test]
+    fn expand_all_merges_colliding_commands_updates_events_and_skips_secrets() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        let _ = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 200,
+                    duration_ms: Some(10),
+                    exit_code: Some(0),
+                    cwd: "/repo/x",
+                    git_root: Some("/repo/x"),
+                    scope: "/repo/x",
+                    host: "h",
+                    session_id: "s",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("gs"),
+                    expanded_cmd: "gs",
+                },
+                true,
+                false,
+                100_000,
+            )
+            .expect("record gs");
+        let _ = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 250,
+                    duration_ms: Some(12),
+                    exit_code: Some(0),
+                    cwd: "/repo/y",
+                    git_root: Some("/repo/y"),
+                    scope: "/repo/y",
+                    host: "h",
+                    session_id: "s",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("git status"),
+                    expanded_cmd: "git status",
+                },
+                true,
+                false,
+                100_000,
+            )
+            .expect("record git status");
+        let _ = db
+            .record_execution(
+                &ExecutionRecord {
+                    timestamp: 260,
+                    duration_ms: Some(1),
+                    exit_code: Some(0),
+                    cwd: "/tmp",
+                    git_root: None,
+                    scope: "/tmp",
+                    host: "h",
+                    session_id: "s",
+                    actor: "human",
+                    agent: None,
+                    raw_cmd: Some("auth"),
+                    expanded_cmd: "auth",
+                },
+                true,
+                false,
+                100_000,
+            )
+            .expect("record auth");
+
+        let cfg = LumosConfig::default();
+        let aliases = HashMap::from([
+            ("gs".to_string(), "git status".to_string()),
+            (
+                "auth".to_string(),
+                "curl -H 'Authorization: Bearer secret123456' https://api.example.com".to_string(),
+            ),
+        ]);
+
+        let expanded = db.expand_all(&aliases, &cfg).expect("expand_all");
+        assert_eq!(expanded, 1);
+
+        let (hist, _) = db.load_hot_cache().expect("hot cache");
+        assert!(hist.get("gs").is_none());
+        let gs = hist.get("git status").expect("merged git status");
+        assert_eq!(gs.count, 2);
+        assert_eq!(gs.timestamp, 250);
+        assert_eq!(gs.raw_cmd.as_deref(), Some("gs"));
+        assert!(gs.scopes.contains("/repo/x"));
+        assert!(gs.scopes.contains("/repo/y"));
+        assert!(hist.get("auth").is_some());
+        db.verify_fts_integrity()
+            .expect("fts integrity after expand");
+    }
+
+    #[test]
+    fn re_enabling_history_after_stats_only_start_still_migrates_legacy_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hist_tsv = dir.path().join("history.tsv");
+        let stats_tsv = dir.path().join("stats.tsv");
+        let db_path = dir.path().join("lumos.db");
+
+        fs::write(
+            &hist_tsv,
+            "# lumos history v1 gen=0000000000000001\nS\t200\t0\t2\t/repo\t\techo later_migrated\n",
+        )
+        .expect("write history.tsv");
+        fs::write(&stats_tsv, "# lumos stats v1\nC\t2\t200\techo\n").expect("write stats.tsv");
+
+        let aliases = HashMap::new();
+        let mut cfg = LumosConfig::default();
+        cfg.history.enabled = false;
+        cfg.features.frecency = true;
+
+        let mut db = StateDb::open(&db_path).expect("open db");
+        assert!(
+            db.migrate_legacy_if_needed(&MigrationSources {
+                legacy_history_tsv: Some(&hist_tsv),
+                legacy_stats_tsv: Some(&stats_tsv),
+                bash_history_file: None,
+                mem_history: &[],
+                aliases: &aliases,
+                cfg: &cfg,
+                histcontrol: "",
+                histignore: "",
+                now: 300,
+            })
+            .expect("stats-only migrate")
+        );
+        let (hist_before, stats_before) = db.load_hot_cache().expect("load before");
+        assert!(hist_before.is_empty());
+        assert!(stats_before.command_score("echo", 300).is_some());
+
+        cfg.history.enabled = true;
+        assert!(
+            db.migrate_legacy_if_needed(&MigrationSources {
+                legacy_history_tsv: Some(&hist_tsv),
+                legacy_stats_tsv: Some(&stats_tsv),
+                bash_history_file: None,
+                mem_history: &[],
+                aliases: &aliases,
+                cfg: &cfg,
+                histcontrol: "",
+                histignore: "",
+                now: 310,
+            })
+            .expect("history migrate after re-enable")
+        );
+        let (hist_after, _) = db.load_hot_cache().expect("load after");
+        assert!(hist_after.get("echo later_migrated").is_some());
+    }
+}

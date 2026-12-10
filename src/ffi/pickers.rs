@@ -27,7 +27,7 @@ use super::help_probe::{
 };
 use super::state::{
     LiveEnv, RuntimeState, current_effective_config, is_attached, lock_state, refresh_caches,
-    refresh_catalog_cache,
+    refresh_catalog_cache, sync_hot_cache_from_db,
 };
 use super::symbols::{Symbols, is_effective_root, shell_var, symbols, with_blocked_async_signals};
 use super::tty::{run_native_picker, with_cooked_tty};
@@ -114,11 +114,7 @@ fn collect_history_picker_snapshot(
     if st.catalog_cache.is_empty() {
         refresh_catalog_cache(&mut st);
     }
-    if cfg.history.enabled
-        && let Some(hpath) = st.history_path.clone()
-    {
-        let _ = st.history.sync_from_disk(&hpath);
-    }
+    sync_hot_cache_from_db(&mut st);
 
     let hist_items = build_history_items(&st, cfg, raw_history, scope, now);
     let cat_items = build_catalog_items(&st);
@@ -263,15 +259,12 @@ fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
         let _ = delete_history_entry_file(&path, needle);
     }
 
-    let now = now_epoch();
     let mut st = lock_state();
-    if let Some(hpath) = st.history_path.clone() {
-        let _ = st.history.delete(Some(&hpath), needle);
-        st.invalidate_history_cache();
-    }
+    st.history.delete_in_memory(needle);
+    st.invalidate_history_cache();
     st.stats.remove_line(needle);
-    if let Some(path) = st.stats_path.clone() {
-        let _ = st.stats.flush_to_file(&path, now);
+    if let Some(ref mut db) = st.db {
+        let _ = db.delete_command(needle);
     }
 }
 
@@ -298,10 +291,7 @@ pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -
         let (state_dir, path_bins, ls_colors) = {
             let st = lock_state();
             (
-                st.stats_path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf),
+                st.state_dir.clone(),
                 st.path_bins.clone(),
                 st.ls_colors.clone(),
             )

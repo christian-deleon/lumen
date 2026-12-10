@@ -399,6 +399,21 @@ pub(super) fn shell_var(name: &CStr) -> Option<String> {
     name.to_str().ok().and_then(|k| std::env::var(k).ok())
 }
 
+pub(super) fn current_hostname() -> String {
+    let mut buf = [0u8; 256];
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<c_char>(), buf.len()) };
+    if rc == 0 {
+        buf[255] = 0;
+        if let Ok(cstr) = CStr::from_bytes_until_nul(&buf)
+            && let Ok(name) = cstr.to_str()
+            && !name.is_empty()
+        {
+            return name.to_string();
+        }
+    }
+    shell_var(c"HOSTNAME").unwrap_or_default()
+}
+
 impl Symbols {
     /// Returns `true` only when Bash is reading a top-level command at the primary `PS1` prompt
     /// (not `read -e`, heredoc bodies, or `PS2` continuation lines).

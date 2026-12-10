@@ -19,7 +19,7 @@ use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
     maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
-    try_lock_state,
+    sync_hot_cache_from_db, try_lock_state,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -156,9 +156,17 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     let Some(mut st) = try_lock_state() else {
         return;
     };
-    if !in_sighandler && !st.suppress_ghost && st.last_submitted_cmd.is_some() {
-        let cfg = refresh_effective_config(&mut st);
-        finalize_previous_command(sym, &mut st, &cfg);
+    if in_sighandler {
+        st.synced_this_prompt = false;
+    } else if !st.suppress_ghost {
+        if st.pending_execution.is_some() {
+            let cfg = refresh_effective_config(&mut st);
+            finalize_previous_command(sym, &mut st, &cfg);
+        }
+        if !st.synced_this_prompt {
+            sync_hot_cache_from_db(&mut st);
+            st.synced_this_prompt = true;
+        }
     }
     if !st.suppress_ghost && has_pending_input(sym) {
         st.last_ghost.clear();
@@ -234,29 +242,33 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosCo
     if st.suppress_ghost {
         return;
     }
-    let Some(prev_cmd) = st.last_submitted_cmd.take() else {
+    let Some(pending) = st.pending_execution.take() else {
         return;
     };
+    let duration_ms = u64::try_from(pending.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Pick up any `alias`/`unalias` defined by the just-finished command without polling every keystroke.
     refresh_aliases_map(sym, st);
     let exit_code = sym.last_command_exit_value.map_or(0, |ptr| unsafe { *ptr });
     if exit_code == 127 && cfg.history.drop_not_found {
-        if let Some(hpath) = st.history_path.clone() {
-            let _ = st.history.delete(Some(&hpath), &prev_cmd);
-            st.invalidate_history_cache();
+        st.history.delete_in_memory(&pending.expanded_cmd);
+        st.invalidate_history_cache();
+        st.stats.remove_line(&pending.expanded_cmd);
+        if let Some(ref mut db) = st.db {
+            let _ = db.delete_command(&pending.expanded_cmd);
         }
-        st.stats.remove_line(&prev_cmd);
-        if let Some(spath) = st.stats_path.clone() {
-            let _ = st.stats.flush_to_file(&spath, now_epoch());
+        sym.remove_from_bash_history_list(&pending.expanded_cmd);
+    } else if cfg.history.enabled {
+        st.history
+            .update_exit_code_in_memory(&pending.expanded_cmd, pending.timestamp, exit_code);
+        if let Some(ref mut db) = st.db {
+            let _ = db.finalize_execution(
+                pending.event_id,
+                &pending.expanded_cmd,
+                pending.timestamp,
+                exit_code,
+                duration_ms,
+            );
         }
-        sym.remove_from_bash_history_list(&prev_cmd);
-    } else if exit_code != 0
-        && cfg.history.enabled
-        && let Some(hpath) = st.history_path.clone()
-    {
-        let _ = st
-            .history
-            .update_exit_code(Some(&hpath), &prev_cmd, now_epoch(), exit_code);
     }
 }
 

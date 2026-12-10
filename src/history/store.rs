@@ -1,62 +1,21 @@
-//! Append-only structured history store (`history.tsv`) with multi-pane sync,
-//! tombstone deletions, and atomic background compaction.
+//! Pure in-memory hot cache for deduplicated command history, plus read-only legacy
+//! `history.tsv` parsing for one-time SQLite migration.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::fs;
 use std::hash::BuildHasher;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::LumosConfig;
 use crate::expand::expand_line;
-use crate::fs_util::{atomic_write_private_state, open_private_append};
 
 use super::bash_histfile::is_timestamp_line;
 use super::hygiene::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
 
-const HISTORY_HEADER_PREFIX: &str = "# lumos history v1 gen=";
-const COMPACT_EVENT_THRESHOLD: usize = 250;
 const MAX_SCOPES_PER_ENTRY: usize = 8;
 const SCOPE_SEP: char = '\x1f';
 
-static GEN_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn next_generation() -> u64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-    let seq = GEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = u64::from(std::process::id());
-    (nanos ^ (pid.rotate_left(17)) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15)).max(1)
-}
-
-/// Resolve Lumos's structured history path (`LUMOS_STATE_DIR`, `XDG_STATE_HOME`, or `HOME`).
-pub fn default_history_path(
-    lumos_state_dir: Option<&str>,
-    xdg_state_home: Option<&str>,
-    home: Option<&str>,
-) -> Option<PathBuf> {
-    if let Some(dir) = lumos_state_dir.filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(dir).join("history.tsv"));
-    }
-    if let Some(xdg) = xdg_state_home.filter(|s| !s.is_empty()) {
-        return Some(PathBuf::from(xdg).join("lumos").join("history.tsv"));
-    }
-    home.filter(|s| !s.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".local")
-            .join("state")
-            .join("lumos")
-            .join("history.tsv")
-    })
-}
-
-/// A single deduplicated command record in Lumos's structured history store.
+/// A single deduplicated command record in Lumos's in-memory history hot cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub cmd: String,
@@ -68,16 +27,11 @@ pub struct HistoryEntry {
     pub scopes: HashSet<String>,
 }
 
-/// Pure-Rust structured, append-only history store with multi-pane incremental sync,
-/// tombstone deletions, and atomic background compaction.
+/// Pure in-memory deduplicated history hot cache backed on disk by `StateDb` (`lumos.db`).
 #[derive(Debug, Default, Clone)]
 pub struct HistoryStore {
     entries: Vec<HistoryEntry>,
     index: HashMap<String, usize>,
-    loaded_gen: u64,
-    loaded_offset: u64,
-    loaded_mtime: Option<SystemTime>,
-    events_since_compact: usize,
 }
 
 impl HistoryStore {
@@ -85,11 +39,26 @@ impl HistoryStore {
         Self::default()
     }
 
-    /// Load an existing `history.tsv` if present; otherwise return an empty store.
-    pub fn load_or_init(path: &Path) -> Self {
+    /// Construct a hot cache directly from pre-aggregated `HistoryEntry` rows.
+    pub fn from_entries(entries: Vec<HistoryEntry>) -> Self {
+        let mut index = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            index.insert(entry.cmd.clone(), idx);
+        }
+        Self { entries, index }
+    }
+
+    /// Parse legacy `history.tsv` contents (`S`, `A`, `U`, `D` event lines) into deduplicated entries.
+    pub fn parse_legacy_tsv(content: &str) -> Vec<HistoryEntry> {
         let mut store = Self::new();
-        let _ = store.sync_from_disk(path);
-        store
+        for raw_line in content.lines() {
+            let trimmed = raw_line.trim_end_matches('\r');
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            store.apply_event_line(trimmed);
+        }
+        store.entries
     }
 
     pub fn len(&self) -> usize {
@@ -111,146 +80,30 @@ impl HistoryStore {
         indexed.into_iter().map(|(_, e)| e).collect()
     }
 
-    /// Incrementally tail newly appended events from `path`, or perform a full reload if the
-    /// file was compacted by another pane. Returns `Ok(true)` if any state changed.
-    pub fn sync_from_disk(&mut self, path: &Path) -> io::Result<bool> {
-        let Ok(meta) = fs::metadata(path) else {
-            return Ok(false);
-        };
-        let file_len = meta.len();
-        let mtime = meta.modified().ok();
-        if file_len == 0 {
-            return Ok(false);
-        }
-        if self.loaded_gen != 0 && self.loaded_mtime == mtime && self.loaded_offset == file_len {
-            return Ok(false);
-        }
-
-        let mut file = fs::File::open(path)?;
-        let header_gen = read_header_gen(&mut file)?;
-
-        if self.loaded_gen != 0 && header_gen == self.loaded_gen && file_len >= self.loaded_offset {
-            return self.tail_delta(&mut file, file_len, mtime);
-        }
-
-        self.reload_full(&mut file, header_gen, file_len, mtime)
-    }
-
-    fn tail_delta(
+    /// Record a command execution in the in-memory hot cache without touching disk.
+    pub fn record_in_memory(
         &mut self,
-        file: &mut fs::File,
-        file_len: u64,
-        mtime: Option<SystemTime>,
-    ) -> io::Result<bool> {
-        if file_len == self.loaded_offset {
-            self.loaded_mtime = mtime;
-            return Ok(false);
-        }
-        file.seek(SeekFrom::Start(self.loaded_offset))?;
-        let mut delta = String::new();
-        let bytes_read = file.read_to_string(&mut delta)?;
-        let mut changed = false;
-        let mut consumed = 0usize;
-        for line in delta.split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break;
-            }
-            consumed += line.len();
-            if self.apply_event_line(line.trim_end_matches(['\r', '\n'])) {
-                changed = true;
-            }
-        }
-        if consumed > 0 {
-            self.loaded_offset += u64::try_from(consumed).unwrap_or(0);
-        } else if bytes_read == 0 {
-            self.loaded_offset = file_len;
-        }
-        self.loaded_mtime = mtime;
-        Ok(changed)
-    }
-
-    fn reload_full(
-        &mut self,
-        file: &mut fs::File,
-        header_gen: u64,
-        file_len: u64,
-        mtime: Option<SystemTime>,
-    ) -> io::Result<bool> {
-        file.seek(SeekFrom::Start(0))?;
-        let mut raw = String::new();
-        file.read_to_string(&mut raw)?;
-        self.entries.clear();
-        self.index.clear();
-        self.events_since_compact = 0;
-
-        let mut consumed = 0usize;
-        for line in raw.split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break;
-            }
-            consumed += line.len();
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if trimmed.starts_with('#') || trimmed.is_empty() {
-                continue;
-            }
-            self.apply_event_line(trimmed);
-        }
-        self.loaded_gen = header_gen.max(1);
-        self.loaded_offset = u64::try_from(consumed).unwrap_or(file_len);
-        self.loaded_mtime = mtime;
-        Ok(true)
-    }
-
-    /// Record a command execution in memory and append an atomic `A` event to `path`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn record(
-        &mut self,
-        path: Option<&Path>,
         cmd: &str,
         raw_cmd: Option<&str>,
         scope: &str,
         timestamp: u64,
         exit_code: i32,
-        max_entries: usize,
-    ) -> io::Result<()> {
+    ) {
         let clean_cmd = trim_trailing_unescaped_whitespace(cmd);
         if clean_cmd.is_empty() {
-            return Ok(());
+            return;
         }
         let clean_raw = raw_cmd
             .map(trim_trailing_unescaped_whitespace)
             .filter(|r| !r.is_empty() && *r != clean_cmd);
-
-        if let Some(p) = path {
-            let _ = self.sync_from_disk(p);
-        }
-
         self.upsert_in_memory(clean_cmd, clean_raw, scope, timestamp, exit_code, 1);
-        self.events_since_compact += 1;
-
-        if let Some(p) = path {
-            let line = format_append_event(timestamp, exit_code, scope, clean_raw, clean_cmd);
-            self.append_event_to_file(p, &line)?;
-            if self.events_since_compact >= COMPACT_EVENT_THRESHOLD
-                || self.entries.len() > max_entries.saturating_add(100)
-            {
-                self.compact_to_file(p, max_entries)?;
-            }
-        }
-        Ok(())
     }
 
-    /// Update the exit status of an already-recorded command after Bash finishes executing it.
-    pub fn update_exit_code(
-        &mut self,
-        path: Option<&Path>,
-        cmd: &str,
-        timestamp: u64,
-        exit_code: i32,
-    ) -> io::Result<()> {
+    /// Update the exit status of a command in the in-memory hot cache without touching disk.
+    pub fn update_exit_code_in_memory(&mut self, cmd: &str, timestamp: u64, exit_code: i32) {
         let clean_cmd = trim_trailing_unescaped_whitespace(cmd);
         if clean_cmd.is_empty() {
-            return Ok(());
+            return;
         }
         if let Some(&idx) = self.index.get(clean_cmd)
             && let Some(entry) = self.entries.get_mut(idx)
@@ -260,32 +113,15 @@ impl HistoryStore {
                 entry.timestamp = timestamp;
             }
         }
-        self.events_since_compact += 1;
-        if let Some(p) = path {
-            let line = format!("U\t{timestamp}\t{exit_code}\t{}\n", escape_field(clean_cmd));
-            self.append_event_to_file(p, &line)?;
-        }
-        Ok(())
     }
 
-    /// Delete `cmd` from memory and append a `D` tombstone so sibling panes remove it too.
-    pub fn delete(&mut self, path: Option<&Path>, cmd: &str) -> io::Result<bool> {
+    /// Delete a command from the in-memory hot cache without touching disk.
+    pub fn delete_in_memory(&mut self, cmd: &str) -> bool {
         let clean_cmd = trim_trailing_unescaped_whitespace(cmd);
         if clean_cmd.is_empty() {
-            return Ok(false);
+            return false;
         }
-        if let Some(p) = path {
-            let _ = self.sync_from_disk(p);
-        }
-        let removed = self.remove_in_memory(clean_cmd);
-        if removed {
-            self.events_since_compact += 1;
-            if let Some(p) = path {
-                let line = format!("D\t{}\n", escape_field(clean_cmd));
-                self.append_event_to_file(p, &line)?;
-            }
-        }
-        Ok(removed)
+        self.remove_in_memory(clean_cmd)
     }
 
     /// Import entries from raw `.bash_history` contents, applying whitespace cleanup,
@@ -359,17 +195,15 @@ impl HistoryStore {
         self.entries.len().saturating_sub(before)
     }
 
-    /// Retroactively expand stored entries under current `aliases` and `cfg`, merging any
-    /// newly colliding entries and compacting to `path` if anything changed.
-    /// Returns the number of entries that were expanded.
+    /// Retroactively expand in-memory entries under current `aliases` and `cfg`, merging any
+    /// newly colliding entries. Returns the number of entries that were expanded.
     pub fn expand_all<S: BuildHasher>(
         &mut self,
-        path: Option<&Path>,
         aliases: &HashMap<String, String, S>,
         cfg: &LumosConfig,
-    ) -> io::Result<usize> {
+    ) -> usize {
         if !cfg.history.expand_historical || self.entries.is_empty() {
-            return Ok(0);
+            return 0;
         }
         let mut expanded_count = 0usize;
         let mut merged_entries: Vec<HistoryEntry> = Vec::with_capacity(self.entries.len());
@@ -411,102 +245,22 @@ impl HistoryStore {
         if expanded_count > 0 {
             self.entries = merged_entries;
             self.index = merged_index;
-            if let Some(p) = path {
-                self.compact_to_file(p, cfg.history.max_entries)?;
-            }
         }
-        Ok(expanded_count)
+        expanded_count
     }
 
-    /// Atomically compact all surviving entries to `path` with a fresh generation header.
-    pub fn compact_to_file(&mut self, path: &Path, max_entries: usize) -> io::Result<()> {
-        self.trim_to_max_entries(max_entries);
-
-        let new_gen = next_generation();
-        let mut out = String::with_capacity(self.entries.len() * 64 + 64);
-        let _ = writeln!(out, "{HISTORY_HEADER_PREFIX}{new_gen:016x}");
-        for entry in &self.entries {
-            let scopes_joined = encode_scopes(&entry.last_scope, &entry.scopes);
-            let raw_field = entry.raw_cmd.as_deref().unwrap_or("");
-            let _ = writeln!(
-                out,
-                "S\t{}\t{}\t{}\t{}\t{}\t{}",
-                entry.timestamp,
-                entry.exit_code,
-                entry.count,
-                escape_field(&scopes_joined),
-                escape_field(raw_field),
-                escape_field(&entry.cmd),
-            );
-        }
-
-        atomic_write_private_state(path, out.as_bytes(), "lumos")?;
-
-        self.loaded_gen = new_gen;
-        self.loaded_offset = u64::try_from(out.len()).unwrap_or(0);
-        self.loaded_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        self.events_since_compact = 0;
-        Ok(())
-    }
-
-    fn trim_to_max_entries(&mut self, max_entries: usize) {
-        if max_entries == 0 || self.entries.len() <= max_entries {
-            return;
-        }
-        let mut order: Vec<usize> = (0..self.entries.len()).collect();
-        order.sort_by(|&a, &b| {
-            self.entries[b]
-                .timestamp
-                .cmp(&self.entries[a].timestamp)
-                .then_with(|| b.cmp(&a))
-        });
-        order.truncate(max_entries);
-        order.sort_unstable();
-        let mut kept = Vec::with_capacity(order.len());
-        let mut new_index = HashMap::with_capacity(order.len());
-        for old_idx in order {
-            let entry = self.entries[old_idx].clone();
-            new_index.insert(entry.cmd.clone(), kept.len());
-            kept.push(entry);
-        }
-        self.entries = kept;
-        self.index = new_index;
-    }
-
-    fn append_event_to_file(&mut self, path: &Path, event_line: &str) -> io::Result<()> {
-        let needs_header = fs::metadata(path).map_or(true, |m| m.len() == 0);
-        let mut file = open_private_append(path)?;
-        if needs_header {
-            let generation = next_generation();
-            let header = format!("{HISTORY_HEADER_PREFIX}{generation:016x}\n");
-            let mut payload = String::with_capacity(header.len() + event_line.len());
-            payload.push_str(&header);
-            payload.push_str(event_line);
-            file.write_all(payload.as_bytes())?;
-            self.loaded_gen = generation;
-            self.loaded_offset = u64::try_from(payload.len()).unwrap_or(0);
-        } else {
-            file.write_all(event_line.as_bytes())?;
-            self.loaded_offset = self
-                .loaded_offset
-                .saturating_add(u64::try_from(event_line.len()).unwrap_or(0));
-        }
-        self.loaded_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        Ok(())
-    }
-
-    fn apply_event_line(&mut self, line: &str) -> bool {
+    fn apply_event_line(&mut self, line: &str) {
         let mut parts = line.splitn(7, '\t');
         match parts.next() {
             Some("S") => self.apply_snapshot_event(&mut parts),
             Some("A") => self.apply_append_event(&mut parts),
             Some("U") => self.apply_update_event(&mut parts),
             Some("D") => self.apply_delete_event(&mut parts),
-            _ => false,
+            _ => {}
         }
     }
 
-    fn apply_snapshot_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) -> bool {
+    fn apply_snapshot_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) {
         let (Some(ts_s), Some(exit_s), Some(cnt_s), Some(scopes_s), Some(raw_s), Some(cmd_s)) = (
             parts.next(),
             parts.next(),
@@ -515,18 +269,18 @@ impl HistoryStore {
             parts.next(),
             parts.next(),
         ) else {
-            return false;
+            return;
         };
         let (Ok(ts), Ok(exit_code), Ok(count)) = (
             ts_s.parse::<u64>(),
             exit_s.parse::<i32>(),
             cnt_s.parse::<u64>(),
         ) else {
-            return false;
+            return;
         };
         let cmd = unescape_field(cmd_s);
         if cmd.is_empty() {
-            return false;
+            return;
         }
         let raw = unescape_field(raw_s);
         let raw_opt = (!raw.is_empty() && raw != cmd).then_some(raw);
@@ -543,10 +297,9 @@ impl HistoryStore {
             last_scope,
             scopes,
         });
-        true
     }
 
-    fn apply_append_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) -> bool {
+    fn apply_append_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) {
         let (Some(ts_s), Some(exit_s), Some(scope_s), Some(raw_s), Some(cmd_s)) = (
             parts.next(),
             parts.next(),
@@ -554,30 +307,28 @@ impl HistoryStore {
             parts.next(),
             parts.next(),
         ) else {
-            return false;
+            return;
         };
         let (Ok(ts), Ok(exit_code)) = (ts_s.parse::<u64>(), exit_s.parse::<i32>()) else {
-            return false;
+            return;
         };
         let cmd = unescape_field(cmd_s);
         if cmd.is_empty() {
-            return false;
+            return;
         }
         let raw = unescape_field(raw_s);
         let raw_opt = (!raw.is_empty() && raw != cmd).then_some(raw);
         let scope = unescape_field(scope_s);
         self.upsert_in_memory(&cmd, raw_opt.as_deref(), &scope, ts, exit_code, 1);
-        self.events_since_compact += 1;
-        true
     }
 
-    fn apply_update_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) -> bool {
+    fn apply_update_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) {
         let (Some(ts_s), Some(exit_s), Some(cmd_s)) = (parts.next(), parts.next(), parts.next())
         else {
-            return false;
+            return;
         };
         let (Ok(ts), Ok(exit_code)) = (ts_s.parse::<u64>(), exit_s.parse::<i32>()) else {
-            return false;
+            return;
         };
         let cmd = unescape_field(cmd_s);
         if let Some(&idx) = self.index.get(&cmd)
@@ -587,22 +338,15 @@ impl HistoryStore {
             if ts > entry.timestamp {
                 entry.timestamp = ts;
             }
-            self.events_since_compact += 1;
-            return true;
         }
-        false
     }
 
-    fn apply_delete_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) -> bool {
+    fn apply_delete_event<'a>(&mut self, parts: &mut impl Iterator<Item = &'a str>) {
         let Some(cmd_s) = parts.next() else {
-            return false;
+            return;
         };
         let cmd = unescape_field(cmd_s);
-        let removed = self.remove_in_memory(&cmd);
-        if removed {
-            self.events_since_compact += 1;
-        }
-        removed
+        let _ = self.remove_in_memory(&cmd);
     }
 
     fn upsert_in_memory(
@@ -690,54 +434,6 @@ fn merge_entry_into(target: &mut HistoryEntry, incoming: &HistoryEntry, new_raw:
     }
 }
 
-fn format_append_event(
-    timestamp: u64,
-    exit_code: i32,
-    scope: &str,
-    raw_cmd: Option<&str>,
-    cmd: &str,
-) -> String {
-    format!(
-        "A\t{timestamp}\t{exit_code}\t{}\t{}\t{}\n",
-        escape_field(scope),
-        escape_field(raw_cmd.unwrap_or("")),
-        escape_field(cmd),
-    )
-}
-
-fn read_header_gen(file: &mut fs::File) -> io::Result<u64> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut reader = BufReader::new(file);
-    let mut first_line = String::new();
-    let _ = reader.read_line(&mut first_line)?;
-    let trimmed = first_line.trim_end_matches(['\r', '\n']);
-    let generation = trimmed
-        .strip_prefix(HISTORY_HEADER_PREFIX)
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        .unwrap_or(0);
-    Ok(generation)
-}
-
-fn encode_scopes(last_scope: &str, scopes: &HashSet<String>) -> String {
-    let mut list: Vec<&str> = Vec::with_capacity(scopes.len() + 1);
-    if !last_scope.is_empty() {
-        list.push(last_scope);
-    }
-    let mut extras: Vec<&str> = scopes
-        .iter()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty() && *s != last_scope)
-        .collect();
-    extras.sort_unstable();
-    for s in extras {
-        if list.len() >= MAX_SCOPES_PER_ENTRY {
-            break;
-        }
-        list.push(s);
-    }
-    list.join(&SCOPE_SEP.to_string())
-}
-
 fn decode_scopes(encoded: &str) -> (String, HashSet<String>) {
     let mut last_scope = String::new();
     let mut set = HashSet::new();
@@ -751,20 +447,6 @@ fn decode_scopes(encoded: &str) -> (String, HashSet<String>) {
         set.insert(part.to_string());
     }
     (last_scope, set)
-}
-
-fn escape_field(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str(r"\\"),
-            '\t' => out.push_str(r"\t"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn unescape_field(s: &str) -> String {
@@ -796,73 +478,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_store_syncs_incrementally_across_panes_and_propagates_deletes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("history.tsv");
-
-        let mut pane1 = HistoryStore::load_or_init(&path);
-        let mut pane2 = HistoryStore::load_or_init(&path);
-
-        pane1
-            .record(
-                Some(&path),
-                "kubectl get pods -n prod",
-                Some("kp -n prod"),
-                "/repo/a",
-                1000,
-                0,
-                1000,
-            )
-            .expect("record 1");
-        pane1
-            .record(
-                Some(&path),
-                "echo \"line1\nline2\"",
-                None,
-                "/repo/b",
-                1010,
-                0,
-                1000,
-            )
-            .expect("record 2");
-
-        assert!(pane2.sync_from_disk(&path).expect("sync"));
-        assert_eq!(pane2.len(), 2);
-        let kp = pane2.get("kubectl get pods -n prod").expect("kp entry");
-        assert_eq!(kp.raw_cmd.as_deref(), Some("kp -n prod"));
-        assert_eq!(kp.timestamp, 1000);
-        assert_eq!(kp.count, 1);
-        assert!(kp.scopes.contains("/repo/a"));
-
-        pane1
-            .update_exit_code(Some(&path), "echo \"line1\nline2\"", 1015, 2)
-            .expect("update exit");
-        assert!(
-            pane1
-                .delete(Some(&path), "kubectl get pods -n prod")
-                .expect("delete")
-        );
-
-        assert!(pane2.sync_from_disk(&path).expect("sync 2"));
-        assert_eq!(pane2.len(), 1);
-        assert!(pane2.get("kubectl get pods -n prod").is_none());
-        let ml = pane2.get("echo \"line1\nline2\"").expect("multiline entry");
+    fn parses_legacy_history_tsv_events_including_updates_and_tombstones() {
+        let raw = "# lumos history v1 gen=0000000000000001\n\
+            S\t1000\t0\t3\t/repo/a\tgs\tgit status\n\
+            A\t1010\t0\t/repo/b\t\techo \"line1\\nline2\"\n\
+            U\t1015\t2\techo \"line1\\nline2\"\n\
+            D\tgit status\n";
+        let entries = HistoryStore::parse_legacy_tsv(raw);
+        let store = HistoryStore::from_entries(entries);
+        assert_eq!(store.len(), 1);
+        assert!(store.get("git status").is_none());
+        let ml = store.get("echo \"line1\nline2\"").expect("multiline entry");
         assert_eq!(ml.exit_code, 2);
-
-        pane1.compact_to_file(&path, 1000).expect("compact");
-        let reloaded = HistoryStore::load_or_init(&path);
-        assert_eq!(reloaded.len(), 1);
-        assert_eq!(
-            reloaded.get("echo \"line1\nline2\"").map(|e| e.exit_code),
-            Some(2)
-        );
+        assert_eq!(ml.timestamp, 1015);
     }
 
     #[test]
     fn imports_bash_history_and_retroactively_expands_and_merges_aliases() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("history.tsv");
-
         let mut cfg = LumosConfig::default();
         cfg.abbreviations.insert("J".into(), "| jq".into());
         let aliases = HashMap::from([
@@ -891,18 +523,12 @@ k get nodes J
         assert_eq!(merged.raw_cmd.as_deref(), Some("kp -n prod"));
         assert!(store.get("kubectl get nodes | jq").is_some());
 
-        store
-            .record(Some(&path), "gs", None, "/repo/x", 200, 0, 1000)
-            .expect("record gs");
-        store
-            .record(Some(&path), "git status", None, "/repo/y", 250, 0, 1000)
-            .expect("record git status");
+        store.record_in_memory("gs", None, "/repo/x", 200, 0);
+        store.record_in_memory("git status", None, "/repo/y", 250, 0);
 
         let mut aliases2 = aliases;
         aliases2.insert("gs".to_string(), "git status".to_string());
-        let expanded_count = store
-            .expand_all(Some(&path), &aliases2, &cfg)
-            .expect("expand_all");
+        let expanded_count = store.expand_all(&aliases2, &cfg);
         assert_eq!(expanded_count, 1);
         assert!(store.get("gs").is_none());
         let gs = store.get("git status").expect("merged git status");
@@ -923,10 +549,8 @@ k get nodes J
         )]);
 
         let mut store = HistoryStore::new();
-        store
-            .record(None, "auth", None, "/tmp", 100, 0, 1000)
-            .expect("record");
-        let expanded = store.expand_all(None, &aliases, &cfg).expect("expand_all");
+        store.record_in_memory("auth", None, "/tmp", 100, 0);
+        let expanded = store.expand_all(&aliases, &cfg);
         assert_eq!(expanded, 0);
         assert!(store.get("auth").is_some());
     }

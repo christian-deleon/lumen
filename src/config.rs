@@ -58,7 +58,7 @@ impl Default for HistoryConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_entries: 25_000,
+            max_entries: 100_000,
             scrub_secrets: true,
             drop_not_found: true,
             expand_historical: true,
