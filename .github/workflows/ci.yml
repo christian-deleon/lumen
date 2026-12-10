@@ -71,7 +71,7 @@ jobs:
             fi
           }
 
-          rust="$(match '^(src/|tests/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.config/nextest\.toml$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
+          rust="$(match '^(src/|tests/|build\.rs$|\.cargo/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|rustfmt\.toml$|\.config/nextest\.toml$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
           audit="$(match '^(Cargo\.toml$|Cargo\.lock$|\.github/workflows/ci\.yml$)')"
           shell="$(match '^(install\.sh$|share/lumos\.bash$|\.github/workflows/ci\.yml$)')"
           docs="$(match '(\.md$|\.ya?ml$)')"
@@ -125,6 +125,47 @@ jobs:
         run: cargo nextest run --all-features --locked
       - name: Run doctests
         run: cargo test --doc --locked
+      - name: Set up Zig for Linux glibc 2.28 check
+        if: runner.os == 'Linux'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - name: Install cargo-zigbuild
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2
+        with:
+          tool: cargo-zigbuild
+      - name: Verify Linux glibc 2.28 ceiling and hidden sqlite3 symbols
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28
+          so="target/x86_64-unknown-linux-gnu/release/liblumos.so"
+          if readelf -d "$so" | grep -qE 'libreadline|libsqlite3'; then
+            echo "ERROR: $so must not dynamically link libreadline or libsqlite3" >&2
+            exit 1
+          fi
+          if nm -D --defined-only "$so" | grep -q 'sqlite3_'; then
+            echo "ERROR: $so must not export sqlite3_* symbols globally" >&2
+            exit 1
+          fi
+          bad="$( (objdump -T "$so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true) | sort -uV | awk -F'[._]' '$2 > 2 || ($2 == 2 && $3 > 28)')"
+          if [[ -n "$bad" ]]; then
+            echo "ERROR: $so requires glibc > 2.28:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+      - name: Verify macOS hidden sqlite3 symbols and zero dynamic readline/sqlite link
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          so="target/debug/liblumos.dylib"
+          if otool -L "$so" | grep -qE 'libreadline|libsqlite3'; then
+            echo "ERROR: $so must not dynamically link libreadline or libsqlite3" >&2
+            exit 1
+          fi
+          if nm -gU "$so" | grep -q 'sqlite3_'; then
+            echo "ERROR: $so must not export sqlite3_* symbols globally" >&2
+            exit 1
+          fi
 
   security:
     name: Security & Shell Lint

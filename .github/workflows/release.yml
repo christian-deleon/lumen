@@ -60,12 +60,16 @@ jobs:
           tool: cargo-zigbuild
       - name: Build release shared library (glibc 2.28 floor)
         run: cargo zigbuild --release --locked --target ${{ matrix.zig_target }}
-      - name: Verify glibc symbol ceiling (<= 2.28) and zero libreadline link
+      - name: Verify glibc symbol ceiling (<= 2.28), hidden sqlite3 symbols, and zero readline/sqlite link
         run: |
           set -euo pipefail
           so="target/${{ matrix.target }}/release/liblumos.so"
-          if readelf -d "$so" | grep -q 'libreadline'; then
-            echo "ERROR: $so must not link libreadline" >&2
+          if readelf -d "$so" | grep -qE 'libreadline|libsqlite3'; then
+            echo "ERROR: $so must not dynamically link libreadline or libsqlite3" >&2
+            exit 1
+          fi
+          if nm -D --defined-only "$so" | grep -q 'sqlite3_'; then
+            echo "ERROR: $so must not export sqlite3_* symbols globally" >&2
             exit 1
           fi
           bad="$( (objdump -T "$so" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true) | sort -uV | awk -F'[._]' '$2 > 2 || ($2 == 2 && $3 > 28)')"
@@ -114,8 +118,17 @@ jobs:
             arch="${pair%%:*}"
             target="${pair#*:}"
             cargo build --release --locked --target "$target"
+            dylib="target/${target}/release/liblumos.dylib"
+            if otool -L "$dylib" | grep -qE 'libreadline|libsqlite3'; then
+              echo "ERROR: $dylib must not dynamically link libreadline or libsqlite3" >&2
+              exit 1
+            fi
+            if nm -gU "$dylib" | grep -q 'sqlite3_'; then
+              echo "ERROR: $dylib must not export sqlite3_* symbols globally" >&2
+              exit 1
+            fi
             staging="$(mktemp -d)"
-            cp "target/${target}/release/liblumos.dylib" "$staging/lumos.so"
+            cp "$dylib" "$staging/lumos.so"
             cp share/lumos.bash "$staging/lumos.bash"
             cp LICENSE "$staging/LICENSE"
             chmod 755 "$staging/lumos.so"
