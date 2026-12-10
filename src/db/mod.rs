@@ -27,12 +27,15 @@ use crate::stats::{
     MAX_COMMANDS, MAX_DIR_LINES, MAX_LINES, MAX_SUBCOMMANDS, StatEntry, StatsStore,
     extract_cmd_and_subs,
 };
+use crate::suggest::{TransitionSample, TransitionSamples};
 
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 const BUSY_TIMEOUT_MS: u64 = 250;
 const MAX_SCOPES_PER_ENTRY: usize = 8;
 const PRUNE_BATCH_SLACK: usize = 250;
 const FRECENCY_PRUNE_INTERVAL: usize = 200;
+const LOCAL_TRANSITION_LIMIT: i64 = 2_000;
+const GLOBAL_TRANSITION_LIMIT: i64 = 4_000;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -760,6 +763,168 @@ impl StateDb {
             directory,
         })
     }
+
+    /// Load recent local (current git repo or cwd) and global human session command transitions
+    /// in a single WAL read snapshot for prompt-boundary next-command prediction.
+    pub fn load_transition_samples(
+        &mut self,
+        cwd: &str,
+        git_root: Option<&str>,
+    ) -> Result<TransitionSamples, DbError> {
+        let tx = self.conn.transaction()?;
+        let local = if let Some(root) = git_root.filter(|s| !s.is_empty()) {
+            query_local_transitions(
+                &tx,
+                "WITH recent_local AS (
+                     SELECT id, session_id, timestamp, cwd, git_root, expanded_cmd
+                     FROM history_events
+                     WHERE git_root = ?1
+                       AND session_id != ''
+                       AND actor = 'human'
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT ?2
+                 )
+                 SELECT
+                     p.expanded_cmd,
+                     p.exit_code,
+                     p.timestamp,
+                     p.duration_ms,
+                     n.expanded_cmd,
+                     n.timestamp,
+                     n.cwd,
+                     n.git_root
+                 FROM recent_local n
+                 JOIN history_events p
+                   ON p.id = (
+                       SELECT MAX(prev.id)
+                       FROM history_events prev
+                       WHERE prev.session_id = n.session_id
+                         AND prev.id < n.id
+                   )
+                 WHERE p.actor = 'human'",
+                root,
+                LOCAL_TRANSITION_LIMIT,
+            )?
+        } else if !cwd.is_empty() {
+            query_local_transitions(
+                &tx,
+                "WITH recent_local AS (
+                     SELECT id, session_id, timestamp, cwd, git_root, expanded_cmd
+                     FROM history_events
+                     WHERE cwd = ?1
+                       AND session_id != ''
+                       AND actor = 'human'
+                     ORDER BY timestamp DESC, id DESC
+                     LIMIT ?2
+                 )
+                 SELECT
+                     p.expanded_cmd,
+                     p.exit_code,
+                     p.timestamp,
+                     p.duration_ms,
+                     n.expanded_cmd,
+                     n.timestamp,
+                     n.cwd,
+                     n.git_root
+                 FROM recent_local n
+                 JOIN history_events p
+                   ON p.id = (
+                       SELECT MAX(prev.id)
+                       FROM history_events prev
+                       WHERE prev.session_id = n.session_id
+                         AND prev.id < n.id
+                   )
+                 WHERE p.actor = 'human'",
+                cwd,
+                LOCAL_TRANSITION_LIMIT,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let global = query_global_transitions(&tx, GLOBAL_TRANSITION_LIMIT)?;
+        tx.commit()?;
+        Ok(TransitionSamples { local, global })
+    }
+}
+
+fn map_transition_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TransitionSample> {
+    let prev_ts: i64 = row.get(2)?;
+    let prev_dur: Option<i64> = row.get(3)?;
+    let next_ts: i64 = row.get(5)?;
+    Ok(TransitionSample {
+        prev_cmd: row.get(0)?,
+        prev_exit_code: row.get(1)?,
+        prev_timestamp: u64::try_from(prev_ts).unwrap_or(0),
+        prev_duration_ms: prev_dur.map(|d| u64::try_from(d).unwrap_or(0)),
+        next_cmd: row.get(4)?,
+        next_timestamp: u64::try_from(next_ts).unwrap_or(0),
+        next_cwd: row.get(6)?,
+        next_git_root: row.get(7)?,
+    })
+}
+
+fn query_local_transitions(
+    conn: &Connection,
+    sql: &str,
+    scope_val: &str,
+    limit: i64,
+) -> Result<Vec<TransitionSample>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![scope_val, limit], map_transition_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn query_global_transitions(
+    conn: &Connection,
+    limit: i64,
+) -> Result<Vec<TransitionSample>, DbError> {
+    let mut stmt = conn.prepare(
+        "WITH recent_global AS (
+             SELECT id, session_id, actor, timestamp, duration_ms, exit_code, cwd, git_root, expanded_cmd
+             FROM history_events
+             WHERE session_id != ''
+             ORDER BY timestamp DESC, id DESC
+             LIMIT ?1
+         ),
+         paired AS (
+             SELECT
+                 LAG(expanded_cmd) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_cmd,
+                 LAG(exit_code) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_exit_code,
+                 LAG(timestamp) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_timestamp,
+                 LAG(duration_ms) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_duration_ms,
+                 LAG(actor) OVER (PARTITION BY session_id ORDER BY id ASC) AS prev_actor,
+                 actor AS next_actor,
+                 expanded_cmd AS next_cmd,
+                 timestamp AS next_timestamp,
+                 cwd AS next_cwd,
+                 git_root AS next_git_root
+             FROM recent_global
+         )
+         SELECT
+             prev_cmd,
+             prev_exit_code,
+             prev_timestamp,
+             prev_duration_ms,
+             next_cmd,
+             next_timestamp,
+             next_cwd,
+             next_git_root
+         FROM paired
+         WHERE prev_cmd IS NOT NULL
+           AND prev_actor = 'human'
+           AND next_actor = 'human'",
+    )?;
+    let rows = stmt.query_map([limit], map_transition_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 fn query_scoped_stats(
@@ -1676,8 +1841,8 @@ mod tests {
             .expect("seed v1");
         }
 
-        let db = StateDb::open(&db_path).expect("upgrade to v2");
-        assert_eq!(db.schema_version().expect("schema_version"), 2);
+        let db = StateDb::open(&db_path).expect("upgrade to latest");
+        assert_eq!(db.schema_version().expect("schema_version"), SCHEMA_VERSION);
         let has_host_idx: i64 = db
             .conn
             .query_row(
@@ -1687,6 +1852,15 @@ mod tests {
             )
             .expect("query sqlite_master");
         assert_eq!(has_host_idx, 1);
+        let has_seq_idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_history_events_session_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query sqlite_master");
+        assert_eq!(has_seq_idx, 1);
     }
 
     #[test]
@@ -1903,6 +2077,178 @@ mod tests {
                 count: 1,
                 last_seen: 1200
             })
+        );
+    }
+
+    #[test]
+    fn migrates_v2_database_to_v3_and_creates_session_seq_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lumos.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE history_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp INTEGER NOT NULL,
+                    duration_ms INTEGER,
+                    exit_code INTEGER,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    git_root TEXT,
+                    host TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT 'human',
+                    agent TEXT,
+                    raw_cmd TEXT,
+                    expanded_cmd TEXT NOT NULL
+                );
+                CREATE INDEX idx_history_events_host ON history_events(host, timestamp DESC);
+                PRAGMA user_version = 2;",
+            )
+            .expect("seed v2");
+        }
+
+        let db = StateDb::open(&db_path).expect("upgrade to v3");
+        assert_eq!(db.schema_version().expect("schema_version"), 3);
+        let has_seq_idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_history_events_session_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query sqlite_master");
+        assert_eq!(has_seq_idx, 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_transition_samples_for_interleaved_sessions_cd_and_delete() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        let records = [
+            // Legacy imported rows with empty session_id must never pair.
+            (
+                "",
+                "human",
+                900,
+                "/repos/app",
+                Some("/repos/app"),
+                "legacy_a",
+            ),
+            (
+                "",
+                "human",
+                905,
+                "/repos/app",
+                Some("/repos/app"),
+                "legacy_b",
+            ),
+            // Session 1: cd from /tmp into /repos/app, then git status in /repos/app.
+            ("s1", "human", 1000, "/tmp", None, "cd /repos/app"),
+            // Interleaved pane (Session 2) runs something else in between.
+            (
+                "s2",
+                "human",
+                1005,
+                "/repos/other",
+                Some("/repos/other"),
+                "cargo check",
+            ),
+            (
+                "s1",
+                "human",
+                1010,
+                "/repos/app",
+                Some("/repos/app"),
+                "git status",
+            ),
+            (
+                "s2",
+                "human",
+                1015,
+                "/repos/other",
+                Some("/repos/other"),
+                "cargo test",
+            ),
+            // Agent command in s1 should not be paired with human commands.
+            (
+                "s1",
+                "agent",
+                1020,
+                "/repos/app",
+                Some("/repos/app"),
+                "git diff",
+            ),
+            (
+                "s1",
+                "human",
+                1025,
+                "/repos/app",
+                Some("/repos/app"),
+                "git log",
+            ),
+        ];
+
+        for (sess, actor, ts, cwd, git_root, cmd) in records {
+            let scope = git_root.unwrap_or(cwd);
+            db.record_execution(
+                &ExecutionRecord {
+                    timestamp: ts,
+                    duration_ms: Some(15),
+                    exit_code: Some(0),
+                    cwd,
+                    git_root,
+                    scope,
+                    host: "h",
+                    session_id: sess,
+                    actor,
+                    agent: (actor == "agent").then_some("bot"),
+                    raw_cmd: Some(cmd),
+                    expanded_cmd: cmd,
+                },
+                true,
+                false,
+                100_000,
+            )
+            .expect("record");
+        }
+
+        let samples = db
+            .load_transition_samples("/repos/app", Some("/repos/app"))
+            .expect("load transitions");
+
+        // Local for /repos/app must contain `cd /repos/app -> git status` (scoped by next's git_root),
+        // and must NOT contain legacy empty-session pairs, s2 pairs, or agent-broken `git diff -> git log`.
+        assert_eq!(samples.local.len(), 1);
+        assert_eq!(samples.local[0].prev_cmd, "cd /repos/app");
+        assert_eq!(samples.local[0].next_cmd, "git status");
+        assert_eq!(
+            samples.local[0].next_git_root.as_deref(),
+            Some("/repos/app")
+        );
+
+        // Global must contain both s1's `cd /repos/app -> git status` and s2's `cargo check -> cargo test`.
+        let global_pairs: Vec<(&str, &str)> = samples
+            .global
+            .iter()
+            .map(|s| (s.prev_cmd.as_str(), s.next_cmd.as_str()))
+            .collect();
+        assert!(global_pairs.contains(&("cd /repos/app", "git status")));
+        assert!(global_pairs.contains(&("cargo check", "cargo test")));
+        assert!(!global_pairs.iter().any(|(p, _)| *p == "legacy_a"));
+        assert!(!global_pairs.iter().any(|(p, _)| *p == "git diff"));
+
+        // Deleting `git status` immediately removes it from transition samples.
+        assert!(db.delete_command("git status").expect("delete"));
+        let after_delete = db
+            .load_transition_samples("/repos/app", Some("/repos/app"))
+            .expect("load after delete");
+        assert_eq!(after_delete.local, Vec::new());
+        assert!(
+            !after_delete
+                .global
+                .iter()
+                .any(|s| s.next_cmd == "git status")
         );
     }
 }

@@ -187,6 +187,7 @@ pub(super) struct RuntimeState {
     pub(super) local_subcmds_at: Option<Instant>,
     pub(super) repo_cache: Option<(PathBuf, Instant, Option<String>, String)>,
     pub(super) scoped_suggest: ScopedSuggestCache,
+    pub(super) empty_prompt_prediction: Option<String>,
 }
 
 impl RuntimeState {

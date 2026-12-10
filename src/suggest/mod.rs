@@ -2,6 +2,7 @@
 //! inline fuzzy replacements, and prefix-filtered Up/Down history navigation.
 
 mod fuzzy_suggest;
+mod predict;
 mod prefix_search;
 mod tiers;
 
@@ -12,6 +13,7 @@ use crate::stats::{StatEntry, StatsStore};
 use crate::tree::TreeIndex;
 
 pub use fuzzy_suggest::{FuzzySuggestContext, suggest_fuzzy};
+pub use predict::{PredictContext, TransitionSample, TransitionSamples, predict_next_command};
 pub use prefix_search::PrefixSearch;
 use tiers::{
     CursorRole, active_segment, classify_position, match_command, match_history_frecency,

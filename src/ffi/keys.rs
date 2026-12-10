@@ -75,7 +75,11 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
     let Some((line, point)) = sym.current_buffer() else {
         return false;
     };
-    if line.is_empty() || point != line.len() || !current_effective_config().features.suggest {
+    let cfg = current_effective_config();
+    if point != line.len() || !cfg.features.suggest {
+        return false;
+    }
+    if line.is_empty() && !cfg.features.predict_next {
         return false;
     }
     let (ghost_suffix, fuzzy_replacement) = {
@@ -98,6 +102,7 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
             st.prefix_search.reset();
             (Some(chunk), None)
         } else if !word_only
+            && !line.is_empty()
             && st.fuzzy_query == line
             && let Some(cand) = st.fuzzy_matches.get(st.fuzzy_index).cloned()
         {
@@ -296,6 +301,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         if !is_attached() || !sym.is_primary_prompt() {
             if let Some(mut st) = try_lock_state() {
                 st.clear_suggestions();
+                st.empty_prompt_prediction = None;
             }
             return (sym.rl_newline)(count, key);
         }
@@ -310,6 +316,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
         let prev_expanded_prefix = {
             let mut st = lock_state();
             st.clear_suggestions();
+            st.empty_prompt_prediction = None;
             st.synced_this_prompt = false;
             st.last_expanded_prefix.take()
         };

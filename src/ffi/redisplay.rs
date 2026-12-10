@@ -14,7 +14,10 @@ use crate::render::{
     FrameParams, compose_frame, has_terminal_control_chars, prompt_last_line_cols,
 };
 use crate::stats::now_epoch;
-use crate::suggest::{FuzzySuggestContext, SuggestContext, suggest_fuzzy, suggest_ghost};
+use crate::suggest::{
+    FuzzySuggestContext, PredictContext, SuggestContext, predict_next_command, suggest_fuzzy,
+    suggest_ghost,
+};
 
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
@@ -160,15 +163,26 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     if in_sighandler {
         st.synced_this_prompt = false;
     } else if !st.suppress_ghost {
+        let mut finalized_cmd = None;
         if st.pending_execution.is_some() {
             let cfg = refresh_effective_config(&mut st);
-            finalize_previous_command(sym, &mut st, &cfg);
+            finalized_cmd = finalize_previous_command(sym, &mut st, &cfg);
         }
         if !st.synced_this_prompt {
             let db_changed = sync_hot_cache_from_db(&mut st);
             let cfg = effective_config(&st);
             sync_scoped_suggest_cache(&mut st, &cfg, cwd.as_deref(), db_changed);
             st.synced_this_prompt = true;
+        }
+        if let Some((prev_cmd, prev_exit_code)) = finalized_cmd {
+            let cfg = effective_config(&st);
+            update_empty_prompt_prediction(
+                &mut st,
+                &cfg,
+                &prev_cmd,
+                prev_exit_code,
+                cwd.as_deref(),
+            );
         }
     }
     if !st.suppress_ghost && has_pending_input(sym) {
@@ -247,13 +261,15 @@ unsafe fn paint_overlay(sym: &Symbols, outstream: *mut libc::FILE, line: &str, c
     }
 }
 
-fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosConfig) {
+fn finalize_previous_command(
+    sym: &Symbols,
+    st: &mut RuntimeState,
+    cfg: &LumosConfig,
+) -> Option<(String, i32)> {
     if st.suppress_ghost {
-        return;
+        return None;
     }
-    let Some(pending) = st.pending_execution.take() else {
-        return;
-    };
+    let pending = st.pending_execution.take()?;
     let duration_ms = u64::try_from(pending.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Pick up any `alias`/`unalias` defined by the just-finished command without polling every keystroke.
     refresh_aliases_map(sym, st);
@@ -262,13 +278,16 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosCo
         st.history.delete_in_memory(&pending.expanded_cmd);
         st.remove_session_command(&pending.expanded_cmd);
         st.scoped_suggest.remove(&pending.expanded_cmd);
+        st.empty_prompt_prediction = None;
         st.invalidate_history_cache();
         st.stats.remove_line(&pending.expanded_cmd);
         if let Some(ref mut db) = st.db {
             let _ = db.delete_command(&pending.expanded_cmd);
         }
         sym.remove_from_bash_history_list(&pending.expanded_cmd);
-    } else if cfg.history.enabled {
+        return None;
+    }
+    if cfg.history.enabled {
         st.history
             .update_exit_code_in_memory(&pending.expanded_cmd, pending.timestamp, exit_code);
         if let Some(ref mut db) = st.db {
@@ -281,8 +300,44 @@ fn finalize_previous_command(sym: &Symbols, st: &mut RuntimeState, cfg: &LumosCo
             );
         }
     }
+    Some((pending.expanded_cmd, exit_code))
 }
 
+fn update_empty_prompt_prediction(
+    st: &mut RuntimeState,
+    cfg: &LumosConfig,
+    prev_cmd: &str,
+    prev_exit_code: i32,
+    cwd: Option<&std::path::Path>,
+) {
+    if !cfg.features.suggest || !cfg.features.predict_next || !cfg.history.enabled {
+        st.empty_prompt_prediction = None;
+        return;
+    }
+    let cwd_owned = cwd.map(|d| d.to_string_lossy().into_owned());
+    let cwd_str = cwd_owned.as_deref().unwrap_or("");
+    let git_root = st.scoped_suggest.git_root.clone();
+    let Some(db) = st.db.as_mut() else {
+        st.empty_prompt_prediction = None;
+        return;
+    };
+    let samples = db
+        .load_transition_samples(cwd_str, git_root.as_deref())
+        .unwrap_or_default();
+    let scope_stats = st.scoped_suggest.as_scope_stats();
+    st.empty_prompt_prediction = predict_next_command(&PredictContext {
+        prev_cmd,
+        prev_exit_code,
+        cwd: cwd_owned.as_deref(),
+        git_root: git_root.as_deref(),
+        now: now_epoch(),
+        samples: &samples,
+        scope_stats: Some(scope_stats),
+    })
+    .filter(|g| !g.is_empty() && !has_terminal_control_chars(g));
+}
+
+#[allow(clippy::too_many_lines)]
 fn compute_display_ghost(
     sym: &Symbols,
     st: &mut RuntimeState,
@@ -332,6 +387,15 @@ fn compute_display_ghost(
             scope_stats: Some(st.scoped_suggest.as_scope_stats()),
         })
         .filter(|g| !has_terminal_control_chars(g))
+    } else if line.is_empty()
+        && cursor_byte == 0
+        && want_ghost
+        && cfg.features.predict_next
+        && !st.prefix_search.is_showing(line)
+    {
+        st.empty_prompt_prediction
+            .clone()
+            .filter(|g| !g.is_empty() && !has_terminal_control_chars(g))
     } else {
         None
     };

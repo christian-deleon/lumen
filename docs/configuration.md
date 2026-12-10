@@ -23,6 +23,7 @@ theme = "auto"
 [features]
 highlight = true
 suggest = true
+predict_next = true
 fuzzy_suggest = true
 frecency = true
 tab_picker = true          # also accepts legacy alias `fzf_tab`
@@ -118,6 +119,7 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `NO_COLOR`                          | Standard no-color flag (disables syntax/tip colors when non-empty) |
 | `LUMOS_HIGHLIGHT`                   | `features.highlight`                                               |
 | `LUMOS_GHOST`                       | `features.suggest`                                                 |
+| `LUMOS_PREDICT_NEXT`                | `features.predict_next`                                            |
 | `LUMOS_FUZZY_SUGGEST`               | `features.fuzzy_suggest`                                           |
 | `LUMOS_FRECENCY`                    | `features.frecency`                                                |
 | `LUMOS_TAB_PICKER`                  | `features.tab_picker` (`LUMOS_FZF_TAB` also supported)             |

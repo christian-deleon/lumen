@@ -85,6 +85,7 @@ pub(super) fn unload_lumos() {
     restore_readline_keys(sym);
     let mut st = lock_state();
     st.clear_suggestions();
+    st.empty_prompt_prediction = None;
     st.attached = false;
 }
 
@@ -364,12 +365,13 @@ fn cmd_status() -> c_int {
     };
     let sym_ok = symbols().is_some();
     println!(
-        "lumos {} (symbols={}, attached={}, config={}, ghost={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
+        "lumos {} (symbols={}, attached={}, config={}, ghost={}, predict_next={}, fuzzy={}, history_picker={}, history={}, frecency={}, stats={}, highlight={}, tab_picker={}, subcommand_tree={}, alias_tip={}, alias_expand={}, alias_preview={}, dot_expand={}, abbrs={})",
         env!("CARGO_PKG_VERSION"),
         sym_ok,
         attached,
         cfg_path,
         cfg.features.suggest,
+        cfg.features.predict_next,
         cfg.features.fuzzy_suggest,
         cfg.features.history_picker,
         history_count,

@@ -360,6 +360,7 @@ fn base_color_code(name: &str, bright: bool) -> Option<&'static str> {
 pub struct FeaturesConfig {
     pub highlight: bool,
     pub suggest: bool,
+    pub predict_next: bool,
     pub fuzzy_suggest: bool,
     pub frecency: bool,
     #[serde(alias = "fzf_tab")]
@@ -377,6 +378,7 @@ impl Default for FeaturesConfig {
         Self {
             highlight: true,
             suggest: true,
+            predict_next: true,
             fuzzy_suggest: true,
             frecency: true,
             tab_picker: true,
@@ -690,6 +692,7 @@ where
 
     apply("LUMOS_HIGHLIGHT", &mut cfg.features.highlight);
     apply("LUMOS_GHOST", &mut cfg.features.suggest);
+    apply("LUMOS_PREDICT_NEXT", &mut cfg.features.predict_next);
     apply("LUMOS_FUZZY_SUGGEST", &mut cfg.features.fuzzy_suggest);
     apply("LUMOS_FRECENCY", &mut cfg.features.frecency);
     apply("LUMOS_FZF_TAB", &mut cfg.features.tab_picker);
@@ -953,6 +956,22 @@ bright_magenta = "#bb9af7"
         apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
         assert!(cfg.history.dedup_bash_histfile);
         assert!(cfg.features.auto_probe);
+    }
+
+    #[test]
+    fn predict_next_defaults_true_and_honors_toml_and_env_override() {
+        assert!(LumosConfig::default().features.predict_next);
+
+        let mut cfg = parse_config("[features]\npredict_next = false\n");
+        assert!(!cfg.features.predict_next);
+
+        let env_on: HashMap<&str, &str> = HashMap::from([("LUMOS_PREDICT_NEXT", "1")]);
+        apply_env_overrides(&mut cfg, |k| env_on.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.features.predict_next);
+
+        let env_off: HashMap<&str, &str> = HashMap::from([("LUMOS_PREDICT_NEXT", "0")]);
+        apply_env_overrides(&mut cfg, |k| env_off.get(k).map(|v| (*v).to_string()));
+        assert!(!cfg.features.predict_next);
     }
 
     #[test]

@@ -1582,3 +1582,153 @@ fn ghost_suggestions_rank_by_git_repo_then_directory_then_global() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn empty_prompt_predicts_next_command_accepts_full_and_word_and_dismisses_on_empty_enter() {
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+
+    let rc = tmp.path().join("bashrc");
+    fs::write(
+        &rc,
+        format!(
+            "export LUMOS_STATE_DIR='{}'\n\
+             export HISTFILE='{}'\n\
+             export PS1='PREDICT> '\n\
+             enable -f '{}' lumos\n\
+             lumos init\n\
+             lumos status\n",
+            state_dir.display(),
+            tmp.path().join("bash_history").display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, &repo);
+    let mut t = String::new();
+    expect_out(&mut master, &mut t, "predict_next=true");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    // 1. Fresh startup prompt has no prediction: Right Arrow + Enter must not run anything.
+    t.clear();
+    master
+        .write_all(b"\x1b[C\r")
+        .expect("right + enter on fresh prompt");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    // 2. Teach `echo pred_step_one -> echo pred_step_two` twice in this session.
+    for _ in 0..2 {
+        t.clear();
+        master
+            .write_all(b"echo pred_step_one\r")
+            .expect("run step one");
+        expect_out(&mut master, &mut t, "pred_step_one\r\n");
+        expect_out(&mut master, &mut t, "PREDICT> ");
+
+        t.clear();
+        master
+            .write_all(b"echo pred_step_two\r")
+            .expect("run step two");
+        expect_out(&mut master, &mut t, "pred_step_two\r\n");
+        expect_out(&mut master, &mut t, "PREDICT> ");
+    }
+
+    // 3. Running `echo pred_step_one` a third time should show `echo pred_step_two` on empty prompt.
+    t.clear();
+    master
+        .write_all(b"echo pred_step_one\r")
+        .expect("run step one 3rd time");
+    expect_out(&mut master, &mut t, "pred_step_one\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    expect_out(&mut master, &mut t, "echo pred_step_two");
+
+    // 4. Right Arrow on empty prompt accepts the full predicted command and Enter executes it.
+    t.clear();
+    master
+        .write_all(b"\x1b[C\r")
+        .expect("accept full prediction");
+    expect_out(&mut master, &mut t, "pred_step_two\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    // 5. Alt+Right on empty prompt accepts only the first word (`echo`), letting the user type the rest.
+    t.clear();
+    master
+        .write_all(b"echo pred_step_one\r")
+        .expect("run step one for word accept");
+    expect_out(&mut master, &mut t, "pred_step_one\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    expect_out(&mut master, &mut t, "echo pred_step_two");
+
+    t.clear();
+    master
+        .write_all(b"\x1b[1;3C custom_word_tail\r")
+        .expect("alt+right accept word + custom tail");
+    expect_out(&mut master, &mut t, "custom_word_tail\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    // 6. Empty Enter dismisses the visible prediction without executing it, and keeps next prompt blank.
+    t.clear();
+    master
+        .write_all(b"echo pred_step_one\r")
+        .expect("run step one for dismiss");
+    expect_out(&mut master, &mut t, "pred_step_one\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    expect_out(&mut master, &mut t, "echo pred_step_two");
+
+    t.clear();
+    master.write_all(b"\r").expect("empty enter to dismiss");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    assert!(
+        !t.contains("pred_step_two\r\n"),
+        "empty Enter must not execute the ghost prediction; got: {t:?}"
+    );
+
+    // After dismissal, pressing Right Arrow + Enter must still not execute `echo pred_step_two`.
+    t.clear();
+    master
+        .write_all(b"\x1b[C\r")
+        .expect("right + enter after dismiss");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    assert!(
+        !t.contains("pred_step_two"),
+        "prediction must stay dismissed after empty Enter; got: {t:?}"
+    );
+
+    // 7. Disabling via LUMOS_PREDICT_NEXT=0 suppresses empty-prompt prediction.
+    t.clear();
+    master
+        .write_all(b"export LUMOS_PREDICT_NEXT=0\r")
+        .expect("disable predict_next");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    t.clear();
+    master
+        .write_all(b"echo pred_step_one\r")
+        .expect("run step one with predict_next disabled");
+    expect_out(&mut master, &mut t, "pred_step_one\r\n");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+
+    t.clear();
+    master
+        .write_all(b"\x1b[C\r")
+        .expect("right + enter while disabled");
+    expect_out(&mut master, &mut t, "PREDICT> ");
+    assert!(
+        !t.contains("pred_step_two"),
+        "LUMOS_PREDICT_NEXT=0 must suppress empty-prompt prediction; got: {t:?}"
+    );
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
