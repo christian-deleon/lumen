@@ -327,12 +327,13 @@ pub fn resolve_git_root(cwd: &Path) -> Option<String> {
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
         if let Ok(meta) = fs::metadata(&dot_git) {
-            if meta.is_file()
-                && let Some(common_root) = resolve_worktree_common_root(dir, &dot_git)
-            {
-                return Some(common_root.to_string_lossy().into_owned());
-            }
-            return Some(dir.to_string_lossy().into_owned());
+            let root = if meta.is_file() {
+                resolve_worktree_common_root(dir, &dot_git).unwrap_or_else(|| dir.to_path_buf())
+            } else {
+                dir.to_path_buf()
+            };
+            let canonical = fs::canonicalize(&root).unwrap_or(root);
+            return Some(canonical.to_string_lossy().into_owned());
         }
         cur = dir.parent();
     }
@@ -621,12 +622,13 @@ mod tests {
         let nested = repo.join("src").join("sub");
         fs::create_dir_all(&nested).expect("mkdir");
         fs::create_dir(repo.join(".git")).expect("mkdir .git");
+        let canonical_repo = fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
 
         assert_eq!(
             resolve_git_root(&nested).as_deref(),
-            Some(repo.to_string_lossy().as_ref())
+            Some(canonical_repo.to_string_lossy().as_ref())
         );
-        assert_eq!(resolve_scope(&nested), repo.to_string_lossy());
+        assert_eq!(resolve_scope(&nested), canonical_repo.to_string_lossy());
         assert_eq!(scope_label(&resolve_scope(&nested)), "myrepo");
 
         let plain = dir.path().join("plain");
@@ -638,9 +640,10 @@ mod tests {
     #[test]
     fn resolve_git_root_unifies_linked_worktrees_and_preserves_submodules() {
         let dir = tempdir().expect("tempdir");
+        let base = fs::canonicalize(dir.path()).unwrap_or_else(|_| dir.path().to_path_buf());
 
         // 1. Standard repo with two sibling linked worktrees (codename folders).
-        let main_repo = dir.path().join("myrepo");
+        let main_repo = base.join("myrepo");
         let git_dir = main_repo.join(".git");
         let wt1_gitdir = git_dir.join("worktrees").join("wt-alpha");
         let wt2_gitdir = git_dir.join("worktrees").join("wt-beta");
@@ -680,7 +683,7 @@ mod tests {
         assert_eq!(scope_label(&expected_repo), "myrepo");
 
         // 2. Bare repo (`.bare` layout) with a linked worktree.
-        let bare_root = dir.path().join("project");
+        let bare_root = base.join("project");
         let bare_wt_gitdir = bare_root.join(".bare").join("worktrees").join("bright-fox");
         let bare_wt = bare_root.join("bright-fox");
         fs::create_dir_all(&bare_wt_gitdir).expect("mkdir bare wt gitdir");
@@ -696,7 +699,30 @@ mod tests {
             Some(bare_root.to_string_lossy().as_ref())
         );
 
-        // 3. Git submodule (`.git` file without `commondir`) stays scoped to the submodule root.
+        // 3. Linked worktree whose `.git` file points through a symlinked parent (like `/var` -> `/private/var` on macOS).
+        #[cfg(unix)]
+        {
+            let link_root = base.join("symlink_root");
+            std::os::unix::fs::symlink(&base, &link_root).expect("symlink root");
+            let wt_sym_gitdir = git_dir.join("worktrees").join("wt-sym");
+            let wt_sym = base.join("wt-sym");
+            fs::create_dir_all(&wt_sym_gitdir).expect("mkdir wt-sym gitdir");
+            fs::create_dir_all(&wt_sym).expect("mkdir wt-sym");
+            fs::write(wt_sym_gitdir.join("commondir"), "../..\n").expect("write wt-sym commondir");
+            let symlinked_gitdir = link_root
+                .join("myrepo")
+                .join(".git")
+                .join("worktrees")
+                .join("wt-sym");
+            fs::write(
+                wt_sym.join(".git"),
+                format!("gitdir: {}\n", symlinked_gitdir.display()),
+            )
+            .expect("write wt-sym .git");
+            assert_eq!(resolve_git_root(&wt_sym), resolve_git_root(&main_repo));
+        }
+
+        // 4. Git submodule (`.git` file without `commondir`) stays scoped to the submodule root.
         let submod_gitdir = git_dir.join("modules").join("vendor");
         let submod = main_repo.join("vendor");
         fs::create_dir_all(&submod_gitdir).expect("mkdir submod gitdir");
