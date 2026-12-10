@@ -2,6 +2,23 @@
 
 All notable changes to Lumos are documented in this file.
 
+## [0.5.0] - 2026-12-10
+
+### Added
+
+- **Bundled SQLite state store (`lumos.db`)**: replaced `history.tsv` and `stats.tsv` with a `0600` WAL-mode SQLite database (`~/.local/state/lumos/lumos.db`) recording per-execution metadata (`timestamp`, `duration_ms`, `exit_code`, `cwd`, `git_root`, `host`, `session_id`, and expanded command), automatically migrating existing TSV and `.bash_history` data once without modifying legacy files, and syncing across open shells at prompt boundaries.
+- **`Ctrl+R` scope cycling (`Ctrl+D`) and session-first `Up` history**: cycle `Ctrl+R` search across `Global`, `Session`, `Dir`, `Git Repo`, and `Host` scopes with live scope badges and counts, and prefer current-session matches on `Up`-arrow prefix navigation before falling back to shared history (`history.prefer_session`, `LUMOS_HISTORY_PREFER_SESSION`).
+- **`Ctrl+R` structured filters and `fzf`-style match operators**: filter history by `cwd:`, `exit:`, `after:`, `before:`, and `duration:` (including relative ages and `ms`/`s`/`m`/`h`/`d` units), and refine text queries with `^prefix`, `suffix$`, `^exact$`, `'exact`, and `!negate` operators.
+- **Scope-ranked ghost autosuggestions**: rank ghost-text suggestions by current git repository (unifying linked git worktrees under their shared repository root), then current working directory, then global history.
+- **Empty-prompt next-command prediction**: predict the next likely command on an empty prompt from recent session transitions, exit status, and repository/directory context (`features.predict_next`, `LUMOS_PREDICT_NEXT`).
+- **Offline typo fix (`Alt+X`) and subcommand highlighting**: detect mistyped commands and subcommands offline, highlight unrecognized subcommands (`colors.invalid_subcommand`), preview fixes inline (`→ <fix>`) or above the prompt after failed commands (`did you mean: ... (Alt+X)`), and apply them explicitly with `Alt+X` (`features.typo_fix`, `LUMOS_TYPO_FIX`).
+- **Failure-aware ranking and destructive command gating**: demote failing commands across inline suggestions and `Ctrl+R` search (while keeping a sole failing match available and bypassing demotion on explicit `exit:` filters), and gate destructive inline ghost suggestions behind non-failing run thresholds and an explicit typed target (`[suggest]` options `failure_ranking`, `gate_destructive`, `destructive_min_chars`, `destructive_extra`, `destructive_ignore` and `LUMOS_SUGGEST_*` overrides).
+
+### Changed
+
+- **Default `history.max_entries` cap increased to `100000`**: raised the default retained history cap from `25000` to `100000` execution events.
+- **`lumos doctor` state reporting**: updated `lumos doctor` to report `state_db` status.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
