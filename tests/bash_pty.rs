@@ -1418,3 +1418,167 @@ fn ctrl_r_cycles_scopes_and_up_arrow_prefers_current_session() {
     let _ = child1.wait();
     let _ = child2.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ghost_suggestions_rank_by_git_repo_then_directory_then_global() {
+    let Some(bash) = find_modern_bash() else {
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let repo_a = tmp.path().join("repo_a");
+    let repo_a_sub = repo_a.join("sub");
+    let repo_a_wt_gitdir = repo_a.join(".git").join("worktrees").join("wt_codename");
+    let repo_a_wt = tmp.path().join("wt_codename");
+    let repo_b = tmp.path().join("repo_b");
+    let plain_dir = tmp.path().join("plain_dir");
+    let fresh_dir = tmp.path().join("fresh_dir");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+    fs::create_dir_all(&repo_a_wt_gitdir).expect("mkdir repo_a worktree gitdir");
+    fs::create_dir_all(&repo_a_sub).expect("mkdir repo_a/sub");
+    fs::create_dir_all(&repo_a_wt).expect("mkdir wt_codename");
+    fs::write(repo_a_wt_gitdir.join("commondir"), "../..\n").expect("write commondir");
+    fs::write(
+        repo_a_wt.join(".git"),
+        format!("gitdir: {}\n", repo_a_wt_gitdir.display()),
+    )
+    .expect("write wt .git");
+    fs::create_dir_all(repo_b.join(".git")).expect("mkdir repo_b .git");
+    fs::create_dir_all(&plain_dir).expect("mkdir plain_dir");
+    fs::create_dir_all(&fresh_dir).expect("mkdir fresh_dir");
+
+    let rc = tmp.path().join("bashrc_ghost_scope");
+    fs::write(
+        &rc,
+        format!(
+            "PS1='GHOST_SCOPE> '\n\
+             HISTFILE='{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            tmp.path().join("empty_hist").display(),
+            state_dir.display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut t = String::new();
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    // 1. Run one command in repo_a root.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", repo_a.display()).as_bytes())
+        .expect("cd repo_a");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_alpha\r")
+        .expect("run alpha");
+    expect_out(&mut master, &mut t, "lumos_rank_alpha\r\n");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    // 2. Run one command in plain_dir (outside any git repo).
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", plain_dir.display()).as_bytes())
+        .expect("cd plain_dir");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_plain\r")
+        .expect("run plain");
+    expect_out(&mut master, &mut t, "lumos_rank_plain\r\n");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    // 3. Run beta multiple times in repo_b so it dominates global frecency and recency.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", repo_b.display()).as_bytes())
+        .expect("cd repo_b");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    for _ in 0..3 {
+        t.clear();
+        master
+            .write_all(b"echo lumos_rank_beta\r")
+            .expect("run beta");
+        expect_out(&mut master, &mut t, "lumos_rank_beta\r\n");
+        expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+    }
+
+    // 4. Inside repo_a/sub, ghost text must prefer repo_a's `alpha` over global `beta`.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", repo_a_sub.display()).as_bytes())
+        .expect("cd repo_a/sub");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_")
+        .expect("type prefix in repo_a/sub");
+    expect_out(&mut master, &mut t, "alpha");
+    master.write_all(b"\x1b[C\r").expect("accept repo ghost");
+    expect_out(&mut master, &mut t, "lumos_rank_alpha\r\n");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    // 4b. Inside a sibling linked worktree of repo_a (codename directory), ghost text must still
+    // share repo_a's git_root and prefer `alpha` over global `beta`.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", repo_a_wt.display()).as_bytes())
+        .expect("cd wt_codename");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_")
+        .expect("type prefix in wt_codename");
+    expect_out(&mut master, &mut t, "alpha");
+    master.write_all(b"\x15").expect("clear line");
+    std::thread::sleep(Duration::from_millis(50));
+
+    // 5. Inside plain_dir (no git repo), ghost text must prefer plain_dir's `plain` over global `beta`.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", plain_dir.display()).as_bytes())
+        .expect("cd plain_dir again");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_")
+        .expect("type prefix in plain_dir");
+    expect_out(&mut master, &mut t, "plain");
+    master.write_all(b"\x1b[C\r").expect("accept dir ghost");
+    expect_out(&mut master, &mut t, "lumos_rank_plain\r\n");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    // 6. Inside an unrelated fresh_dir, ghost text must fall back to global `beta`.
+    t.clear();
+    master
+        .write_all(format!("cd '{}'\r", fresh_dir.display()).as_bytes())
+        .expect("cd fresh_dir");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    t.clear();
+    master
+        .write_all(b"echo lumos_rank_")
+        .expect("type prefix in fresh_dir");
+    expect_out(&mut master, &mut t, "beta");
+    master.write_all(b"\x1b[C\r").expect("accept global ghost");
+    expect_out(&mut master, &mut t, "lumos_rank_beta\r\n");
+    expect_out(&mut master, &mut t, "GHOST_SCOPE> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}
