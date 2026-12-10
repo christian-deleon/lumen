@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::config::{ColorsConfig, LumosConfig};
+use crate::db::ScopedCommandStats;
 use crate::edit::{detect_completion_token, format_completed_token};
 use crate::highlight::{HighlightEnv, LsColors};
 use crate::history::{contains_secret, delete_history_entry_file};
-use crate::picker::{ItemSource, PickerItem, PickerState};
-use crate::stats::{now_epoch, scope_label};
+use crate::picker::{ItemScopeEntry, ItemScopes, ItemSource, PickerItem, PickerState, ScopeLabels};
+use crate::stats::{StatEntry, now_epoch, scope_label};
 use crate::tree::{
     MAX_FANOUT_FOR_DEEP_CRAWL, TreeEntry, TreeQuery, cache_file_path, deserialize_tree_cache,
     merge_tree_entries, parse_tree_line, scope_tree_query,
@@ -48,14 +49,13 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
         let initial_query = sym.current_buffer().map(|(l, _)| l).unwrap_or_default();
         let now = now_epoch();
         let cwd = std::env::current_dir().ok();
-        let scope = cwd
+        let cwd_str = cwd
             .as_deref()
-            .map(|d| lock_state().cached_scope_for(d))
+            .map(|d| d.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let label = scope_label(&scope).to_string();
 
-        let (history_items, catalog_items, path_bins, aliases_map, ls_colors) =
-            collect_history_picker_snapshot(sym, &cfg, &scope, now);
+        let (history_items, catalog_items, scope_labels, path_bins, aliases_map, ls_colors) =
+            collect_history_picker_snapshot(sym, &cfg, cwd.as_deref(), &cwd_str, now);
 
         let home = shell_var(c"HOME");
         let env = LiveEnv {
@@ -70,8 +70,14 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             path_style_cache: None,
             local_subcmds_cache: None,
         };
-        let mut picker = PickerState::new(history_items, catalog_items, &initial_query, label, now)
-            .with_aliases(aliases_map.clone());
+        let mut picker = PickerState::new(
+            history_items,
+            catalog_items,
+            &initial_query,
+            scope_labels,
+            now,
+        )
+        .with_aliases(aliases_map.clone());
         let chosen = with_cooked_tty(sym, || {
             run_native_picker(
                 &mut picker,
@@ -97,15 +103,25 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
 type HistoryPickerSnapshot = (
     Vec<PickerItem>,
     Vec<PickerItem>,
+    ScopeLabels,
     HashSet<String>,
     HashMap<String, String>,
     LsColors,
 );
 
+struct HistoryScopeContext<'a> {
+    cwd: &'a str,
+    git_root: Option<&'a str>,
+    scope: &'a str,
+    host: &'a str,
+    scoped: &'a ScopedCommandStats,
+}
+
 fn collect_history_picker_snapshot(
     sym: &Symbols,
     cfg: &LumosConfig,
-    scope: &str,
+    cwd: Option<&Path>,
+    cwd_str: &str,
     now: u64,
 ) -> HistoryPickerSnapshot {
     let raw_history = sym.collect_history_with_timestamps();
@@ -116,58 +132,198 @@ fn collect_history_picker_snapshot(
     }
     sync_hot_cache_from_db(&mut st);
 
-    let hist_items = build_history_items(&st, cfg, raw_history, scope, now);
+    let (git_root, scope) =
+        cwd.map_or_else(|| (None, String::new()), |d| st.cached_repo_context_for(d));
+    let session_id = st.session_id.clone();
+    let host = st.hostname.clone();
+    let scoped = if cfg.history.enabled {
+        st.db
+            .as_mut()
+            .and_then(|db| {
+                db.load_scoped_command_stats(&session_id, cwd_str, git_root.as_deref(), &host)
+                    .ok()
+            })
+            .unwrap_or_default()
+    } else {
+        ScopedCommandStats::default()
+    };
+
+    let scope_labels = ScopeLabels {
+        directory: (!cwd_str.is_empty()).then(|| scope_label(cwd_str).to_string()),
+        git_repo: git_root.as_deref().map(|r| scope_label(r).to_string()),
+        host: (!host.is_empty()).then(|| host.clone()),
+    };
+
+    let scope_ctx = HistoryScopeContext {
+        cwd: cwd_str,
+        git_root: git_root.as_deref(),
+        scope: &scope,
+        host: &host,
+        scoped: &scoped,
+    };
+    let hist_items = build_history_items(&st, cfg, raw_history, &scope_ctx, now);
     let cat_items = build_catalog_items(&st);
     (
         hist_items,
         cat_items,
+        scope_labels,
         st.path_bins.clone(),
         st.aliases_map.clone(),
         st.ls_colors.clone(),
     )
 }
 
+fn to_scope_entry(stat: StatEntry, now: u64) -> ItemScopeEntry {
+    ItemScopeEntry {
+        timestamp: (stat.last_seen > 0).then_some(stat.last_seen),
+        frecency: stat.frecency(now),
+    }
+}
+
+fn build_item_scopes(
+    st: &RuntimeState,
+    cmd: &str,
+    scope_ctx: &HistoryScopeContext<'_>,
+    legacy_in_scope: bool,
+    dir_opt: Option<(f64, u64)>,
+    fallback_ts: Option<u64>,
+    now: u64,
+) -> ItemScopes {
+    let session = scope_ctx
+        .scoped
+        .session
+        .get(cmd)
+        .or_else(|| st.session_stats.get(cmd))
+        .copied()
+        .map(|s| to_scope_entry(s, now));
+
+    let legacy_entry = || {
+        dir_opt
+            .map(|(frec, ts)| ItemScopeEntry {
+                timestamp: (ts > 0).then_some(ts).or(fallback_ts),
+                frecency: frec,
+            })
+            .or_else(|| {
+                legacy_in_scope.then_some(ItemScopeEntry {
+                    timestamp: fallback_ts,
+                    frecency: 0.0,
+                })
+            })
+    };
+
+    let directory = scope_ctx
+        .scoped
+        .directory
+        .get(cmd)
+        .copied()
+        .map(|s| to_scope_entry(s, now))
+        .or_else(|| {
+            (scope_ctx.git_root.is_none() && !scope_ctx.cwd.is_empty())
+                .then(legacy_entry)
+                .flatten()
+        });
+
+    let git_repo = if scope_ctx.git_root.is_some() {
+        scope_ctx
+            .scoped
+            .git_repo
+            .get(cmd)
+            .copied()
+            .map(|s| to_scope_entry(s, now))
+            .or_else(legacy_entry)
+    } else {
+        None
+    };
+
+    let host = scope_ctx
+        .scoped
+        .host
+        .get(cmd)
+        .copied()
+        .or_else(|| {
+            (!scope_ctx.host.is_empty())
+                .then(|| st.session_stats.get(cmd).copied())
+                .flatten()
+        })
+        .map(|s| to_scope_entry(s, now));
+
+    ItemScopes {
+        session,
+        directory,
+        git_repo,
+        host,
+    }
+}
+
+fn build_structured_history_items(
+    st: &RuntimeState,
+    scope_ctx: &HistoryScopeContext<'_>,
+    now: u64,
+) -> Vec<PickerItem> {
+    let scope = scope_ctx.scope;
+    let mut seen = HashSet::with_capacity(st.history.len());
+    let mut hist_items = Vec::with_capacity(st.history.len());
+    let mut rank = 0usize;
+
+    for entry in st.history.entries_newest_first() {
+        if !seen.insert(entry.cmd.clone()) {
+            continue;
+        }
+        let (frec, stat_ts) = st.stats.line_score(&entry.cmd, now).unwrap_or((0.0, 0));
+        let dir_opt = (!scope.is_empty())
+            .then(|| st.stats.dir_line_score(scope, &entry.cmd, now))
+            .flatten();
+        let legacy_in_scope = !scope.is_empty() && entry.scopes.contains(scope);
+        let timestamp = (entry.timestamp > 0)
+            .then_some(entry.timestamp)
+            .or((stat_ts > 0).then_some(stat_ts));
+        let scopes = build_item_scopes(
+            st,
+            &entry.cmd,
+            scope_ctx,
+            legacy_in_scope,
+            dir_opt,
+            timestamp,
+            now,
+        );
+        let in_scope = scopes.directory.is_some()
+            || scopes.git_repo.is_some()
+            || legacy_in_scope
+            || dir_opt.is_some();
+        hist_items.push(PickerItem {
+            text: entry.cmd.clone(),
+            description: String::new(),
+            recency_rank: rank,
+            timestamp,
+            frecency: frec.max(
+                #[allow(clippy::cast_precision_loss)]
+                (entry.count as f64),
+            ),
+            dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
+            in_current_scope: in_scope,
+            scopes,
+            source: ItemSource::History,
+        });
+        rank += 1;
+    }
+    hist_items
+}
+
 fn build_history_items(
     st: &RuntimeState,
     cfg: &LumosConfig,
     raw_history: Vec<(String, Option<u64>)>,
-    scope: &str,
+    scope_ctx: &HistoryScopeContext<'_>,
     now: u64,
 ) -> Vec<PickerItem> {
-    let mut seen = HashSet::with_capacity(st.history.len().max(raw_history.len()));
-    let mut hist_items = Vec::with_capacity(st.history.len().max(raw_history.len()));
-    let mut rank = 0usize;
-
     if cfg.history.enabled && !st.history.is_empty() {
-        for entry in st.history.entries_newest_first() {
-            if !seen.insert(entry.cmd.clone()) {
-                continue;
-            }
-            let (frec, stat_ts) = st.stats.line_score(&entry.cmd, now).unwrap_or((0.0, 0));
-            let dir_opt = (!scope.is_empty())
-                .then(|| st.stats.dir_line_score(scope, &entry.cmd, now))
-                .flatten();
-            let in_scope = (!scope.is_empty() && entry.scopes.contains(scope)) || dir_opt.is_some();
-            let timestamp = (entry.timestamp > 0)
-                .then_some(entry.timestamp)
-                .or((stat_ts > 0).then_some(stat_ts));
-            hist_items.push(PickerItem {
-                text: entry.cmd.clone(),
-                description: String::new(),
-                recency_rank: rank,
-                timestamp,
-                frecency: frec.max(
-                    #[allow(clippy::cast_precision_loss)]
-                    (entry.count as f64),
-                ),
-                dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
-                in_current_scope: in_scope,
-                source: ItemSource::History,
-            });
-            rank += 1;
-        }
-        return hist_items;
+        return build_structured_history_items(st, scope_ctx, now);
     }
+
+    let scope = scope_ctx.scope;
+    let mut seen = HashSet::with_capacity(raw_history.len());
+    let mut hist_items = Vec::with_capacity(raw_history.len());
+    let mut rank = 0usize;
 
     for (line, ts_opt) in raw_history.into_iter().rev() {
         let trimmed = line.trim_end();
@@ -182,6 +338,7 @@ fn build_history_items(
             .then(|| st.stats.dir_line_score(scope, trimmed, now))
             .flatten();
         let timestamp = ts_opt.or((stat_ts > 0).then_some(stat_ts));
+        let scopes = build_item_scopes(st, trimmed, scope_ctx, false, dir_opt, timestamp, now);
         hist_items.push(PickerItem {
             text: trimmed.to_string(),
             description: String::new(),
@@ -189,7 +346,10 @@ fn build_history_items(
             timestamp,
             frecency: frec,
             dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
-            in_current_scope: dir_opt.is_some(),
+            in_current_scope: dir_opt.is_some()
+                || scopes.directory.is_some()
+                || scopes.git_repo.is_some(),
+            scopes,
             source: ItemSource::History,
         });
         rank += 1;
@@ -208,14 +368,19 @@ fn build_history_items(
         let dir_opt = (!scope.is_empty())
             .then(|| st.stats.dir_line_score(scope, line, now))
             .flatten();
+        let timestamp = (stat.last_seen > 0).then_some(stat.last_seen);
+        let scopes = build_item_scopes(st, line, scope_ctx, false, dir_opt, timestamp, now);
         hist_items.push(PickerItem {
             text: line.to_string(),
             description: String::new(),
             recency_rank: rank,
-            timestamp: (stat.last_seen > 0).then_some(stat.last_seen),
+            timestamp,
             frecency: stat.frecency(now),
             dir_frecency: dir_opt.map_or(0.0, |(s, _)| s),
-            in_current_scope: dir_opt.is_some(),
+            in_current_scope: dir_opt.is_some()
+                || scopes.directory.is_some()
+                || scopes.git_repo.is_some(),
+            scopes,
             source: ItemSource::History,
         });
         rank += 1;
@@ -240,6 +405,7 @@ fn build_catalog_items(st: &RuntimeState) -> Vec<PickerItem> {
             frecency: 0.0,
             dir_frecency: 0.0,
             in_current_scope: false,
+            scopes: ItemScopes::default(),
             source: ItemSource::Catalog,
         })
         .collect()
@@ -261,6 +427,7 @@ fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
 
     let mut st = lock_state();
     st.history.delete_in_memory(needle);
+    st.remove_session_command(needle);
     st.invalidate_history_cache();
     st.stats.remove_line(needle);
     if let Some(ref mut db) = st.db {

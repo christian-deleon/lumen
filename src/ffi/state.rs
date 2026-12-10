@@ -15,10 +15,11 @@ use crate::config::{
     read_bounded_regular_file,
 };
 use crate::db::StateDb;
+use crate::expand::expand_line;
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
-use crate::history::{HistoryStore, contains_secret};
+use crate::history::{HistoryStore, contains_secret, trim_trailing_unescaped_whitespace};
 use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
-use crate::stats::{StatsStore, resolve_git_root};
+use crate::stats::{StatEntry, StatsStore, resolve_git_root};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
@@ -96,6 +97,8 @@ pub(super) struct RuntimeState {
     pub(super) db: Option<StateDb>,
     pub(super) session_id: String,
     pub(super) hostname: String,
+    pub(super) session_history: Vec<String>,
+    pub(super) session_stats: HashMap<String, StatEntry>,
     pub(super) history_lines_cache: Vec<String>,
     pub(super) history_cache_dirty: bool,
     pub(super) synced_this_prompt: bool,
@@ -145,6 +148,81 @@ impl RuntimeState {
         }
     }
 
+    pub(super) fn record_session_command(&mut self, line: &str, now: u64) {
+        let clean = trim_trailing_unescaped_whitespace(line);
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.session_history.iter().position(|s| s == clean) {
+            self.session_history.remove(pos);
+        }
+        self.session_history.push(clean.to_string());
+        self.session_stats
+            .entry(clean.to_string())
+            .and_modify(|e| {
+                e.count = e.count.saturating_add(1);
+                e.last_seen = e.last_seen.max(now);
+            })
+            .or_insert(StatEntry {
+                count: 1,
+                last_seen: now,
+            });
+    }
+
+    pub(super) fn remove_session_command(&mut self, line: &str) {
+        let clean = trim_trailing_unescaped_whitespace(line);
+        if clean.is_empty() {
+            return;
+        }
+        self.session_history.retain(|s| s != clean);
+        self.session_stats.remove(clean);
+    }
+
+    pub(super) fn expand_session_commands(
+        &mut self,
+        aliases: &HashMap<String, String>,
+        cfg: &LumosConfig,
+    ) {
+        if !cfg.history.expand_historical || self.session_history.is_empty() {
+            return;
+        }
+        let mut expanded_list: Vec<String> = Vec::with_capacity(self.session_history.len());
+        let mut expanded_stats: HashMap<String, StatEntry> =
+            HashMap::with_capacity(self.session_stats.len());
+        let mut any_changed = false;
+
+        for cmd in &self.session_history {
+            let res = expand_line(cmd, aliases, cfg);
+            let new_cmd = trim_trailing_unescaped_whitespace(&res.line);
+            let introduces_secret = cfg.history.scrub_secrets && contains_secret(new_cmd);
+            let target =
+                if res.changed && !new_cmd.is_empty() && new_cmd != cmd && !introduces_secret {
+                    any_changed = true;
+                    new_cmd
+                } else {
+                    cmd.as_str()
+                };
+            if let Some(pos) = expanded_list.iter().position(|s| s == target) {
+                expanded_list.remove(pos);
+            }
+            expanded_list.push(target.to_string());
+            if let Some(&entry) = self.session_stats.get(cmd) {
+                expanded_stats
+                    .entry(target.to_string())
+                    .and_modify(|e| {
+                        e.count = e.count.saturating_add(entry.count);
+                        e.last_seen = e.last_seen.max(entry.last_seen);
+                    })
+                    .or_insert(entry);
+            }
+        }
+
+        if any_changed {
+            self.session_history = expanded_list;
+            self.session_stats = expanded_stats;
+        }
+    }
+
     pub(super) fn prepare_fs_memo_caches(&mut self, cwd: Option<&Path>) {
         let now = Instant::now();
         let cwd_changed = self.path_style_cwd.as_deref() != cwd;
@@ -186,10 +264,6 @@ impl RuntimeState {
             scope.clone(),
         ));
         (git_root, scope)
-    }
-
-    pub(super) fn cached_scope_for(&mut self, cwd: &Path) -> String {
-        self.cached_repo_context_for(cwd).1
     }
 }
 
@@ -485,6 +559,7 @@ pub(super) fn refresh_aliases_map(sym: &Symbols, st: &mut RuntimeState) {
                 } else if st.history.expand_all(&aliases_snapshot, &cfg) > 0 {
                     st.invalidate_history_cache();
                 }
+                st.expand_session_commands(&aliases_snapshot, &cfg);
             }
         }
     }

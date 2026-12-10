@@ -55,6 +55,7 @@ scrub_secrets = true
 drop_not_found = true
 expand_historical = true
 dedup_bash_histfile = false
+prefer_session = true
 ignore = []
 
 [colors]
@@ -134,4 +135,5 @@ Boolean overrides accept `1`/`true`/`on`/`yes` and `0`/`false`/`off`/`no`.
 | `LUMOS_HISTORY_DROP_NOT_FOUND`      | `history.drop_not_found`                                           |
 | `LUMOS_HISTORY_EXPAND_HISTORICAL`   | `history.expand_historical`                                        |
 | `LUMOS_HISTORY_DEDUP_BASH_HISTFILE` | `history.dedup_bash_histfile`                                      |
+| `LUMOS_HISTORY_PREFER_SESSION`      | `history.prefer_session`                                           |
 | `LUMOS_REQUIRE_ATTESTATION`         | Require `gh attestation verify` in `install.sh` when set to `1`    |

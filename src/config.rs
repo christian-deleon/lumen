@@ -51,6 +51,7 @@ pub struct HistoryConfig {
     pub drop_not_found: bool,
     pub expand_historical: bool,
     pub dedup_bash_histfile: bool,
+    pub prefer_session: bool,
     pub ignore: Vec<String>,
 }
 
@@ -63,6 +64,7 @@ impl Default for HistoryConfig {
             drop_not_found: true,
             expand_historical: true,
             dedup_bash_histfile: false,
+            prefer_session: true,
             ignore: Vec::new(),
         }
     }
@@ -718,6 +720,10 @@ where
         "LUMOS_HISTORY_DEDUP_BASH_HISTFILE",
         &mut cfg.history.dedup_bash_histfile,
     );
+    apply(
+        "LUMOS_HISTORY_PREFER_SESSION",
+        &mut cfg.history.prefer_session,
+    );
 }
 
 #[cfg(test)]
@@ -876,6 +882,22 @@ ignore = ["secret-*", "tmp *"]
         apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
         assert!(cfg.history.scrub_secrets);
         assert!(!cfg.history.drop_not_found);
+    }
+
+    #[test]
+    fn prefer_session_defaults_true_and_honors_toml_and_env_override() {
+        assert!(LumosConfig::default().history.prefer_session);
+
+        let mut cfg = parse_config("[history]\nprefer_session = false\n");
+        assert!(!cfg.history.prefer_session);
+
+        let env: HashMap<&str, &str> = HashMap::from([("LUMOS_HISTORY_PREFER_SESSION", "1")]);
+        apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
+        assert!(cfg.history.prefer_session);
+
+        let env_off: HashMap<&str, &str> = HashMap::from([("LUMOS_HISTORY_PREFER_SESSION", "0")]);
+        apply_env_overrides(&mut cfg, |k| env_off.get(k).map(|v| (*v).to_string()));
+        assert!(!cfg.history.prefer_session);
     }
 
     #[test]

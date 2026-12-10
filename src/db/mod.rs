@@ -28,7 +28,7 @@ use crate::stats::{
     extract_cmd_and_subs,
 };
 
-pub const SCHEMA_VERSION: i32 = 1;
+pub const SCHEMA_VERSION: i32 = 2;
 const BUSY_TIMEOUT_MS: u64 = 250;
 const MAX_SCOPES_PER_ENTRY: usize = 8;
 const PRUNE_BATCH_SLACK: usize = 250;
@@ -104,6 +104,15 @@ pub struct ExecutionRow {
     pub agent: Option<String>,
     pub raw_cmd: Option<String>,
     pub expanded_cmd: String,
+}
+
+/// Per-command `(count, last_seen)` aggregates across session, directory, git repo, and host scopes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScopedCommandStats {
+    pub session: HashMap<String, StatEntry>,
+    pub directory: HashMap<String, StatEntry>,
+    pub git_repo: HashMap<String, StatEntry>,
+    pub host: HashMap<String, StatEntry>,
 }
 
 /// Inputs for one-time auto-migration from legacy TSV files and `.bash_history`.
@@ -640,6 +649,100 @@ impl StateDb {
     pub fn event_count(&self) -> Result<usize, DbError> {
         query_event_count(&self.conn)
     }
+
+    /// Aggregate `(count, last_seen)` per command across session, directory, git repo, and host
+    /// scopes within a single WAL read snapshot.
+    pub fn load_scoped_command_stats(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        git_root: Option<&str>,
+        host: &str,
+    ) -> Result<ScopedCommandStats, DbError> {
+        let tx = self.conn.transaction()?;
+        let session = if session_id.is_empty() {
+            HashMap::new()
+        } else {
+            query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE session_id = ?1
+                 GROUP BY expanded_cmd",
+                session_id,
+            )?
+        };
+        let directory = if cwd.is_empty() {
+            HashMap::new()
+        } else {
+            query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE cwd = ?1
+                 GROUP BY expanded_cmd",
+                cwd,
+            )?
+        };
+        let git_repo = match git_root.filter(|s| !s.is_empty()) {
+            Some(root) => query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE git_root = ?1
+                 GROUP BY expanded_cmd",
+                root,
+            )?,
+            None => HashMap::new(),
+        };
+        let host_map = if host.is_empty() {
+            HashMap::new()
+        } else {
+            query_scoped_stats(
+                &tx,
+                "SELECT expanded_cmd, COUNT(*), MAX(timestamp)
+                 FROM history_events
+                 WHERE host = ?1
+                 GROUP BY expanded_cmd",
+                host,
+            )?
+        };
+        tx.commit()?;
+        Ok(ScopedCommandStats {
+            session,
+            directory,
+            git_repo,
+            host: host_map,
+        })
+    }
+}
+
+fn query_scoped_stats(
+    conn: &Connection,
+    sql: &str,
+    param: &str,
+) -> Result<HashMap<String, StatEntry>, DbError> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([param], |row| {
+        let cmd: String = row.get(0)?;
+        let count: i64 = row.get(1)?;
+        let last_seen: i64 = row.get(2)?;
+        Ok((
+            cmd,
+            StatEntry {
+                count: u64::try_from(count).unwrap_or(0),
+                last_seen: u64::try_from(last_seen).unwrap_or(0),
+            },
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for item in rows {
+        let (cmd, entry) = item?;
+        if !cmd.is_empty() && entry.count > 0 {
+            out.insert(cmd, entry);
+        }
+    }
+    Ok(out)
 }
 
 struct CommandRow {
@@ -1499,5 +1602,173 @@ mod tests {
         );
         let (hist_after, _) = db.load_hot_cache().expect("load after");
         assert!(hist_after.get("echo later_migrated").is_some());
+    }
+
+    #[test]
+    fn migrates_v1_database_to_v2_and_creates_host_index() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("lumos.db");
+
+        {
+            let conn = Connection::open(&db_path).expect("raw open");
+            conn.execute_batch(
+                "CREATE TABLE history_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp INTEGER NOT NULL,
+                    duration_ms INTEGER,
+                    exit_code INTEGER,
+                    cwd TEXT NOT NULL DEFAULT '',
+                    git_root TEXT,
+                    host TEXT NOT NULL DEFAULT '',
+                    session_id TEXT NOT NULL DEFAULT '',
+                    actor TEXT NOT NULL DEFAULT 'human',
+                    agent TEXT,
+                    raw_cmd TEXT,
+                    expanded_cmd TEXT NOT NULL
+                );
+                PRAGMA user_version = 1;",
+            )
+            .expect("seed v1");
+        }
+
+        let db = StateDb::open(&db_path).expect("upgrade to v2");
+        assert_eq!(db.schema_version().expect("schema_version"), 2);
+        let has_host_idx: i64 = db
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_history_events_host'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query sqlite_master");
+        assert_eq!(has_host_idx, 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_scoped_command_stats_across_session_cwd_git_root_and_host() {
+        let mut db = StateDb::open_in_memory().expect("in-memory db");
+        let records = [
+            // Current session, subdir of repo, host-a
+            (
+                "s1",
+                "/repos/app/sub",
+                Some("/repos/app"),
+                "host-a",
+                1000,
+                "cargo test",
+            ),
+            (
+                "s1",
+                "/repos/app/sub",
+                Some("/repos/app"),
+                "host-a",
+                1050,
+                "cargo test",
+            ),
+            // Other session, repo root (different cwd, same git_root), host-a
+            (
+                "s2",
+                "/repos/app",
+                Some("/repos/app"),
+                "host-a",
+                1100,
+                "git status",
+            ),
+            // Same command also run on another host and outside repo at a later time
+            ("s2", "/tmp/other", None, "host-b", 2000, "cargo test"),
+            // Command only run on host-b
+            ("s2", "/tmp/other", None, "host-b", 1200, "echo remote"),
+        ];
+        for (sess, cwd, git_root, host, ts, cmd) in records {
+            let scope = git_root.unwrap_or(cwd);
+            let _ = db
+                .record_execution(
+                    &ExecutionRecord {
+                        timestamp: ts,
+                        duration_ms: Some(10),
+                        exit_code: Some(0),
+                        cwd,
+                        git_root,
+                        scope,
+                        host,
+                        session_id: sess,
+                        actor: "human",
+                        agent: None,
+                        raw_cmd: Some(cmd),
+                        expanded_cmd: cmd,
+                    },
+                    true,
+                    false,
+                    100_000,
+                )
+                .expect("record");
+        }
+
+        let scoped = db
+            .load_scoped_command_stats("s1", "/repos/app/sub", Some("/repos/app"), "host-a")
+            .expect("scoped stats");
+
+        assert_eq!(
+            scoped.session.get("cargo test"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert!(!scoped.session.contains_key("git status"));
+
+        assert_eq!(
+            scoped.directory.get("cargo test"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert!(!scoped.directory.contains_key("git status"));
+
+        assert_eq!(
+            scoped.git_repo.get("cargo test"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert_eq!(
+            scoped.git_repo.get("git status"),
+            Some(&StatEntry {
+                count: 1,
+                last_seen: 1100
+            })
+        );
+        assert!(!scoped.git_repo.contains_key("echo remote"));
+
+        assert_eq!(
+            scoped.host.get("cargo test"),
+            Some(&StatEntry {
+                count: 2,
+                last_seen: 1050
+            })
+        );
+        assert_eq!(
+            scoped.host.get("git status"),
+            Some(&StatEntry {
+                count: 1,
+                last_seen: 1100
+            })
+        );
+        assert!(!scoped.host.contains_key("echo remote"));
+
+        let no_repo = db
+            .load_scoped_command_stats("s2", "/tmp/other", None, "host-b")
+            .expect("no-repo stats");
+        assert!(no_repo.git_repo.is_empty());
+        assert_eq!(
+            no_repo.directory.get("echo remote"),
+            Some(&StatEntry {
+                count: 1,
+                last_seen: 1200
+            })
+        );
     }
 }

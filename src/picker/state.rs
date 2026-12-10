@@ -5,7 +5,9 @@ use std::collections::HashMap;
 
 use crate::fuzzy::{FuzzyScratch, PreparedQuery};
 
-use super::{ItemSource, PickerAction, PickerItem, PickerKey, ScopeMode, SortMode};
+use super::{
+    ItemScopes, ItemSource, PickerAction, PickerItem, PickerKey, ScopeLabels, ScopeMode, SortMode,
+};
 
 #[derive(Debug, Clone)]
 pub(super) struct FilteredEntry {
@@ -23,7 +25,7 @@ pub struct PickerState {
     pub sort_mode: SortMode,
     pub scope_mode: ScopeMode,
     pub source_mode: ItemSource,
-    pub scope_label: String,
+    pub scope_labels: ScopeLabels,
     pub now: u64,
     pub selected: usize,
     pub scroll_offset: usize,
@@ -37,7 +39,7 @@ impl PickerState {
         history_items: Vec<PickerItem>,
         catalog_items: Vec<PickerItem>,
         initial_query: &str,
-        scope_label: String,
+        scope_labels: ScopeLabels,
         now: u64,
     ) -> Self {
         let query = initial_query.to_string();
@@ -49,9 +51,9 @@ impl PickerState {
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
-            scope_mode: ScopeMode::All,
+            scope_mode: ScopeMode::Global,
             source_mode: ItemSource::History,
-            scope_label,
+            scope_labels,
             now,
             selected: 0,
             scroll_offset: 0,
@@ -76,6 +78,7 @@ impl PickerState {
                 frecency: 0.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::Completions,
             })
             .collect();
@@ -102,9 +105,9 @@ impl PickerState {
             query,
             cursor_byte,
             sort_mode: SortMode::Recency,
-            scope_mode: ScopeMode::All,
+            scope_mode: ScopeMode::Global,
             source_mode,
-            scope_label: String::new(),
+            scope_labels: ScopeLabels::default(),
             now: 0,
             selected: 0,
             scroll_offset: 0,
@@ -147,6 +150,16 @@ impl PickerState {
         self.filtered.len()
     }
 
+    pub fn active_scope_total(&self) -> usize {
+        if self.source_mode != ItemSource::History || self.scope_mode == ScopeMode::Global {
+            return self.active_items().len();
+        }
+        self.history_items
+            .iter()
+            .filter(|item| item.in_scope(self.scope_mode))
+            .count()
+    }
+
     pub fn selected_item(&self) -> Option<&PickerItem> {
         let entry = self.filtered.get(self.selected)?;
         self.active_items().get(entry.item_idx)
@@ -160,8 +173,9 @@ impl PickerState {
             }
         };
         let has_query = !self.query.trim().is_empty();
-        let scope_only =
-            self.source_mode == ItemSource::History && self.scope_mode == ScopeMode::CurrentDir;
+        let scope_mode = self.scope_mode;
+        let filter_by_scope =
+            self.source_mode == ItemSource::History && scope_mode != ScopeMode::Global;
         let expanded_query = if self.source_mode == ItemSource::History && has_query {
             expand_picker_alias_query(&self.query, &self.aliases)
         } else {
@@ -175,7 +189,7 @@ impl PickerState {
         let mut matched: Vec<FilteredEntry> = items
             .iter()
             .enumerate()
-            .filter(|(_, item)| !scope_only || item.in_current_scope)
+            .filter(|(_, item)| !filter_by_scope || item.in_scope(scope_mode))
             .filter_map(|(idx, item)| {
                 score_item(
                     idx,
@@ -189,7 +203,9 @@ impl PickerState {
 
         let sort_mode = self.sort_mode;
         let source_mode = self.source_mode;
-        matched.sort_by(|a, b| compare_entries(a, b, items, source_mode, sort_mode, has_query));
+        matched.sort_by(|a, b| {
+            compare_entries(a, b, items, source_mode, sort_mode, scope_mode, has_query)
+        });
 
         self.filtered = matched;
         if self.filtered.is_empty() {
@@ -350,7 +366,7 @@ impl PickerState {
                 self.reset_and_refilter();
             }
             PickerKey::ToggleScope if self.source_mode == ItemSource::History => {
-                self.scope_mode = self.scope_mode.toggle();
+                self.scope_mode = self.scope_mode.next(&self.scope_labels);
                 self.reset_and_refilter();
             }
             PickerKey::ToggleSource => match self.source_mode {
@@ -451,6 +467,7 @@ fn compare_entries(
     items: &[PickerItem],
     source_mode: ItemSource,
     sort_mode: SortMode,
+    scope_mode: ScopeMode,
     has_query: bool,
 ) -> Ordering {
     let ia = &items[a.item_idx];
@@ -464,35 +481,45 @@ fn compare_entries(
             .then_with(|| ia.text.len().cmp(&ib.text.len()));
     }
 
+    let recency_cmp = || {
+        if scope_mode == ScopeMode::Global {
+            ia.recency_rank.cmp(&ib.recency_rank)
+        } else {
+            let ta = ia.timestamp_for(scope_mode).unwrap_or(0);
+            let tb = ib.timestamp_for(scope_mode).unwrap_or(0);
+            tb.cmp(&ta)
+                .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+        }
+    };
+
     match sort_mode {
         SortMode::Recency => {
             if has_query {
-                let sa = a.fuzzy_score + i32::from(ia.in_current_scope) * 10;
-                let sb = b.fuzzy_score + i32::from(ib.in_current_scope) * 10;
-                sb.cmp(&sa)
-                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+                let sa = a.fuzzy_score + i32::from(ia.is_local_priority(scope_mode)) * 10;
+                let sb = b.fuzzy_score + i32::from(ib.is_local_priority(scope_mode)) * 10;
+                sb.cmp(&sa).then_with(recency_cmp)
             } else {
-                ia.recency_rank.cmp(&ib.recency_rank)
+                recency_cmp()
             }
         }
         SortMode::Frecency => {
+            let fa = ia.frecency_for(scope_mode);
+            let fb = ib.frecency_for(scope_mode);
             if has_query {
                 #[allow(clippy::cast_possible_truncation)]
-                let sa = a.fuzzy_score + (ia.frecency.ln_1p() * 18.0).min(80.0) as i32;
+                let sa = a.fuzzy_score + (fa.ln_1p() * 18.0).min(80.0) as i32;
                 #[allow(clippy::cast_possible_truncation)]
-                let sb = b.fuzzy_score + (ib.frecency.ln_1p() * 18.0).min(80.0) as i32;
+                let sb = b.fuzzy_score + (fb.ln_1p() * 18.0).min(80.0) as i32;
                 sb.cmp(&sa)
-                    .then_with(|| ib.frecency.total_cmp(&ia.frecency))
-                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+                    .then_with(|| fb.total_cmp(&fa))
+                    .then_with(recency_cmp)
             } else {
-                ib.frecency
-                    .total_cmp(&ia.frecency)
-                    .then_with(|| ia.recency_rank.cmp(&ib.recency_rank))
+                fb.total_cmp(&fa).then_with(recency_cmp)
             }
         }
         SortMode::DirFirst => ib
-            .in_current_scope
-            .cmp(&ia.in_current_scope)
+            .is_local_priority(scope_mode)
+            .cmp(&ia.is_local_priority(scope_mode))
             .then_with(|| {
                 if has_query {
                     b.fuzzy_score.cmp(&a.fuzzy_score)
@@ -500,8 +527,11 @@ fn compare_entries(
                     Ordering::Equal
                 }
             })
-            .then_with(|| ib.dir_frecency.total_cmp(&ia.dir_frecency))
-            .then_with(|| ia.recency_rank.cmp(&ib.recency_rank)),
+            .then_with(|| {
+                ib.local_frecency(scope_mode)
+                    .total_cmp(&ia.local_frecency(scope_mode))
+            })
+            .then_with(recency_cmp),
     }
 }
 
@@ -544,7 +574,16 @@ fn next_char_boundary(s: &str, idx: usize) -> usize {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use super::super::ItemScopeEntry;
     use super::*;
+
+    fn sample_labels() -> ScopeLabels {
+        ScopeLabels {
+            directory: Some("lumos".to_string()),
+            git_repo: None,
+            host: None,
+        }
+    }
 
     fn sample_history() -> Vec<PickerItem> {
         vec![
@@ -556,6 +595,13 @@ mod tests {
                 frecency: 4.0,
                 dir_frecency: 4.0,
                 in_current_scope: true,
+                scopes: ItemScopes {
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(1_000_000),
+                        frecency: 4.0,
+                    }),
+                    ..ItemScopes::default()
+                },
                 source: ItemSource::History,
             },
             PickerItem {
@@ -566,6 +612,7 @@ mod tests {
                 frecency: 24.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -576,6 +623,13 @@ mod tests {
                 frecency: 12.0,
                 dir_frecency: 12.0,
                 in_current_scope: true,
+                scopes: ItemScopes {
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(900_000),
+                        frecency: 12.0,
+                    }),
+                    ..ItemScopes::default()
+                },
                 source: ItemSource::History,
             },
         ]
@@ -591,6 +645,7 @@ mod tests {
                 frecency: 0.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::Catalog,
             },
             PickerItem {
@@ -601,6 +656,7 @@ mod tests {
                 frecency: 0.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::Catalog,
             },
         ]
@@ -612,7 +668,7 @@ mod tests {
             sample_history(),
             sample_catalog(),
             "kugesec",
-            "lumos".to_string(),
+            sample_labels(),
             1_000_010,
         );
         assert_eq!(
@@ -634,7 +690,9 @@ mod tests {
         );
 
         st.handle_key(PickerKey::ToggleScope, 10);
-        assert_eq!(st.scope_mode, ScopeMode::CurrentDir);
+        assert_eq!(st.scope_mode, ScopeMode::Session);
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Directory);
         assert_eq!(st.filtered_len(), 2);
 
         st.handle_key(PickerKey::ToggleSource, 10);
@@ -648,7 +706,7 @@ mod tests {
             sample_history(),
             sample_catalog(),
             "",
-            "lumos".to_string(),
+            sample_labels(),
             1_000_010,
         );
         let action = st.handle_key(PickerKey::DeleteEntry, 10);
@@ -706,6 +764,7 @@ mod tests {
                 frecency: 0.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::SubcommandTree,
             },
             PickerItem {
@@ -716,6 +775,7 @@ mod tests {
                 frecency: 0.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::SubcommandTree,
             },
         ]);
@@ -737,6 +797,7 @@ mod tests {
                 frecency: 4.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
             PickerItem {
@@ -747,6 +808,7 @@ mod tests {
                 frecency: 2.0,
                 dir_frecency: 0.0,
                 in_current_scope: false,
+                scopes: ItemScopes::default(),
                 source: ItemSource::History,
             },
         ];
@@ -754,11 +816,214 @@ mod tests {
             "xdeploy".to_string(),
             "flux reconcile kustomization".to_string(),
         )]);
-        let st = PickerState::new(items, Vec::new(), "xdeploy prod", "repo".to_string(), 1_010)
+        let st = PickerState::new(items, Vec::new(), "xdeploy prod", sample_labels(), 1_010)
             .with_aliases(aliases);
         assert_eq!(
             st.selected_item().map(|i| i.text.as_str()),
             Some("flux reconcile kustomization app-prod")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cycles_through_all_five_scopes_and_skips_git_repo_when_outside_repo() {
+        let items = vec![
+            PickerItem {
+                text: "cmd_session".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(1000),
+                frecency: 10.0,
+                dir_frecency: 10.0,
+                in_current_scope: true,
+                scopes: ItemScopes {
+                    session: Some(ItemScopeEntry {
+                        timestamp: Some(1000),
+                        frecency: 4.0,
+                    }),
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(1000),
+                        frecency: 4.0,
+                    }),
+                    git_repo: Some(ItemScopeEntry {
+                        timestamp: Some(1000),
+                        frecency: 4.0,
+                    }),
+                    host: Some(ItemScopeEntry {
+                        timestamp: Some(1000),
+                        frecency: 4.0,
+                    }),
+                },
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "cmd_repo_other_dir".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(900),
+                frecency: 8.0,
+                dir_frecency: 8.0,
+                in_current_scope: true,
+                scopes: ItemScopes {
+                    session: None,
+                    directory: None,
+                    git_repo: Some(ItemScopeEntry {
+                        timestamp: Some(900),
+                        frecency: 8.0,
+                    }),
+                    host: Some(ItemScopeEntry {
+                        timestamp: Some(900),
+                        frecency: 8.0,
+                    }),
+                },
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "cmd_host_only".to_string(),
+                description: String::new(),
+                recency_rank: 2,
+                timestamp: Some(800),
+                frecency: 6.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                scopes: ItemScopes {
+                    session: None,
+                    directory: None,
+                    git_repo: None,
+                    host: Some(ItemScopeEntry {
+                        timestamp: Some(800),
+                        frecency: 6.0,
+                    }),
+                },
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "cmd_other_host".to_string(),
+                description: String::new(),
+                recency_rank: 3,
+                timestamp: Some(700),
+                frecency: 2.0,
+                dir_frecency: 0.0,
+                in_current_scope: false,
+                scopes: ItemScopes::default(),
+                source: ItemSource::History,
+            },
+        ];
+
+        let labels_in_repo = ScopeLabels {
+            directory: Some("sub".to_string()),
+            git_repo: Some("lumos".to_string()),
+            host: Some("devbox".to_string()),
+        };
+        let mut st = PickerState::new(items.clone(), Vec::new(), "", labels_in_repo, 1_100);
+        assert_eq!(st.scope_mode, ScopeMode::Global);
+        assert_eq!(st.filtered_len(), 4);
+        assert_eq!(st.active_scope_total(), 4);
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Session);
+        assert_eq!(st.filtered_len(), 1);
+        assert_eq!(st.active_scope_total(), 1);
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Directory);
+        assert_eq!(st.filtered_len(), 1);
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::GitRepo);
+        assert_eq!(st.filtered_len(), 2);
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Host);
+        assert_eq!(st.filtered_len(), 3);
+
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Global);
+        assert_eq!(st.filtered_len(), 4);
+
+        // Outside a git repository, Ctrl+D skips GitRepo: Global -> Session -> Directory -> Host -> Global.
+        let labels_no_repo = ScopeLabels {
+            directory: Some("tmp".to_string()),
+            git_repo: None,
+            host: Some("devbox".to_string()),
+        };
+        let mut st_no_repo = PickerState::new(items, Vec::new(), "", labels_no_repo, 1_100);
+        st_no_repo.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st_no_repo.scope_mode, ScopeMode::Session);
+        st_no_repo.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st_no_repo.scope_mode, ScopeMode::Directory);
+        st_no_repo.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st_no_repo.scope_mode, ScopeMode::Host);
+        st_no_repo.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st_no_repo.scope_mode, ScopeMode::Global);
+    }
+
+    #[test]
+    fn uses_scope_specific_timestamps_and_frecency_for_sorting() {
+        let items = vec![
+            PickerItem {
+                text: "globally_newest_dir_older".to_string(),
+                description: String::new(),
+                recency_rank: 0,
+                timestamp: Some(5000),
+                frecency: 50.0,
+                dir_frecency: 2.0,
+                in_current_scope: true,
+                scopes: ItemScopes {
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(1000),
+                        frecency: 2.0,
+                    }),
+                    ..ItemScopes::default()
+                },
+                source: ItemSource::History,
+            },
+            PickerItem {
+                text: "dir_newest_and_most_frequent".to_string(),
+                description: String::new(),
+                recency_rank: 1,
+                timestamp: Some(3000),
+                frecency: 10.0,
+                dir_frecency: 20.0,
+                in_current_scope: true,
+                scopes: ItemScopes {
+                    directory: Some(ItemScopeEntry {
+                        timestamp: Some(3000),
+                        frecency: 20.0,
+                    }),
+                    ..ItemScopes::default()
+                },
+                source: ItemSource::History,
+            },
+        ];
+        let labels = ScopeLabels {
+            directory: Some("app".to_string()),
+            git_repo: None,
+            host: None,
+        };
+        let mut st = PickerState::new(items, Vec::new(), "", labels, 6000);
+        // Global recency puts recency_rank 0 first.
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("globally_newest_dir_older")
+        );
+
+        // Switch to Directory scope (Session -> Directory).
+        st.handle_key(PickerKey::ToggleScope, 10);
+        st.handle_key(PickerKey::ToggleScope, 10);
+        assert_eq!(st.scope_mode, ScopeMode::Directory);
+        // Directory recency puts timestamp 3000 ahead of 1000.
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("dir_newest_and_most_frequent")
+        );
+
+        // Directory frecency puts 20.0 ahead of 2.0 even though global frecency is 10.0 vs 50.0.
+        st.handle_key(PickerKey::CycleSort, 10);
+        assert_eq!(st.sort_mode, SortMode::Frecency);
+        assert_eq!(
+            st.selected_item().map(|i| i.text.as_str()),
+            Some("dir_newest_and_most_frequent")
         );
     }
 }
