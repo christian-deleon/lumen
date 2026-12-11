@@ -61,6 +61,7 @@ fn match_recency_history(
     expanded_prefix: Option<&str>,
     history: &[&str],
     outcomes: Option<&HashMap<String, OutcomeStats>>,
+    shadowed: Option<&HashSet<String>>,
     aliases: &HashMap<String, String>,
     suggest_cfg: &SuggestConfig,
 ) -> Option<String> {
@@ -69,6 +70,9 @@ fn match_recency_history(
         let Some(suffix) = history_suffix(entry, line, expanded_prefix) else {
             continue;
         };
+        if is_shadowed(entry, shadowed, suggest_cfg) {
+            continue;
+        }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
         if !passes_destructive_history_gate(entry, line, outcome, 1, aliases, suggest_cfg) {
             continue;
@@ -90,6 +94,7 @@ fn match_scoped_tiers(
     exp: Option<&str>,
     scopes: SuggestScopeStats<'_>,
     outcomes: Option<&HashMap<String, OutcomeStats>>,
+    shadowed: Option<&HashSet<String>>,
     aliases: &HashMap<String, String>,
     use_frecency: bool,
     now: u64,
@@ -103,6 +108,7 @@ fn match_scoped_tiers(
             scopes.directory,
             scopes.git_repo_outcomes,
             outcomes,
+            shadowed,
             aliases,
             use_frecency,
             now,
@@ -119,6 +125,7 @@ fn match_scoped_tiers(
             None,
             scopes.directory_outcomes,
             outcomes,
+            shadowed,
             aliases,
             use_frecency,
             now,
@@ -134,6 +141,7 @@ pub(super) fn match_history_frecency(
     history: &[&str],
     stats: Option<&StatsStore>,
     outcomes: Option<&HashMap<String, OutcomeStats>>,
+    shadowed: Option<&HashSet<String>>,
     aliases: &HashMap<String, String>,
     scope_stats: Option<SuggestScopeStats<'_>>,
     now: u64,
@@ -149,6 +157,7 @@ pub(super) fn match_history_frecency(
             exp,
             scopes,
             outcomes,
+            shadowed,
             aliases,
             use_frecency,
             now,
@@ -159,7 +168,7 @@ pub(super) fn match_history_frecency(
     }
 
     let Some(stats_store) = stats else {
-        return match_recency_history(line, exp, history, outcomes, aliases, suggest_cfg);
+        return match_recency_history(line, exp, history, outcomes, shadowed, aliases, suggest_cfg);
     };
 
     let mut best: Option<(&str, f64, u64, usize)> = None;
@@ -169,7 +178,7 @@ pub(super) fn match_history_frecency(
         let Some(suffix) = history_suffix(entry, line, exp) else {
             continue;
         };
-        if !seen.insert(entry) {
+        if !seen.insert(entry) || is_shadowed(entry, shadowed, suggest_cfg) {
             continue;
         }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
@@ -203,7 +212,7 @@ pub(super) fn match_history_frecency(
         let Some(suffix) = history_suffix(entry, line, exp) else {
             continue;
         };
-        if !seen.insert(entry) {
+        if !seen.insert(entry) || is_shadowed(entry, shadowed, suggest_cfg) {
             continue;
         }
         let outcome = outcomes.and_then(|m| m.get(entry)).copied();
@@ -229,6 +238,7 @@ fn match_scoped_history(
     dir_tiebreak: Option<&HashMap<String, StatEntry>>,
     scope_outcomes: Option<&HashMap<String, OutcomeStats>>,
     global_outcomes: Option<&HashMap<String, OutcomeStats>>,
+    shadowed: Option<&HashSet<String>>,
     aliases: &HashMap<String, String>,
     use_frecency: bool,
     now: u64,
@@ -240,6 +250,9 @@ fn match_scoped_history(
         let Some(suffix) = history_suffix(entry, line, expanded_prefix) else {
             continue;
         };
+        if is_shadowed(entry, shadowed, suggest_cfg) {
+            continue;
+        }
         let outcome = scope_outcomes
             .and_then(|m| m.get(entry))
             .copied()
@@ -291,6 +304,10 @@ fn match_scoped_history(
         }
     }
     best.map(|(_, suffix, _, _, _, _, _)| suffix.to_string())
+}
+
+fn is_shadowed(entry: &str, shadowed: Option<&HashSet<String>>, cfg: &SuggestConfig) -> bool {
+    cfg.failure_ranking && shadowed.is_some_and(|s| s.contains(entry))
 }
 
 fn is_better_history(a: (&str, f64, u64, usize), b: (&str, f64, u64, usize)) -> bool {

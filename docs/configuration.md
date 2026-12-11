@@ -61,7 +61,8 @@ prefer_session = true
 ignore = []
 
 [suggest]
-failure_ranking = true     # demote frequently failing commands in suggestions and Ctrl+R
+failure_ranking = true     # demote frequently failing commands in suggestions and Ctrl+R;
+                           # hide never-successful subcommand typos (`tofu appyl`) when the working spelling exists
 gate_destructive = true
 destructive_min_chars = 2
 destructive_extra = []
