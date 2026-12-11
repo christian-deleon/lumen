@@ -18,18 +18,51 @@ use crate::db::StateDb;
 use crate::expand::expand_line;
 use crate::highlight::{CommandKind, HighlightEnv, LsColors, is_slow_fs_path};
 use crate::history::{HistoryStore, contains_secret, trim_trailing_unescaped_whitespace};
+use crate::keybindings::{BindingPlan, KeyAction, KeymapId};
 use crate::path_cache::{PathDirCache, is_slow_path_dir, split_unique_path_dirs};
 use crate::stats::{OutcomeStats, StatEntry, StatsStore, resolve_git_root};
 use crate::subcommands::dynamic_local_subcommands;
 use crate::tree::{TreeIndex, load_all_cached_tree_commands};
 
 use super::help_probe::{maybe_spawn_background_probe, take_tree_cache_dirty};
-use super::symbols::{Symbols, shell_var, spawn_masked_thread};
+use super::keys::sync_readline_bindings;
+use super::symbols::{RlCommandFn, SavedBinding, Symbols, shell_var, spawn_masked_thread};
 
 const PATH_REFRESH_TTL: Duration = Duration::from_secs(300);
 const FS_MEMO_TTL: Duration = Duration::from_secs(2);
 const SCOPE_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_PATH_STYLE_CACHE: usize = 256;
+
+pub(super) struct ActiveBinding {
+    pub(super) rl_keyseq: String,
+    pub(super) handler: RlCommandFn,
+}
+
+#[derive(Default)]
+pub(super) struct BindingRegistry {
+    pub(super) active: HashMap<(KeymapId, Vec<u8>), ActiveBinding>,
+    pub(super) saved: HashMap<(KeymapId, Vec<u8>), SavedBinding>,
+    pub(super) applied_plan: Option<BindingPlan>,
+    pub(super) runtime_warnings: Vec<String>,
+}
+
+impl BindingRegistry {
+    pub(super) fn all_warnings(&self) -> Vec<String> {
+        let mut out = self
+            .applied_plan
+            .as_ref()
+            .map(|p| p.warnings.clone())
+            .unwrap_or_default();
+        out.extend(self.runtime_warnings.iter().cloned());
+        out
+    }
+
+    pub(super) fn typo_fix_label(&self) -> Option<&str> {
+        self.applied_plan
+            .as_ref()
+            .and_then(|p| p.display_label(KeyAction::TypoFix))
+    }
+}
 
 pub(super) struct PendingExecution {
     pub(super) event_id: Option<i64>,
@@ -207,8 +240,9 @@ pub(super) struct RuntimeState {
     pub(super) config: LumosConfig,
     pub(super) cached_effective_config: Option<LumosConfig>,
     pub(super) config_path: Option<PathBuf>,
-    pub(super) config_mtime: Option<SystemTime>,
+    pub(super) config_stamp: Option<(Option<SystemTime>, u64)>,
     pub(super) config_checked_at: Option<Instant>,
+    pub(super) bindings: BindingRegistry,
     pub(super) omarchy_theme_path: Option<PathBuf>,
     pub(super) omarchy_theme_mtime: Option<SystemTime>,
     pub(super) omarchy_palette: Option<ColorsConfig>,
@@ -499,13 +533,13 @@ pub(super) fn try_lock_state() -> Option<MutexGuard<'static, RuntimeState>> {
     }
 }
 
-pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
+pub(super) fn reload_config(st: &mut RuntimeState, force: bool) -> bool {
     if !force
         && st
             .config_checked_at
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
     {
-        return;
+        return false;
     }
     st.config_checked_at = Some(Instant::now());
     let lumos_config = shell_var(c"LUMOS_CONFIG");
@@ -517,14 +551,14 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
         xdg_config_home.as_deref(),
         home.as_deref(),
     );
-    let mtime = path
+    let stamp = path
         .as_ref()
         .and_then(|p| fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
-    if force || path != st.config_path || mtime != st.config_mtime {
+        .map(|m| (m.modified().ok(), m.len()));
+    if force || path != st.config_path || stamp != st.config_stamp {
         st.config = load_config_file(path.as_deref());
         st.config_path = path;
-        st.config_mtime = mtime;
+        st.config_stamp = stamp;
     }
 
     let theme_path = default_omarchy_theme_path(xdg_state_home.as_deref(), home.as_deref());
@@ -548,6 +582,7 @@ pub(super) fn reload_config(st: &mut RuntimeState, force: bool) {
         st.omarchy_theme_mtime = theme_mtime;
     }
     st.cached_effective_config = Some(compute_effective_config(st));
+    true
 }
 
 fn compute_effective_config(st: &RuntimeState) -> LumosConfig {
@@ -582,7 +617,10 @@ pub(super) fn current_effective_config() -> LumosConfig {
 }
 
 pub(super) fn refresh_caches(sym: &Symbols, st: &mut RuntimeState, force_path: bool) {
-    reload_config(st, false);
+    if reload_config(st, false) && st.attached {
+        let cfg = effective_config(st);
+        sync_readline_bindings(sym, st, &cfg, false);
+    }
     apply_pending_catalog_load(st);
     if take_tree_cache_dirty() {
         spawn_catalog_cache_load(st);
