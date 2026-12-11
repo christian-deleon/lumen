@@ -35,6 +35,19 @@ sudo_toggle = true
 alias_remind = true
 typo_fix = true
 
+[keybindings]
+accept_suggestion = ["Right", "End", "Ctrl+F"]
+accept_word = ["Alt+Right", "Ctrl+Right", "Alt+F"]
+fuzzy_next = "Alt+N"
+fuzzy_prev = "Alt+P"
+history_up = "Up"
+history_down = "Down"
+history_picker = "Ctrl+R"
+subcommand_tree = "Shift+Tab"
+toggle_sudo = "Alt+S"
+expand_line = "Alt+E"
+typo_fix = "Alt+X"
+
 [alias_expand]
 enabled = true
 preview = true
@@ -104,6 +117,15 @@ destructive_ignore = []
 # picker_preview = "none"
 # picker_scope_dot = "32"
 ```
+
+## Keybindings
+
+Every shortcut under `[keybindings]` accepts a single key string (`"Alt+G"`), an array of key strings (`["Right", "End", "Ctrl+F"]`), or a disable value (`"none"`, `"off"`, `"disabled"`, `""`, `[]`, or `false`). `[keybindings]` is configured in `config.toml` only (no `LUMOS_KEY_*` environment variables) and reloads automatically when `config.toml` is saved or when you run `lumos reload`.
+
+- **Modifiers & named keys:** Case-insensitive `Ctrl` (`Control`, `C-`), `Alt` (`Meta`, `Opt`, `M-`), and `Shift` (`S-`) combined with `+` or `-` (e.g. `"Ctrl+F"`, `"Alt+S"`, `"Alt+Shift+S"`, `"Ctrl+Alt+X"`, `"Ctrl+Shift+Right"`). Named keys include `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `Tab`, `Shift+Tab` (`BackTab`), `Backspace`, `Delete`, `Insert`, `PageUp`, `PageDown`, `F1`–`F12`, and modified `Space` / `Enter` (`"Ctrl+Space"`, `"Alt+Space"`, `"Alt+Enter"`).
+- **Multi-key chords & raw Readline escapes:** Space-separated strokes bind multi-key chords (e.g. `"Ctrl+X s"`, `"Ctrl+X Ctrl+R"`). Strings starting with `\` use GNU Readline escape syntax (`'\e[Z'`, `'\C-x\C-e'`, `'\M-g'`, `'\x1b[27;5;13~'`; prefer single-quoted TOML literal strings so backslashes do not need doubling).
+- **`Tab` ghost acceptance:** `Enter` and `Tab` completion hooks remain active internally, and setting `accept_suggestion = "Tab"` (or `["Right", "Tab"]`) is supported—pressing `Tab` accepts ghost text when at end of line with an active suggestion and falls back to completion otherwise.
+- **Clean restoration & diagnostics:** Disabling or remapping a key restores whatever Readline binding (`~/.inputrc` function, macro, or unbound state) existed before Lumos bound it, without clobbering manual `bind` commands run after `lumos init`. Bare printable characters, bare `Enter`, and bare Readline prefix keys (`Escape`, `Ctrl+X`) are rejected; invalid entries fall back safely to their default, explicit `[keybindings]` entries win over default bindings on collision, and warnings print on `lumos reload` and in `lumos doctor`.
 
 ## Opt-In Settings Disabled by Default
 
