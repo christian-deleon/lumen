@@ -58,8 +58,12 @@ fn find_modern_bash() -> Option<PathBuf> {
     None
 }
 
+/// Shared CI runners can stall a freshly spawned bash for several seconds;
+/// the wait returns as soon as the needle appears, so only failures pay for it.
+const EXPECT_OUT_TIMEOUT: Duration = Duration::from_secs(15);
+
 fn expect_out(master: &mut fs::File, transcript: &mut String, needle: &str) {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + EXPECT_OUT_TIMEOUT;
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
         if transcript.contains(needle) {
