@@ -3,6 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
+use crate::keybindings::KeyAction;
+
 /// Specification for a single configurable option in `config.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfigOption {
@@ -138,6 +140,83 @@ pub const CONFIG_SCHEMA: &[ConfigOption] = &[
         aliases: &[],
         default_toml: "true",
         description: "Offline command/subcommand typo suggestions (inline preview, post-failure hint, Alt+X)",
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::AcceptSuggestion.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::AcceptSuggestion.default_toml(),
+        description: KeyAction::AcceptSuggestion.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::AcceptWord.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::AcceptWord.default_toml(),
+        description: KeyAction::AcceptWord.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::FuzzyNext.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::FuzzyNext.default_toml(),
+        description: KeyAction::FuzzyNext.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::FuzzyPrev.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::FuzzyPrev.default_toml(),
+        description: KeyAction::FuzzyPrev.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::HistoryUp.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::HistoryUp.default_toml(),
+        description: KeyAction::HistoryUp.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::HistoryDown.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::HistoryDown.default_toml(),
+        description: KeyAction::HistoryDown.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::HistoryPicker.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::HistoryPicker.default_toml(),
+        description: KeyAction::HistoryPicker.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::SubcommandTree.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::SubcommandTree.default_toml(),
+        description: KeyAction::SubcommandTree.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::ToggleSudo.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::ToggleSudo.default_toml(),
+        description: KeyAction::ToggleSudo.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::ExpandLine.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::ExpandLine.default_toml(),
+        description: KeyAction::ExpandLine.description(),
+    },
+    ConfigOption {
+        section: Some("keybindings"),
+        key: KeyAction::TypoFix.toml_key(),
+        aliases: &[],
+        default_toml: KeyAction::TypoFix.default_toml(),
+        description: KeyAction::TypoFix.description(),
     },
     ConfigOption {
         section: Some("history"),
@@ -676,6 +755,13 @@ L = \"| less\"
                 .any(|o| o.section == Some("history") && o.key == "dedup_bash_histfile")
         );
         assert!(first.content.contains("# auto_probe = false"));
+        assert!(first.content.contains("[keybindings]\n"));
+        assert!(
+            first
+                .content
+                .contains("# accept_suggestion = [\"Right\", \"End\", \"Ctrl+F\"]")
+        );
+        assert!(first.content.contains("# toggle_sudo = \"Alt+S\""));
         assert!(first.content.contains("[history]\n"));
         assert!(first.content.contains("# dedup_bash_histfile = false"));
         // Existing user values and abbreviations must be preserved untouched.
