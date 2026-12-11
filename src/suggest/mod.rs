@@ -38,6 +38,8 @@ pub struct SuggestContext<'a> {
     pub history: &'a [&'a str],
     pub stats: Option<&'a StatsStore>,
     pub outcomes: Option<&'a HashMap<String, OutcomeStats>>,
+    /// Never-succeeded lines with a working one-edit subcommand twin; skipped by history tiers.
+    pub typo_shadowed: Option<&'a HashSet<String>>,
     pub trees: Option<&'a TreeIndex>,
     pub now: u64,
     pub commands: &'a HashSet<String>,
@@ -98,6 +100,8 @@ pub fn suggest_ghost(ctx: &SuggestContext<'_>) -> Option<String> {
         ctx.history,
         ctx.stats,
         effective_outcomes,
+        ctx.typo_shadowed
+            .or_else(|| ctx.stats.map(StatsStore::typo_shadowed)),
         ctx.aliases,
         ctx.scope_stats,
         ctx.now,
@@ -330,6 +334,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -351,6 +356,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -368,6 +374,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -399,6 +406,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -431,6 +439,7 @@ mod tests {
             stats: None,
             trees: Some(&trees),
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -448,6 +457,7 @@ mod tests {
             stats: None,
             trees: Some(&trees),
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -469,6 +479,7 @@ mod tests {
             stats: Some(&stats),
             trees: Some(&trees),
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -486,6 +497,7 @@ mod tests {
             stats: None,
             trees: Some(&trees),
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -503,6 +515,7 @@ mod tests {
             stats: None,
             trees: Some(&trees),
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -532,6 +545,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -549,6 +563,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -566,6 +581,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -604,6 +620,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now: 1_000,
             commands: &commands,
@@ -659,6 +676,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now: 1_000,
             commands: &commands,
@@ -676,6 +694,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now: 1_000,
             commands: &commands,
@@ -730,6 +749,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -753,6 +773,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -776,6 +797,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -826,6 +848,7 @@ mod tests {
             stats: Some(&stats),
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -849,6 +872,7 @@ mod tests {
             stats: None,
             trees: None,
             outcomes: None,
+            typo_shadowed: None,
             suggest_cfg: None,
             now,
             commands: &commands,
@@ -866,6 +890,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn suggest_ghost_prefers_working_command_over_recent_repeated_failures() {
         let now = 1_700_000_000;
         let commands = cmd_set(&["cargo"]);
@@ -887,6 +912,7 @@ mod tests {
             history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
             stats: Some(&stats),
             outcomes: Some(stats.outcomes()),
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -939,6 +965,7 @@ mod tests {
             history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
             stats: Some(&stats),
             outcomes: Some(stats.outcomes()),
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -963,6 +990,7 @@ mod tests {
             history: &["cargo test -- --nocapture", "cargo test --bad-flag"],
             stats: None,
             outcomes: Some(stats.outcomes()),
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -973,6 +1001,68 @@ mod tests {
             suggest_cfg: Some(&cfg),
         };
         assert_eq!(suggest_ghost(&ctx_recency).as_deref(), Some(" --nocapture"));
+    }
+
+    #[test]
+    fn suggest_ghost_skips_repo_scoped_typo_for_working_global_twin() {
+        let now = 1_700_000_000;
+        let commands = cmd_set(&["tofu"]);
+        let aliases = HashMap::new();
+        let cfg = SuggestConfig::default();
+
+        let mut stats = StatsStore::new();
+        stats.record("tofu apply", now - 90 * 86_400);
+        stats.record_outcome("tofu apply", Some(0));
+        for i in 0..4 {
+            stats.record("tofu appyl", now - 40 + i);
+            stats.record_outcome("tofu appyl", Some(1));
+        }
+        let git_repo = HashMap::from([(
+            "tofu appyl".to_string(),
+            StatEntry {
+                count: 4,
+                last_seen: now - 37,
+            },
+        )]);
+        let git_repo_outcomes = HashMap::from([(
+            "tofu appyl".to_string(),
+            OutcomeStats {
+                total: 4,
+                successes: 0,
+                failures: 4,
+            },
+        )]);
+        let history = ["tofu apply", "tofu appyl"];
+        let scopes = SuggestScopeStats {
+            git_repo: Some(&git_repo),
+            directory: Some(&git_repo),
+            git_repo_outcomes: Some(&git_repo_outcomes),
+            directory_outcomes: Some(&git_repo_outcomes),
+        };
+
+        for (frecency, scoped) in [(true, true), (true, false), (false, true), (false, false)] {
+            let ctx = SuggestContext {
+                line: "tofu ",
+                cursor_byte: "tofu ".len(),
+                history: &history,
+                stats: frecency.then_some(&stats),
+                outcomes: Some(stats.outcomes()),
+                typo_shadowed: Some(stats.typo_shadowed()),
+                trees: None,
+                now,
+                commands: &commands,
+                aliases: &aliases,
+                cwd: None,
+                home: None,
+                scope_stats: scoped.then_some(scopes),
+                suggest_cfg: Some(&cfg),
+            };
+            assert_eq!(
+                suggest_ghost(&ctx).as_deref(),
+                Some("apply"),
+                "frecency={frecency} scoped={scoped}"
+            );
+        }
     }
 
     #[test]
@@ -994,6 +1084,7 @@ mod tests {
             history: &["cargo nextest run new_filter"],
             stats: Some(&stats),
             outcomes: Some(stats.outcomes()),
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -1018,6 +1109,7 @@ mod tests {
             history: &["kubectl logs deploy/other", "kubectl logs -f deploy/api"],
             stats: Some(&stats),
             outcomes: Some(stats.outcomes()),
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -1053,6 +1145,7 @@ mod tests {
             history: &["rm -rf target/debug"],
             stats: Some(&stats_one),
             outcomes: Some(stats_one.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1075,6 +1168,7 @@ mod tests {
                 history: &["rm -rf target/debug"],
                 stats: Some(&stats_two),
                 outcomes: Some(stats_two.outcomes()),
+                typo_shadowed: None,
                 trees: Some(&trees),
                 now,
                 commands: &commands,
@@ -1096,6 +1190,7 @@ mod tests {
             history: &["rm -rf target/debug"],
             stats: Some(&stats_two),
             outcomes: Some(stats_two.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1119,6 +1214,7 @@ mod tests {
             history: &["rm -rf target/debug"],
             stats: Some(&stats_bad_rm),
             outcomes: Some(stats_bad_rm.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1141,6 +1237,7 @@ mod tests {
                 history: &["cp .env.example .env"],
                 stats: Some(&stats_cp),
                 outcomes: Some(stats_cp.outcomes()),
+                typo_shadowed: None,
                 trees: Some(&trees),
                 now,
                 commands: &commands,
@@ -1158,6 +1255,7 @@ mod tests {
             history: &["cp .env.example .env"],
             stats: Some(&stats_cp),
             outcomes: Some(stats_cp.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1182,6 +1280,7 @@ mod tests {
             history: &["cp .env.example .env"],
             stats: Some(&stats_cp_fail),
             outcomes: Some(stats_cp_fail.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1212,6 +1311,7 @@ mod tests {
             history: &["make build && rm -rf dist"],
             stats: Some(&stats_misc),
             outcomes: Some(stats_misc.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1235,6 +1335,7 @@ mod tests {
                 history: &["git push -u origin main", "git push -f origin main"],
                 stats: Some(&stats_misc),
                 outcomes: Some(stats_misc.outcomes()),
+                typo_shadowed: None,
                 trees: Some(&trees),
                 now,
                 commands: &commands,
@@ -1253,6 +1354,7 @@ mod tests {
             history: &["kubectl delete pod foo"],
             stats: Some(&stats_misc),
             outcomes: Some(stats_misc.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1270,6 +1372,7 @@ mod tests {
             history: &["kubectl delete pod foo"],
             stats: Some(&stats_misc),
             outcomes: Some(stats_misc.outcomes()),
+            typo_shadowed: None,
             trees: Some(&trees),
             now,
             commands: &commands,
@@ -1288,6 +1391,7 @@ mod tests {
             history: &[],
             stats: None,
             outcomes: None,
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,
@@ -1305,6 +1409,7 @@ mod tests {
             history: &[],
             stats: None,
             outcomes: None,
+            typo_shadowed: None,
             trees: None,
             now,
             commands: &commands,

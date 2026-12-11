@@ -780,6 +780,115 @@ const fn qwerty_pos(ch: u8) -> Option<(u8, u8)> {
     }
 }
 
+/// Split a single-segment command line around its subcommand slot as
+/// `(before, subcommand, after)`, so two lines that differ only in that word share
+/// `before` and `after`. Free-form arguments are never treated as the slot.
+#[must_use]
+pub fn split_subcommand_slot(line: &str) -> Option<(&str, &str, &str)> {
+    let parsed = parse_shell(line);
+    if parsed.unclosed_quote || parsed.comment_range.is_some() {
+        return None;
+    }
+    let [seg] = parsed.segments.as_slice() else {
+        return None;
+    };
+    if seg.command.as_ref().is_none_or(|c| c.quoted_or_escaped) {
+        return None;
+    }
+    let slot = find_subcommand_slots(line, seg, &[], |_| false, |_, _| false).primary?;
+    Some((&line[..slot.start], &line[slot.clone()], &line[slot.end..]))
+}
+
+/// `true` if `word` is long enough and digit-free enough to be judged as a misspelling:
+/// `web1`/`web2` are distinct names, not typos.
+#[must_use]
+pub fn is_typo_comparable(word: &str) -> bool {
+    word.chars().count() >= 3 && !word.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// `true` if `typed` is a one-edit misspelling of `intended` (insert, delete, substitute, or
+/// adjacent swap).
+#[must_use]
+pub fn is_one_edit_typo(typed: &str, intended: &str) -> bool {
+    typed != intended
+        && is_typo_comparable(typed)
+        && is_typo_comparable(intended)
+        && osa_distance(typed, intended, 1, &mut TypoScratch::default()).is_some()
+}
+
+/// Lowercased `word` plus every single-character deletion of it. Two words are within one
+/// edit of each other only if their key sets intersect, so this indexes typo neighbors
+/// without pairwise comparison.
+#[must_use]
+pub fn one_edit_keys(word: &str) -> Vec<String> {
+    let chars: Vec<char> = word.chars().flat_map(char::to_lowercase).collect();
+    let mut keys = Vec::with_capacity(chars.len() + 1);
+    keys.push(chars.iter().collect::<String>());
+    for skip in 0..chars.len() {
+        let key: String = chars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (i != skip).then_some(*c))
+            .collect();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// Call `found` with each one-edit spelling of an ASCII `word` until it returns `true`.
+/// Inserted and substituted characters come from the subcommand-word alphabet; digits are
+/// skipped because digit-bearing words are never typo twins.
+pub fn any_one_edit_variant(word: &str, mut found: impl FnMut(&str) -> bool) -> bool {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_.:+@%,";
+    if !word.is_ascii() {
+        return false;
+    }
+    let bytes = word.as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(bytes.len() + 1);
+    let mut check = |buf: &[u8]| std::str::from_utf8(buf).is_ok_and(&mut found);
+    for i in 0..bytes.len() {
+        buf.clear();
+        buf.extend_from_slice(&bytes[..i]);
+        buf.extend_from_slice(&bytes[i + 1..]);
+        if check(&buf) {
+            return true;
+        }
+        if i + 1 < bytes.len() {
+            buf.clear();
+            buf.extend_from_slice(bytes);
+            buf.swap(i, i + 1);
+            if check(&buf) {
+                return true;
+            }
+        }
+        for &c in ALPHABET {
+            if c == bytes[i] {
+                continue;
+            }
+            buf.clear();
+            buf.extend_from_slice(bytes);
+            buf[i] = c;
+            if check(&buf) {
+                return true;
+            }
+        }
+    }
+    for i in 0..=bytes.len() {
+        for &c in ALPHABET {
+            buf.clear();
+            buf.extend_from_slice(&bytes[..i]);
+            buf.push(c);
+            buf.extend_from_slice(&bytes[i..]);
+            if check(&buf) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

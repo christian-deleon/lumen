@@ -484,6 +484,7 @@ fn compute_display_ghost(
             history: &hist_refs,
             stats: want_frecency.then_some(&st.stats),
             outcomes: Some(st.stats.outcomes()),
+            typo_shadowed: Some(st.stats.typo_shadowed()),
             trees: Some(&st.tree_index),
             now,
             commands: &st.all_commands,

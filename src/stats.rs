@@ -3,7 +3,7 @@
 //! Maintained as a pure in-memory hot cache during keystrokes and persisted in `lumos.db` via
 //! [`crate::db::StateDb`]; includes read-only `stats.tsv` parsing for one-time migration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,6 +42,18 @@ impl OutcomeStats {
                 self.failures = self.failures.saturating_add(1);
             }
         }
+    }
+
+    /// Has good runs and fails no more often than it works.
+    #[must_use]
+    pub const fn works(self) -> bool {
+        self.good_runs() > 0 && self.failures <= self.good_runs()
+    }
+
+    /// Has failed and never once completed without failing.
+    #[must_use]
+    pub const fn never_succeeded(self) -> bool {
+        self.failures > 0 && self.good_runs() == 0
     }
 
     /// Runs that did not fail (`successes + neutral`), including `0`, `NULL`, and signal exits.
@@ -103,6 +115,16 @@ pub fn adjusted_frecency(
     effective_count * recency_weight * out.reliability()
 }
 
+fn set_membership(set: &mut HashSet<String>, item: &str, present: bool) {
+    if present {
+        if !set.contains(item) {
+            set.insert(item.to_string());
+        }
+    } else {
+        set.remove(item);
+    }
+}
+
 impl StatEntry {
     /// Compute a zoxide-style frecency score combining frequency and recency.
     pub fn frecency(self, now: u64) -> f64 {
@@ -131,6 +153,9 @@ pub struct StatsStore {
     commands: HashMap<String, StatEntry>,
     subcommands: HashMap<String, StatEntry>,
     outcomes: HashMap<String, OutcomeStats>,
+    /// Never-succeeded lines keyed by `"before\0edit-key\0after"` (see `typo::one_edit_keys`).
+    typo_index: HashMap<String, HashSet<String>>,
+    typo_shadowed: HashSet<String>,
 }
 
 impl StatsStore {
@@ -264,7 +289,9 @@ impl StatsStore {
             return;
         }
         self.lines.remove(trimmed);
-        self.outcomes.remove(trimmed);
+        if let Some(old) = self.outcomes.remove(trimmed) {
+            self.update_typo_shadows(trimmed, old.works());
+        }
         let suffix = format!("\t{trimmed}");
         self.dir_lines.retain(|k, _| !k.ends_with(&suffix));
     }
@@ -282,17 +309,93 @@ impl StatsStore {
         if trimmed.is_empty() {
             return;
         }
-        self.outcomes
-            .entry(trimmed.to_string())
-            .or_default()
-            .record(exit_code);
+        let entry = self.outcomes.entry(trimmed.to_string()).or_default();
+        let was_working = entry.works();
+        entry.record(exit_code);
+        self.update_typo_shadows(trimmed, was_working);
     }
 
     pub fn insert_loaded_outcome(&mut self, cmd: &str, outcome: OutcomeStats) {
         if cmd.is_empty() || outcome.total == 0 {
             return;
         }
-        self.outcomes.insert(cmd.to_string(), outcome);
+        let was_working = self
+            .outcomes
+            .insert(cmd.to_string(), outcome)
+            .is_some_and(OutcomeStats::works);
+        self.update_typo_shadows(cmd, was_working);
+    }
+
+    /// Re-evaluate typo shadowing around `line` after its outcome changed or was removed.
+    /// A never-succeeded line is shadowed while a working line one edit away in the subcommand
+    /// slot exists, so ghost suggestions prefer the command that was meant.
+    fn update_typo_shadows(&mut self, line: &str, was_working: bool) {
+        use crate::typo::{is_one_edit_typo, is_typo_comparable, one_edit_keys};
+
+        let Some((before, word, after)) = crate::typo::split_subcommand_slot(line) else {
+            return;
+        };
+        if !is_typo_comparable(word) {
+            return;
+        }
+        let outcome = self.outcomes.get(line).copied();
+        let keys: Vec<String> = one_edit_keys(word)
+            .into_iter()
+            .map(|k| format!("{before}\0{k}\0{after}"))
+            .collect();
+
+        if outcome.is_some_and(OutcomeStats::never_succeeded) {
+            for key in &keys {
+                self.typo_index
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(line.to_string());
+            }
+            let shadowed = self.has_working_twin(before, word, after);
+            set_membership(&mut self.typo_shadowed, line, shadowed);
+        } else {
+            for key in &keys {
+                if let Some(set) = self.typo_index.get_mut(key) {
+                    set.remove(line);
+                    if set.is_empty() {
+                        self.typo_index.remove(key);
+                    }
+                }
+            }
+            self.typo_shadowed.remove(line);
+        }
+
+        let line_works = outcome.is_some_and(OutcomeStats::works);
+        if line_works == was_working {
+            return;
+        }
+        let neighbors: HashSet<String> = keys
+            .iter()
+            .filter_map(|k| self.typo_index.get(k))
+            .flatten()
+            .filter(|typo| typo.as_str() != line)
+            .cloned()
+            .collect();
+        for typo in neighbors {
+            let typo_word = &typo[before.len()..typo.len() - after.len()];
+            if !is_one_edit_typo(typo_word, word) {
+                continue;
+            }
+            let shadowed = line_works || self.has_working_twin(before, typo_word, after);
+            set_membership(&mut self.typo_shadowed, &typo, shadowed);
+        }
+    }
+
+    fn has_working_twin(&self, before: &str, word: &str, after: &str) -> bool {
+        let mut candidate = String::with_capacity(before.len() + word.len() + 1 + after.len());
+        crate::typo::any_one_edit_variant(word, |variant| {
+            candidate.clear();
+            candidate.push_str(before);
+            candidate.push_str(variant);
+            candidate.push_str(after);
+            self.outcomes.get(&candidate).is_some_and(|o| o.works())
+                && crate::typo::is_one_edit_typo(word, variant)
+        })
     }
 
     #[must_use]
@@ -303,6 +406,16 @@ impl StatsStore {
     #[must_use]
     pub fn outcomes(&self) -> &HashMap<String, OutcomeStats> {
         &self.outcomes
+    }
+
+    #[must_use]
+    pub fn typo_shadowed(&self) -> &HashSet<String> {
+        &self.typo_shadowed
+    }
+
+    #[must_use]
+    pub fn is_typo_shadowed(&self, line: &str) -> bool {
+        self.typo_shadowed.contains(line)
     }
 
     pub fn dir_line_score(&self, scope: &str, line: &str, now: u64) -> Option<(f64, u64)> {
@@ -830,6 +943,77 @@ mod tests {
             resolve_git_root(&submod).as_deref(),
             Some(submod.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn typo_shadow_hides_never_succeeded_subcommand_with_working_twin() {
+        let mut store = StatsStore::new();
+        store.record_outcome("tofu apply", Some(0));
+        for _ in 0..4 {
+            store.record_outcome("tofu appyl", Some(1));
+        }
+        store.insert_loaded_outcome(
+            "git push",
+            OutcomeStats {
+                total: 3,
+                successes: 3,
+                failures: 0,
+            },
+        );
+        store.record_outcome("git psuh", Some(1));
+        assert!(store.is_typo_shadowed("tofu appyl"));
+        assert!(store.is_typo_shadowed("git psuh"));
+        assert!(!store.is_typo_shadowed("tofu apply"));
+
+        // One success means it is a real command, not a typo.
+        store.record_outcome("git psuh", Some(0));
+        assert!(!store.is_typo_shadowed("git psuh"));
+
+        // Without the working twin there is nothing to prefer.
+        store.remove_line("tofu apply");
+        assert!(!store.is_typo_shadowed("tofu appyl"));
+
+        // Twin order does not matter: the typo is shadowed once the twin succeeds later.
+        store.record_outcome("tofu apply", Some(0));
+        assert!(store.is_typo_shadowed("tofu appyl"));
+
+        // A twin that now fails more than it works stops vouching for the spelling.
+        store.record_outcome("tofu apply", Some(1));
+        store.record_outcome("tofu apply", Some(1));
+        assert!(!store.is_typo_shadowed("tofu appyl"));
+    }
+
+    #[test]
+    fn typo_shadow_ignores_argument_differences_digits_and_failing_twins() {
+        let mut store = StatsStore::new();
+        // Differences outside the subcommand slot are never twins.
+        store.record_outcome("kubectl logs pod-a", Some(0));
+        store.record_outcome("kubectl logs pod-b", Some(1));
+        store.record_outcome("cargo test", Some(0));
+        store.record_outcome("cargo test -p foo", Some(1));
+        // Slot words differing in digits (hosts, ids) are never twins.
+        store.record_outcome("ssh web1", Some(0));
+        store.record_outcome("ssh web2", Some(1));
+        // A twin that is itself failing is no evidence of a typo.
+        store.record_outcome("make tests", Some(1));
+        store.record_outcome("make test", Some(1));
+        // More than one edit apart is not a twin.
+        store.record_outcome("just check", Some(0));
+        store.record_outcome("just chekc-all", Some(1));
+
+        for line in [
+            "kubectl logs pod-b",
+            "cargo test -p foo",
+            "ssh web2",
+            "make tests",
+            "make test",
+            "just chekc-all",
+        ] {
+            assert!(
+                !store.is_typo_shadowed(line),
+                "{line} should not be shadowed"
+            );
+        }
     }
 
     #[test]
