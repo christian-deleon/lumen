@@ -14,14 +14,11 @@ use crate::db::{
 };
 use crate::fs_util::{atomic_write_config_preserving_symlink, should_persist_state};
 use crate::history::{HistoryStore, dedup_history_file};
+use crate::keybindings::resolve_bindings;
 use crate::stats::{StatsStore, now_epoch};
 
-use super::keys::{
-    on_accept_line, on_end_or_accept, on_expand_line, on_forward_or_accept,
-    on_forward_word_or_accept, on_fuzzy_next, on_fuzzy_prev, on_history_down, on_history_up,
-    on_toggle_sudo, on_typo_fix,
-};
-use super::pickers::{on_display_matches, on_history_picker, on_subcommand_tree};
+use super::keys::{restore_all_readline_bindings, sync_readline_bindings};
+use super::pickers::on_display_matches;
 use super::redisplay::on_redisplay;
 use super::state::{
     RuntimeState, effective_config, lock_state, refresh_caches, reload_config, set_attached,
@@ -65,7 +62,7 @@ fn cmd_init() -> c_int {
     sym.ensure_readline_initialized();
     pin_self_dso();
     sym.install_hooks(on_redisplay, on_display_matches);
-    bind_readline_keys(sym, &cfg);
+    sync_readline_bindings(sym, &mut st, &cfg, true);
 
     refresh_caches(sym, &mut st, true);
     init_stats_and_history(sym, &mut st, &cfg);
@@ -82,109 +79,11 @@ pub(super) fn unload_lumos() {
         return;
     };
     sym.uninstall_hooks();
-    restore_readline_keys(sym);
     let mut st = lock_state();
+    restore_all_readline_bindings(sym, &mut st);
     st.clear_suggestions();
     st.empty_prompt_prediction = None;
     st.attached = false;
-}
-
-fn bind_readline_keys(sym: &Symbols, cfg: &LumosConfig) {
-    // Bind full interactive keyset across Emacs and Vi insert keymaps so `set -o vi`
-    // before or after `lumos init` works seamlessly.
-    for map in [c"emacs", c"vi-insert"] {
-        for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
-            sym.bind_keyseq_in_map(map, seq, on_forward_or_accept);
-        }
-        for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
-            sym.bind_keyseq_in_map(map, seq, on_end_or_accept);
-        }
-        for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
-            sym.bind_keyseq_in_map(map, seq, on_forward_word_or_accept);
-        }
-        for seq in [c"\x1b[A", c"\x1bOA"] {
-            sym.bind_keyseq_in_map(map, seq, on_history_up);
-        }
-        for seq in [c"\x1b[B", c"\x1bOB"] {
-            sym.bind_keyseq_in_map(map, seq, on_history_down);
-        }
-        sym.bind_keyseq_in_map(map, c"\x1bs", on_toggle_sudo);
-        sym.bind_keyseq_in_map(map, c"\x1be", on_expand_line);
-        sym.bind_keyseq_in_map(map, c"\x1bx", on_typo_fix);
-        sym.bind_keyseq_in_map(map, c"\x1bn", on_fuzzy_next);
-        sym.bind_keyseq_in_map(map, c"\x1bp", on_fuzzy_prev);
-
-        if cfg.features.history_picker {
-            sym.bind_keyseq_in_map(map, c"\x12", on_history_picker);
-        }
-        sym.bind_keyseq_in_map(map, c"\x1b[Z", on_subcommand_tree);
-        if cfg.features.tab_picker {
-            // Use standard `complete` (not `menu-complete`, which caches cycle state across Tabs).
-            sym.bind_keyseq_in_map(map, c"\t", sym.rl_complete);
-        }
-        for seq in [c"\r", c"\n"] {
-            sym.bind_keyseq_in_map(map, seq, on_accept_line);
-        }
-    }
-
-    // Bind non-conflicting hooks in Vi command (normal) mode so Enter clears ghost text,
-    // runs expansions, and records history/stats, and Ctrl+R / arrows / Shift+Tab work there too.
-    let vi_cmd = c"vi-command";
-    for seq in [c"\r", c"\n"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, on_accept_line);
-    }
-    for seq in [c"\x1b[A", c"\x1bOA"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, on_history_up);
-    }
-    for seq in [c"\x1b[B", c"\x1bOB"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, on_history_down);
-    }
-    if cfg.features.history_picker {
-        sym.bind_keyseq_in_map(vi_cmd, c"\x12", on_history_picker);
-    }
-    sym.bind_keyseq_in_map(vi_cmd, c"\x1b[Z", on_subcommand_tree);
-    sym.bind_keyseq_in_map(vi_cmd, c"\x1bs", on_toggle_sudo);
-    sym.bind_keyseq_in_map(vi_cmd, c"\x1be", on_expand_line);
-    sym.bind_keyseq_in_map(vi_cmd, c"\x1bx", on_typo_fix);
-}
-
-fn restore_readline_keys(sym: &Symbols) {
-    for map in [c"emacs", c"vi-insert"] {
-        for seq in [c"\x1b[C", c"\x1bOC", c"\x06"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_forward_char);
-        }
-        for seq in [c"\x1b[F", c"\x1bOF", c"\x1b[4~"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_end_of_line);
-        }
-        for seq in [c"\x1bf", c"\x1b[1;3C", c"\x1b[1;5C"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_forward_word);
-        }
-        for seq in [c"\x1b[A", c"\x1bOA"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_get_previous_history);
-        }
-        for seq in [c"\x1b[B", c"\x1bOB"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_get_next_history);
-        }
-        if let Some(rev) = sym.rl_reverse_search_history {
-            sym.bind_keyseq_in_map(map, c"\x12", rev);
-        }
-        for seq in [c"\r", c"\n"] {
-            sym.bind_keyseq_in_map(map, seq, sym.rl_newline);
-        }
-    }
-    let vi_cmd = c"vi-command";
-    for seq in [c"\r", c"\n"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_newline);
-    }
-    for seq in [c"\x1b[A", c"\x1bOA"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_get_previous_history);
-    }
-    for seq in [c"\x1b[B", c"\x1bOB"] {
-        sym.bind_keyseq_in_map(vi_cmd, seq, sym.rl_get_next_history);
-    }
-    if let Some(rev) = sym.rl_reverse_search_history {
-        sym.bind_keyseq_in_map(vi_cmd, c"\x12", rev);
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -324,24 +223,37 @@ fn expansion_fingerprint(aliases: &HashMap<String, String>, cfg: &LumosConfig) -
 }
 
 fn cmd_reload() -> c_int {
-    let mut st = lock_state();
-    reload_config(&mut st, true);
-    if let Some(sym) = symbols() {
-        refresh_caches(sym, &mut st, true);
-    }
-    let cfg = effective_config(&st);
-    sync_hot_cache_from_db(&mut st);
-    if cfg.history.enabled && cfg.history.expand_historical {
-        let aliases_snapshot = st.aliases_map.clone();
-        if let Some(ref mut db) = st.db
-            && db.expand_all(&aliases_snapshot, &cfg).unwrap_or(0) > 0
-            && let Ok((hist, stats)) = db.load_hot_cache()
-        {
-            st.history = hist;
-            st.stats = stats;
-            st.invalidate_history_cache();
+    let warnings = {
+        let mut st = lock_state();
+        reload_config(&mut st, true);
+        let cfg = effective_config(&st);
+        if let Some(sym) = symbols() {
+            if st.attached {
+                sync_readline_bindings(sym, &mut st, &cfg, true);
+            }
+            refresh_caches(sym, &mut st, true);
         }
-        st.expand_session_commands(&aliases_snapshot, &cfg);
+        sync_hot_cache_from_db(&mut st);
+        if cfg.history.enabled && cfg.history.expand_historical {
+            let aliases_snapshot = st.aliases_map.clone();
+            if let Some(ref mut db) = st.db
+                && db.expand_all(&aliases_snapshot, &cfg).unwrap_or(0) > 0
+                && let Ok((hist, stats)) = db.load_hot_cache()
+            {
+                st.history = hist;
+                st.stats = stats;
+                st.invalidate_history_cache();
+            }
+            st.expand_session_commands(&aliases_snapshot, &cfg);
+        }
+        if st.attached {
+            st.bindings.all_warnings()
+        } else {
+            resolve_bindings(&cfg.keybindings, &cfg.features).warnings
+        }
+    };
+    for warning in warnings {
+        eprintln!("lumos: warning: {warning}");
     }
     EXECUTION_SUCCESS
 }
@@ -405,10 +317,20 @@ fn cmd_doctor() -> c_int {
         .unwrap_or_else(|| "unknown".to_string());
     let hook_ok = sym_opt.is_some_and(|s| s.is_redisplay_hook_active(on_redisplay));
 
-    let (attached, cfg_path_opt, db_path, theme_info) = {
+    let (attached, cfg_path_opt, db_path, theme_info, kb_warnings) = {
         let mut st = lock_state();
         reload_config(&mut st, false);
         let cfg = effective_config(&st);
+        if st.attached
+            && let Some(sym) = symbols()
+        {
+            sync_readline_bindings(sym, &mut st, &cfg, false);
+        }
+        let kb_warnings = if st.attached {
+            st.bindings.all_warnings()
+        } else {
+            resolve_bindings(&cfg.keybindings, &cfg.features).warnings
+        };
         let theme_info = match (&st.omarchy_theme_path, &st.omarchy_theme_mode) {
             (Some(p), Some(m)) => format!("{:?} (omarchy {m}: {})", cfg.theme, p.display()),
             (Some(p), None) => format!("{:?} (omarchy: {})", cfg.theme, p.display()),
@@ -421,6 +343,7 @@ fn cmd_doctor() -> c_int {
                 .as_ref()
                 .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
             theme_info,
+            kb_warnings,
         )
     };
     let cfg_path = cfg_path_opt
@@ -451,6 +374,9 @@ fn cmd_doctor() -> c_int {
             }
             Ok(_) => {}
         }
+    }
+    for warning in &kb_warnings {
+        println!("  keybindings_warning: {warning}");
     }
     println!("  state_db:        {db_path}");
     if attached && !hook_ok {
@@ -556,6 +482,12 @@ fn cmd_config_sync() -> c_int {
             Ok(written) => {
                 let mut st = lock_state();
                 reload_config(&mut st, true);
+                if st.attached
+                    && let Some(sym) = symbols()
+                {
+                    let cfg = effective_config(&st);
+                    sync_readline_bindings(sym, &mut st, &cfg, false);
+                }
                 println!(
                     "lumos: added {} commented option(s) to {}",
                     res.added.len(),
@@ -574,6 +506,12 @@ fn cmd_config_sync() -> c_int {
             Ok(written) => {
                 let mut st = lock_state();
                 reload_config(&mut st, true);
+                if st.attached
+                    && let Some(sym) = symbols()
+                {
+                    let cfg = effective_config(&st);
+                    sync_readline_bindings(sym, &mut st, &cfg, false);
+                }
                 println!(
                     "lumos: created {} with commented defaults",
                     written.display()

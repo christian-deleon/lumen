@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+pub use crate::keybindings::KeybindingsConfig;
+
 /// Palette source selection (`theme = "auto" | "omarchy" | "ansi"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -31,6 +33,7 @@ pub struct LumosConfig {
     pub colors: ColorsConfig,
     pub history: HistoryConfig,
     pub suggest: SuggestConfig,
+    pub keybindings: KeybindingsConfig,
 }
 
 /// Configuration for failure-aware suggestion ranking and destructive command gating.
@@ -1067,5 +1070,59 @@ destructive_ignore = ["cp"]
         assert!(rendered.contains("# destructive_min_chars = 2"));
         assert!(rendered.contains("# destructive_extra = []"));
         assert!(rendered.contains("# destructive_ignore = []"));
+    }
+
+    #[test]
+    fn keybindings_config_parses_in_lumos_config_stays_toml_only_and_syncs_schema() {
+        use crate::keybindings::{KeyAction, resolve_bindings};
+
+        let mut cfg = parse_config(
+            r#"
+[keybindings]
+toggle_sudo = "Alt+G"
+typo_fix = ["Alt+T", "Ctrl+X t"]
+history_picker = "none"
+expand_line = "Alt+Bogus"
+"#,
+        );
+        assert!(cfg.keybindings.is_explicit(KeyAction::ToggleSudo));
+        assert_eq!(
+            cfg.keybindings.bindings(KeyAction::ToggleSudo)[0].raw_bytes,
+            b"\x1bg"
+        );
+        assert_eq!(cfg.keybindings.bindings(KeyAction::TypoFix).len(), 2);
+        assert_eq!(cfg.keybindings.bindings(KeyAction::HistoryPicker).len(), 0);
+        // Invalid spec falls back to default Alt+E and records a warning.
+        assert_eq!(
+            cfg.keybindings.bindings(KeyAction::ExpandLine)[0].raw_bytes,
+            b"\x1be"
+        );
+        assert_eq!(cfg.keybindings.warnings().len(), 1);
+
+        // `[keybindings]` is TOML-only: LUMOS_KEY_* env vars must not alter bindings.
+        let env: HashMap<&str, &str> = HashMap::from([("LUMOS_KEY_TOGGLE_SUDO", "Alt+Z")]);
+        apply_env_overrides(&mut cfg, |k| env.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            cfg.keybindings.bindings(KeyAction::ToggleSudo)[0].raw_bytes,
+            b"\x1bg"
+        );
+
+        let plan = resolve_bindings(&cfg.keybindings, &cfg.features);
+        assert_eq!(plan.display_label(KeyAction::TypoFix), Some("Alt+T"));
+
+        // Every KeyAction::ALL entry must be present in CONFIG_SCHEMA under `[keybindings]`.
+        let rendered = schema::render_default_config();
+        assert!(rendered.contains("[keybindings]\n"));
+        for &action in KeyAction::ALL {
+            assert!(
+                rendered.contains(&format!(
+                    "# {} = {}",
+                    action.toml_key(),
+                    action.default_toml()
+                )),
+                "missing schema entry for {}",
+                action.toml_key()
+            );
+        }
     }
 }

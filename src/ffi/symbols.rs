@@ -8,8 +8,26 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::keybindings::KeymapId;
+
 pub(super) const EXECUTION_SUCCESS: c_int = 0;
 pub(super) const EXECUTION_FAILURE: c_int = 1;
+
+const RL_ISFUNC: c_int = 0;
+const RL_ISKMAP: c_int = 1;
+const RL_ISMACR: c_int = 2;
+
+#[derive(Clone)]
+pub(super) enum SavedBinding {
+    Func(RlCommandFn),
+    Macro(CString),
+    Unbound,
+}
+
+pub(super) enum RawBinding {
+    Saved(SavedBinding),
+    Keymap,
+}
 
 // Readline state flags that own the prompt/message area; skip overpainting while active.
 pub(super) const RL_STATE_MOREINPUT: libc::c_ulong = 0x0000_0040;
@@ -62,11 +80,23 @@ pub(super) struct Symbols {
     pub(super) rl_replace_line: unsafe extern "C" fn(*const c_char, c_int),
     pub(super) rl_bind_keyseq: unsafe extern "C" fn(*const c_char, RlCommandFn) -> c_int,
     pub(super) rl_get_keymap_by_name: Option<unsafe extern "C" fn(*const c_char) -> *mut c_void>,
+    pub(super) rl_get_keymap: Option<unsafe extern "C" fn() -> *mut c_void>,
     pub(super) rl_bind_keyseq_in_map:
         Option<unsafe extern "C" fn(*const c_char, RlCommandFn, *mut c_void) -> c_int>,
+    pub(super) rl_generic_bind:
+        Option<unsafe extern "C" fn(c_int, *const c_char, *mut c_char, *mut c_void) -> c_int>,
+    pub(super) rl_function_of_keyseq_len:
+        Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void, *mut c_int) -> *mut c_void>,
+    pub(super) rl_function_of_keyseq:
+        Option<unsafe extern "C" fn(*const c_char, *mut c_void, *mut c_int) -> *mut c_void>,
+    pub(super) rl_executing_keyseq: Option<*const *const c_char>,
+    pub(super) rl_key_sequence_length: Option<*const c_int>,
+    pub(super) rl_trim_arg_from_keyseq:
+        Option<unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int>,
+    pub(super) rl_insert: Option<RlCommandFn>,
+    pub(super) rl_push_macro_input: Option<unsafe extern "C" fn(*mut c_char)>,
     pub(super) rl_forward_char: RlCommandFn,
     pub(super) rl_forward_word: RlCommandFn,
-    pub(super) rl_end_of_line: RlCommandFn,
     pub(super) rl_newline: RlCommandFn,
     pub(super) rl_get_previous_history: RlCommandFn,
     pub(super) rl_get_next_history: RlCommandFn,
@@ -89,6 +119,7 @@ pub(super) struct Symbols {
     pub(super) find_function: unsafe extern "C" fn(*const c_char) -> *const c_void,
     pub(super) find_alias: unsafe extern "C" fn(*const c_char) -> *const AliasEntry,
     pub(super) all_aliases: Option<unsafe extern "C" fn() -> *mut *const AliasEntry>,
+    pub(super) xmalloc: Option<unsafe extern "C" fn(usize) -> *mut c_void>,
     pub(super) xfree: Option<unsafe extern "C" fn(*mut c_void)>,
     pub(super) get_string_value: unsafe extern "C" fn(*const c_char) -> *const c_char,
     pub(super) last_command_exit_value: Option<*mut c_int>,
@@ -179,13 +210,37 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"rl_get_keymap_by_name",
             unsafe extern "C" fn(*const c_char) -> *mut c_void
         ),
+        rl_get_keymap: opt_sym_fn!(c"rl_get_keymap", unsafe extern "C" fn() -> *mut c_void),
         rl_bind_keyseq_in_map: opt_sym_fn!(
             c"rl_bind_keyseq_in_map",
             unsafe extern "C" fn(*const c_char, RlCommandFn, *mut c_void) -> c_int
         ),
+        rl_generic_bind: opt_sym_fn!(
+            c"rl_generic_bind",
+            unsafe extern "C" fn(c_int, *const c_char, *mut c_char, *mut c_void) -> c_int
+        ),
+        rl_function_of_keyseq_len: opt_sym_fn!(
+            c"rl_function_of_keyseq_len",
+            unsafe extern "C" fn(*const c_char, usize, *mut c_void, *mut c_int) -> *mut c_void
+        ),
+        rl_function_of_keyseq: opt_sym_fn!(
+            c"rl_function_of_keyseq",
+            unsafe extern "C" fn(*const c_char, *mut c_void, *mut c_int) -> *mut c_void
+        ),
+        rl_executing_keyseq: unsafe {
+            lookup(c"rl_executing_keyseq").map(|p| p.cast_const().cast::<*const c_char>())
+        },
+        rl_key_sequence_length: unsafe {
+            lookup(c"rl_key_sequence_length").map(|p| p.cast_const().cast::<c_int>())
+        },
+        rl_trim_arg_from_keyseq: opt_sym_fn!(
+            c"rl_trim_arg_from_keyseq",
+            unsafe extern "C" fn(*const c_char, usize, *mut c_void) -> c_int
+        ),
+        rl_insert: opt_sym_fn!(c"rl_insert", RlCommandFn),
+        rl_push_macro_input: opt_sym_fn!(c"rl_push_macro_input", unsafe extern "C" fn(*mut c_char)),
         rl_forward_char: sym_fn!(c"rl_forward_char", RlCommandFn),
         rl_forward_word: sym_fn!(c"rl_forward_word", RlCommandFn),
-        rl_end_of_line: sym_fn!(c"rl_end_of_line", RlCommandFn),
         rl_newline: sym_fn!(c"rl_newline", RlCommandFn),
         rl_get_previous_history: sym_fn!(c"rl_get_previous_history", RlCommandFn),
         rl_get_next_history: sym_fn!(c"rl_get_next_history", RlCommandFn),
@@ -234,6 +289,7 @@ unsafe fn resolve_symbols() -> Option<Symbols> {
             c"all_aliases",
             unsafe extern "C" fn() -> *mut *const AliasEntry
         ),
+        xmalloc: opt_sym_fn!(c"xmalloc", unsafe extern "C" fn(usize) -> *mut c_void),
         xfree: opt_sym_fn!(c"xfree", unsafe extern "C" fn(*mut c_void)),
         get_string_value: sym_fn!(
             c"get_string_value",
@@ -523,6 +579,164 @@ impl Symbols {
             }
         }
         self.bind_keyseq(seq, handler);
+    }
+
+    pub(super) fn supports_nul_keyseq_query(&self) -> bool {
+        self.rl_function_of_keyseq_len.is_some()
+    }
+
+    fn keymap_ptr(&self, map: KeymapId) -> Option<*mut c_void> {
+        let get_map = self.rl_get_keymap_by_name?;
+        let ptr = unsafe { get_map(map.c_name().as_ptr()) };
+        (!ptr.is_null()).then_some(ptr)
+    }
+
+    fn alloc_readline_cstr(&self, cstr: &CStr) -> Option<*mut c_char> {
+        let bytes = cstr.to_bytes_with_nul();
+        let raw = if let Some(xm) = self.xmalloc {
+            unsafe { xm(bytes.len()) }
+        } else {
+            unsafe { libc::malloc(bytes.len()) }
+        };
+        if raw.is_null() {
+            return None;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.cast::<u8>(), bytes.len());
+        }
+        Some(raw.cast::<c_char>())
+    }
+
+    pub(super) fn read_binding_in_map(
+        &self,
+        map: KeymapId,
+        raw_bytes: &[u8],
+    ) -> Option<RawBinding> {
+        let map_ptr = self.keymap_ptr(map)?;
+        let mut entry_type: c_int = -1;
+        let ptr = if let Some(fn_len) = self.rl_function_of_keyseq_len {
+            unsafe {
+                fn_len(
+                    raw_bytes.as_ptr().cast::<c_char>(),
+                    raw_bytes.len(),
+                    map_ptr,
+                    &raw mut entry_type,
+                )
+            }
+        } else {
+            let fn_cstr = self.rl_function_of_keyseq?;
+            let cstr = CString::new(raw_bytes).ok()?;
+            unsafe { fn_cstr(cstr.as_ptr(), map_ptr, &raw mut entry_type) }
+        };
+
+        if ptr.is_null() {
+            return if entry_type == RL_ISKMAP {
+                Some(RawBinding::Keymap)
+            } else {
+                Some(RawBinding::Saved(SavedBinding::Unbound))
+            };
+        }
+
+        match entry_type {
+            RL_ISKMAP => Some(RawBinding::Keymap),
+            RL_ISMACR => {
+                let cstr = unsafe { CStr::from_ptr(ptr.cast::<c_char>()) }.to_owned();
+                Some(RawBinding::Saved(SavedBinding::Macro(cstr)))
+            }
+            _ => {
+                let func = unsafe { std::mem::transmute::<*mut c_void, RlCommandFn>(ptr) };
+                Some(RawBinding::Saved(SavedBinding::Func(func)))
+            }
+        }
+    }
+
+    pub(super) fn restore_binding_in_map(
+        &self,
+        map: KeymapId,
+        rl_keyseq: &str,
+        saved: &SavedBinding,
+    ) -> bool {
+        let Ok(c_seq) = CString::new(rl_keyseq) else {
+            return false;
+        };
+        if let (Some(map_ptr), Some(generic_bind)) = (self.keymap_ptr(map), self.rl_generic_bind) {
+            return match saved {
+                SavedBinding::Func(func) => unsafe {
+                    generic_bind(
+                        RL_ISFUNC,
+                        c_seq.as_ptr(),
+                        (*func as *const ()).cast_mut().cast::<c_char>(),
+                        map_ptr,
+                    ) == 0
+                },
+                SavedBinding::Unbound => unsafe {
+                    generic_bind(RL_ISFUNC, c_seq.as_ptr(), std::ptr::null_mut(), map_ptr) == 0
+                },
+                SavedBinding::Macro(cstr) => {
+                    let Some(buf) = self.alloc_readline_cstr(cstr) else {
+                        return false;
+                    };
+                    // `rl_generic_bind(ISMACR, ...)` takes ownership of `buf` and calls `xfree(buf)`
+                    // even if keyseq translation fails (-1).
+                    unsafe { generic_bind(RL_ISMACR, c_seq.as_ptr(), buf, map_ptr) == 0 }
+                }
+            };
+        }
+        if let SavedBinding::Func(func) = saved {
+            self.bind_keyseq_in_map(map.c_name(), &c_seq, *func);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn push_macro(&self, cstr: &CStr) {
+        if let Some(push_fn) = self.rl_push_macro_input
+            && let Some(buf) = self.alloc_readline_cstr(cstr)
+        {
+            unsafe {
+                push_fn(buf);
+            }
+        }
+    }
+
+    pub(super) fn is_self_insert(&self, func: RlCommandFn) -> bool {
+        self.rl_insert
+            .is_some_and(|ins| std::ptr::fn_addr_eq(func, ins))
+    }
+
+    pub(super) fn reset_last_func(&self) {
+        if let Some(last_ptr) = self.rl_last_func {
+            unsafe {
+                *last_ptr = None;
+            }
+        }
+    }
+
+    pub(super) fn executing_key_context(&self) -> Option<(KeymapId, Vec<u8>)> {
+        let active_map = unsafe { (self.rl_get_keymap?)() };
+        if active_map.is_null() {
+            return None;
+        }
+        let keymap = KeymapId::ALL
+            .iter()
+            .copied()
+            .find(|&id| self.keymap_ptr(id) == Some(active_map))?;
+
+        let seq_ptr = unsafe { *self.rl_executing_keyseq? };
+        let len_raw = unsafe { *self.rl_key_sequence_length? };
+        if seq_ptr.is_null() || len_raw <= 0 {
+            return None;
+        }
+        let len = usize::try_from(len_raw).ok()?;
+        let slice = unsafe { std::slice::from_raw_parts(seq_ptr.cast::<u8>(), len) };
+        let start = self
+            .rl_trim_arg_from_keyseq
+            .and_then(|trim_fn| {
+                let offset = unsafe { trim_fn(seq_ptr, len, active_map) };
+                usize::try_from(offset).ok().filter(|&o| o < len)
+            })
+            .unwrap_or(0);
+        Some((keymap, slice[start..len].to_vec()))
     }
 
     pub(super) fn current_buffer(&self) -> Option<(String, usize)> {

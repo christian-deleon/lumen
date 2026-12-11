@@ -37,7 +37,7 @@ just install-local    # Build release lumos.so + loader into ~/.local/ (open she
 ## Coupling & gotchas
 
 - **Adding or changing a config option:** `config.toml` (`~/.config/lumos/config.toml`, overridden by `LUMOS_CONFIG`) auto-reloads on mtime change and `lumos reload`; `LUMOS_*` environment variables always override file values, and malformed TOML falls back to defaults. Wire every option across `LumosConfig` (`src/config.rs`), `CONFIG_SCHEMA` (`src/config/schema.rs`), its `LUMOS_*` env override, `lumos status` (for feature toggles), and `docs/configuration.md`.
-- **Adding or changing a Readline keybinding:** Bind across `emacs`, `vi-insert`, and (where non-conflicting) `vi-command` in `bind_readline_keys`, restore stock bindings in `restore_readline_keys` (`enable -d lumos`), cover FFI/terminal behavior in `tests/bash_pty.rs`, and update `README.md`.
+- **Adding or changing a Readline keybinding:** Wire the action across `KeyAction` (`src/keybindings.rs`), `CONFIG_SCHEMA` (`src/config/schema.rs`), and `handler_for_target` (`src/ffi/keys.rs`) so `sync_readline_bindings` / `restore_all_readline_bindings` manage `emacs`, `vi-insert`, and (where non-conflicting) `vi-command` and restore saved bindings on reload/`enable -d lumos`; cover FFI/terminal behavior in `tests/bash_pty.rs`, and update `docs/configuration.md` and `README.md`.
 - **Releases:** Never hand-bump versions or create git tags manually; use `just release-prep <patch|minor|major|X.Y.Z>` for the release PR and `just release-tag [ref]` after merge.
 
 ## Deeper docs (load only when relevant)

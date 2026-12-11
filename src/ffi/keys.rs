@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
@@ -15,19 +15,239 @@ use crate::expand::expand_line;
 use crate::history::{
     contains_secret, should_ignore_history_line, trim_trailing_unescaped_whitespace,
 };
+use crate::keybindings::{
+    BindingPlan, BindingTarget, KeyAction, KeymapId, PlannedBinding, resolve_bindings,
+};
 use crate::render::{has_terminal_control_chars, sanitize_for_terminal};
 use crate::stats::now_epoch;
 use crate::suggest::next_suggestion_word;
 use crate::typo::{TypoContext, suggest_typo_fix};
 
+use super::pickers::{on_history_picker, on_subcommand_tree};
 use super::redisplay::{on_redisplay, suppress_ghost_and_redisplay};
 use super::state::{
-    PendingExecution, current_effective_config, effective_config, ensure_history_lines_cache,
-    is_attached, lock_state, refresh_caches, try_lock_state,
+    ActiveBinding, BindingRegistry, PendingExecution, RuntimeState, current_effective_config,
+    effective_config, ensure_history_lines_cache, is_attached, lock_state, refresh_caches,
+    try_lock_state,
 };
-use super::symbols::{Symbols, no_color_enabled, shell_var, symbols, term_is_linux};
+use super::symbols::{
+    RawBinding, RlCommandFn, SavedBinding, Symbols, no_color_enabled, shell_var, symbols,
+    term_is_linux,
+};
 
-pub(super) unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -> c_int {
+pub(super) fn sync_readline_bindings(
+    sym: &Symbols,
+    st: &mut RuntimeState,
+    cfg: &LumosConfig,
+    force: bool,
+) {
+    let plan = resolve_bindings(&cfg.keybindings, &cfg.features);
+    apply_binding_plan(sym, &mut st.bindings, plan, force);
+}
+
+pub(super) fn restore_all_readline_bindings(sym: &Symbols, st: &mut RuntimeState) {
+    apply_binding_plan(sym, &mut st.bindings, BindingPlan::default(), true);
+    st.bindings.applied_plan = None;
+}
+
+fn handler_for_target(sym: &Symbols, target: BindingTarget) -> RlCommandFn {
+    match target {
+        BindingTarget::AcceptLine => on_accept_line,
+        BindingTarget::TabComplete => sym.rl_complete,
+        BindingTarget::Action(action) => match action {
+            KeyAction::AcceptSuggestion => on_accept_suggestion,
+            KeyAction::AcceptWord => on_accept_word,
+            KeyAction::FuzzyNext => on_fuzzy_next,
+            KeyAction::FuzzyPrev => on_fuzzy_prev,
+            KeyAction::HistoryUp => on_history_up,
+            KeyAction::HistoryDown => on_history_down,
+            KeyAction::HistoryPicker => on_history_picker,
+            KeyAction::SubcommandTree => on_subcommand_tree,
+            KeyAction::ToggleSudo => on_toggle_sudo,
+            KeyAction::ExpandLine => on_expand_line,
+            KeyAction::TypoFix => on_typo_fix,
+        },
+    }
+}
+
+fn is_lumos_callback(func: RlCommandFn) -> bool {
+    [
+        on_accept_line as RlCommandFn,
+        on_accept_suggestion,
+        on_accept_word,
+        on_fuzzy_next,
+        on_fuzzy_prev,
+        on_history_up,
+        on_history_down,
+        on_history_picker,
+        on_subcommand_tree,
+        on_toggle_sudo,
+        on_expand_line,
+        on_typo_fix,
+    ]
+    .into_iter()
+    .any(|cb| std::ptr::fn_addr_eq(func, cb))
+}
+
+fn apply_binding_plan(sym: &Symbols, reg: &mut BindingRegistry, plan: BindingPlan, force: bool) {
+    if !force && reg.applied_plan.as_ref() == Some(&plan) {
+        return;
+    }
+
+    let desired: HashMap<(KeymapId, Vec<u8>), (&PlannedBinding, RlCommandFn)> = plan
+        .bindings
+        .iter()
+        .map(|b| {
+            (
+                (b.keymap, b.seq.raw_bytes.clone()),
+                (b, handler_for_target(sym, b.target)),
+            )
+        })
+        .collect();
+
+    let removed_keys: Vec<(KeymapId, Vec<u8>)> = reg
+        .active
+        .keys()
+        .filter(|k| !desired.contains_key(*k))
+        .cloned()
+        .collect();
+
+    for key in removed_keys {
+        if let Some(prev) = reg.active.remove(&key) {
+            let saved = reg.saved.remove(&key);
+            let still_owned = match sym.read_binding_in_map(key.0, &key.1) {
+                Some(RawBinding::Saved(SavedBinding::Func(cur))) => {
+                    std::ptr::fn_addr_eq(cur, prev.handler)
+                }
+                None => true,
+                _ => false,
+            };
+            if still_owned && let Some(ref orig) = saved {
+                let _ = sym.restore_binding_in_map(key.0, &prev.rl_keyseq, orig);
+            }
+        }
+    }
+
+    let mut runtime_warnings = Vec::new();
+    let mut reported_runtime: HashSet<Vec<u8>> = HashSet::new();
+
+    for planned in &plan.bindings {
+        let key = (planned.keymap, planned.seq.raw_bytes.clone());
+        let handler = handler_for_target(sym, planned.target);
+        if !force
+            && reg
+                .active
+                .get(&key)
+                .is_some_and(|a| std::ptr::fn_addr_eq(a.handler, handler))
+        {
+            continue;
+        }
+        if planned.seq.raw_bytes.contains(&0) && !sym.supports_nul_keyseq_query() {
+            if reported_runtime.insert(planned.seq.raw_bytes.clone()) {
+                runtime_warnings.push(format!(
+                    "keybindings: {:?} contains NUL byte not supported by this Readline build",
+                    planned.seq.display
+                ));
+            }
+            continue;
+        }
+
+        match sym.read_binding_in_map(planned.keymap, &planned.seq.raw_bytes) {
+            Some(RawBinding::Keymap) => {
+                if reported_runtime.insert(planned.seq.raw_bytes.clone()) {
+                    runtime_warnings.push(format!(
+                        "keybindings: refusing to overwrite Readline prefix keymap {:?} in {}",
+                        planned.seq.display,
+                        planned.keymap.name()
+                    ));
+                }
+                continue;
+            }
+            Some(RawBinding::Saved(cur_saved)) => {
+                let is_own = matches!(cur_saved, SavedBinding::Func(f) if is_lumos_callback(f));
+                if !is_own {
+                    reg.saved.entry(key.clone()).or_insert(cur_saved);
+                }
+            }
+            None => {}
+        }
+
+        if let Ok(c_seq) = CString::new(planned.seq.rl_keyseq.as_str()) {
+            sym.bind_keyseq_in_map(planned.keymap.c_name(), &c_seq, handler);
+            reg.active.insert(
+                key,
+                ActiveBinding {
+                    rl_keyseq: planned.seq.rl_keyseq.clone(),
+                    handler,
+                },
+            );
+        }
+    }
+
+    reg.runtime_warnings = runtime_warnings;
+    reg.applied_plan = Some(plan);
+}
+
+pub(super) unsafe fn invoke_saved_fallback(
+    sym: &Symbols,
+    count: c_int,
+    key: c_int,
+    default_fallback: Option<RlCommandFn>,
+    primary_prompt: bool,
+) -> c_int {
+    enum FallbackAction {
+        Call(RlCommandFn, bool),
+        Macro(CString),
+        Noop,
+    }
+
+    let action = if let Some((map, raw_bytes)) = sym.executing_key_context() {
+        let st = lock_state();
+        let tab_claimed = raw_bytes == b"\t"
+            && st
+                .bindings
+                .applied_plan
+                .as_ref()
+                .is_some_and(|p| p.tab_claimed_by_user);
+        if primary_prompt && tab_claimed {
+            FallbackAction::Call(sym.rl_complete, true)
+        } else {
+            match st.bindings.saved.get(&(map, raw_bytes)).cloned() {
+                Some(SavedBinding::Func(f)) => {
+                    if primary_prompt && sym.is_self_insert(f) {
+                        FallbackAction::Noop
+                    } else {
+                        let is_complete = std::ptr::fn_addr_eq(f, sym.rl_complete);
+                        FallbackAction::Call(f, is_complete)
+                    }
+                }
+                Some(SavedBinding::Macro(m)) => FallbackAction::Macro(m),
+                Some(SavedBinding::Unbound) | None => FallbackAction::Noop,
+            }
+        }
+    } else {
+        match default_fallback {
+            Some(f) => FallbackAction::Call(f, std::ptr::fn_addr_eq(f, sym.rl_complete)),
+            None => FallbackAction::Noop,
+        }
+    };
+
+    match action {
+        FallbackAction::Call(f, reset_complete) => {
+            if reset_complete {
+                sym.reset_last_func();
+            }
+            unsafe { f(count, key) }
+        }
+        FallbackAction::Macro(m) => {
+            sym.push_macro(&m);
+            0
+        }
+        FallbackAction::Noop => 0,
+    }
+}
+
+pub(super) unsafe extern "C" fn on_accept_suggestion(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
@@ -35,27 +255,14 @@ pub(super) unsafe extern "C" fn on_forward_or_accept(count: c_int, key: c_int) -
         if try_accept_ghost(sym, false) {
             0
         } else {
-            (sym.rl_forward_char)(count, key)
+            let primary = is_attached() && sym.is_primary_prompt();
+            invoke_saved_fallback(sym, count, key, Some(sym.rl_forward_char), primary)
         }
     }))
     .unwrap_or(0)
 }
 
-pub(super) unsafe extern "C" fn on_end_or_accept(count: c_int, key: c_int) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| unsafe {
-        let Some(sym) = symbols() else {
-            return 0;
-        };
-        if try_accept_ghost(sym, false) {
-            0
-        } else {
-            (sym.rl_end_of_line)(count, key)
-        }
-    }))
-    .unwrap_or(0)
-}
-
-pub(super) unsafe extern "C" fn on_forward_word_or_accept(count: c_int, key: c_int) -> c_int {
+pub(super) unsafe extern "C" fn on_accept_word(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
@@ -63,7 +270,8 @@ pub(super) unsafe extern "C" fn on_forward_word_or_accept(count: c_int, key: c_i
         if try_accept_ghost(sym, true) {
             0
         } else {
-            (sym.rl_forward_word)(count, key)
+            let primary = is_attached() && sym.is_primary_prompt();
+            invoke_saved_fallback(sym, count, key, Some(sym.rl_forward_word), primary)
         }
     }))
     .unwrap_or(0)
@@ -128,21 +336,31 @@ fn try_accept_ghost(sym: &Symbols, word_only: bool) -> bool {
     true
 }
 
-pub(super) unsafe extern "C" fn on_fuzzy_next(_count: c_int, _key: c_int) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if is_attached() && symbols().is_some_and(Symbols::is_primary_prompt) {
-            cycle_fuzzy(1);
+pub(super) unsafe extern "C" fn on_fuzzy_next(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.fuzzy_suggest {
+            return invoke_saved_fallback(sym, count, key, None, primary);
         }
+        cycle_fuzzy(1);
         0
     }))
     .unwrap_or(0)
 }
 
-pub(super) unsafe extern "C" fn on_fuzzy_prev(_count: c_int, _key: c_int) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if is_attached() && symbols().is_some_and(Symbols::is_primary_prompt) {
-            cycle_fuzzy(-1);
+pub(super) unsafe extern "C" fn on_fuzzy_prev(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let Some(sym) = symbols() else {
+            return 0;
+        };
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.fuzzy_suggest {
+            return invoke_saved_fallback(sym, count, key, None, primary);
         }
+        cycle_fuzzy(-1);
         0
     }))
     .unwrap_or(0)
@@ -172,17 +390,18 @@ pub(super) unsafe extern "C" fn on_history_up(count: c_int, key: c_int) -> c_int
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !is_attached()
-            || !sym.is_primary_prompt()
-            || !current_effective_config().features.history_search
-        {
-            return (sym.rl_get_previous_history)(count, key);
-        }
-        if !is_attached() || !sym.is_primary_prompt() {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.history_search {
+            return invoke_saved_fallback(
+                sym,
+                count,
+                key,
+                Some(sym.rl_get_previous_history),
+                primary,
+            );
         }
         let Some((line, _)) = sym.current_buffer() else {
-            return (sym.rl_get_previous_history)(count, key);
+            return invoke_saved_fallback(sym, count, key, Some(sym.rl_get_previous_history), true);
         };
         let replacement = {
             let mut st = lock_state();
@@ -219,39 +438,32 @@ pub(super) unsafe extern "C" fn on_history_down(count: c_int, key: c_int) -> c_i
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !is_attached()
-            || !sym.is_primary_prompt()
-            || !current_effective_config().features.history_search
-        {
-            return (sym.rl_get_next_history)(count, key);
-        }
-        if !is_attached() || !sym.is_primary_prompt() {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.history_search {
+            return invoke_saved_fallback(sym, count, key, Some(sym.rl_get_next_history), primary);
         }
         let Some((line, _)) = sym.current_buffer() else {
-            return (sym.rl_get_next_history)(count, key);
+            return invoke_saved_fallback(sym, count, key, Some(sym.rl_get_next_history), true);
         };
         let replacement = lock_state().prefix_search.step_down(&line);
         if let Some(new_line) = replacement {
             sym.replace_line_to_end(&new_line);
             0
         } else {
-            (sym.rl_get_next_history)(count, key)
+            invoke_saved_fallback(sym, count, key, Some(sym.rl_get_next_history), true)
         }
     }))
     .unwrap_or(0)
 }
 
-pub(super) unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_int {
+pub(super) unsafe extern "C" fn on_toggle_sudo(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !is_attached()
-            || !sym.is_primary_prompt()
-            || !current_effective_config().features.sudo_toggle
-        {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.sudo_toggle {
+            return invoke_saved_fallback(sym, count, key, None, primary);
         }
         let Some((line, point)) = sym.current_buffer() else {
             return 0;
@@ -266,13 +478,14 @@ pub(super) unsafe extern "C" fn on_toggle_sudo(_count: c_int, _key: c_int) -> c_
     .unwrap_or(0)
 }
 
-pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+pub(super) unsafe extern "C" fn on_expand_line(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !is_attached() || !sym.is_primary_prompt() {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary {
+            return invoke_saved_fallback(sym, count, key, None, false);
         }
         let Some((line, _)) = sym.current_buffer() else {
             return 0;
@@ -294,16 +507,14 @@ pub(super) unsafe extern "C" fn on_expand_line(_count: c_int, _key: c_int) -> c_
     .unwrap_or(0)
 }
 
-pub(super) unsafe extern "C" fn on_typo_fix(_count: c_int, _key: c_int) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+pub(super) unsafe extern "C" fn on_typo_fix(count: c_int, key: c_int) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
-        if !is_attached()
-            || !sym.is_primary_prompt()
-            || !current_effective_config().features.typo_fix
-        {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !current_effective_config().features.typo_fix {
+            return invoke_saved_fallback(sym, count, key, None, primary);
         }
         let Some((line, _)) = sym.current_buffer() else {
             return 0;
@@ -386,6 +597,7 @@ pub(super) unsafe extern "C" fn on_accept_line(count: c_int, key: c_int) -> c_in
             st.empty_prompt_prediction = None;
             st.post_fail_typo_fix = None;
             st.synced_this_prompt = false;
+            st.config_checked_at = None;
             st.last_expanded_prefix.take()
         };
         if prev_expanded_prefix

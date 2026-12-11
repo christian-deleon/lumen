@@ -10,6 +10,7 @@ pub mod fs_util;
 pub mod fuzzy;
 pub mod highlight;
 pub mod history;
+pub mod keybindings;
 pub mod path_cache;
 pub mod picker;
 pub mod render;

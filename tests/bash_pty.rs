@@ -2186,3 +2186,268 @@ fn ctrl_r_demotes_failing_typos_and_honors_toggle_and_fallback() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn configurable_keybindings_remap_disable_auto_reload_warn_and_restore_cleanly() {
+    let Some(bash) = find_modern_bash() else {
+        eprintln!("skipping PTY test: bash 5+ not found");
+        return;
+    };
+    let lib = shared_lib_path();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(tmp.path().join("unique_tab_file_xyz.txt"), "hi\n").expect("seed completion file");
+
+    fs::write(
+        &cfg_path,
+        "[alias_expand]\n\
+         enabled = false\n\
+         [keybindings]\n\
+         toggle_sudo = \"Alt+G\"\n\
+         typo_fix = \"Alt+T\"\n\
+         history_picker = \"none\"\n",
+    )
+    .expect("write initial config");
+
+    let rc = tmp.path().join("bashrc_kb");
+    fs::write(
+        &rc,
+        format!(
+            "cd '{}'\n\
+             export LUMOS_STATE_DIR='{}'\n\
+             export LUMOS_CONFIG='{}'\n\
+             export HISTFILE='{}'\n\
+             export PS1='KB> '\n\
+             bind '\"\\eg\": \"_PRE_LUMOS_MACRO\"'\n\
+             bind '\"\\C-i\": menu-complete'\n\
+             enable -f '{}' lumos\n\
+             lumos init\n",
+            tmp.path().display(),
+            state_dir.display(),
+            cfg_path.display(),
+            tmp.path().join("bash_history").display(),
+            lib.display()
+        ),
+    )
+    .expect("write rc");
+
+    let (mut master, mut child) = spawn_pty_bash(&bash, &rc, tmp.path());
+    let mut t = String::new();
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 1. `toggle_sudo = "Alt+G"`: default Alt+S must not insert sudo, while Alt+G toggles sudo.
+    t.clear();
+    master
+        .write_all(b"echo remapped_ok\x1bs\r")
+        .expect("Alt+S should not toggle sudo when remapped");
+    expect_out(&mut master, &mut t, "remapped_ok\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"echo sudo_via_alt_g\x1bg\x01printf 'LINE=%s\\n' '\x05'\r")
+        .expect("Alt+G toggles sudo");
+    expect_out(&mut master, &mut t, "LINE=sudo echo sudo_via_alt_g\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 2. `typo_fix = "Alt+T"` prints dynamic `(Alt+T)` hint and accepts via Alt+T.
+    t.clear();
+    master
+        .write_all(b"ecoh dynamic_hint_ok\r")
+        .expect("run typo");
+    expect_out(&mut master, &mut t, "did you mean: echo dynamic_hint_ok");
+    expect_out(&mut master, &mut t, "(Alt+T)");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"\x1bt\r")
+        .expect("Alt+T accepts post-fail typo fix");
+    expect_out(&mut master, &mut t, "dynamic_hint_ok\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 3. `history_picker = "none"` leaves Ctrl+R bound to stock Readline reverse-search-history.
+    t.clear();
+    master
+        .write_all(b"bind -q reverse-search-history\r")
+        .expect("query reverse-search-history");
+    expect_out(
+        &mut master,
+        &mut t,
+        "reverse-search-history can be invoked via \"\\C-r\"",
+    );
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 4. Auto-reload on `config.toml` save (without running `lumos reload`):
+    //    - restores Alt+G back to `_PRE_LUMOS_MACRO`
+    //    - binds multi-key chord `"Ctrl+X s"` to `toggle_sudo`
+    //    - omits parenthetical hint when `typo_fix = "none"`
+    //    - binds `accept_suggestion = "Tab"` (accepts ghost at EOL, falls back to completion otherwise)
+    t.clear();
+    master
+        .write_all(b"echo tab_ghost_target_line\r")
+        .expect("seed history for tab ghost");
+    expect_out(&mut master, &mut t, "tab_ghost_target_line\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    fs::write(
+        &cfg_path,
+        "[alias_expand]\n\
+         enabled = false\n\
+         [keybindings]\n\
+         toggle_sudo = \"Ctrl+X s\"\n\
+         typo_fix = \"none\"\n\
+         accept_suggestion = \"Tab\"\n",
+    )
+    .expect("update config for auto-reload");
+
+    t.clear();
+    master
+        .write_all(b"echo AUTO_TRIGGER\r")
+        .expect("trigger prompt boundary for auto-reload");
+    expect_out(&mut master, &mut t, "AUTO_TRIGGER\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // Alt+G restored its pre-Lumos macro!
+    t.clear();
+    master
+        .write_all(b"echo macro\x1bg\r")
+        .expect("Alt+G invokes restored pre-Lumos macro");
+    expect_out(&mut master, &mut t, "macro_PRE_LUMOS_MACRO\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // Multi-key chord `Ctrl+X s` toggles sudo!
+    t.clear();
+    master
+        .write_all(b"echo chord_ok\x18s\x01printf 'CHORD=%s\\n' '\x05'\r")
+        .expect("Ctrl+X s toggles sudo");
+    expect_out(&mut master, &mut t, "CHORD=sudo echo chord_ok\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // `typo_fix = "none"` omits `(Alt+` shortcut label in hint.
+    t.clear();
+    master
+        .write_all(b"ecoh no_key_hint\r")
+        .expect("typo with disabled key");
+    expect_out(&mut master, &mut t, "did you mean: echo no_key_hint");
+    expect_out(&mut master, &mut t, "KB> ");
+    assert!(
+        !t.contains("(Alt+"),
+        "disabled typo_fix should omit shortcut parenthetical: {t:?}"
+    );
+
+    // `accept_suggestion = "Tab"` accepts ghost at EOL...
+    t.clear();
+    master.write_all(b"echo tab_ghost_t").expect("type prefix");
+    expect_out(&mut master, &mut t, "arget_line");
+    t.clear();
+    master.write_all(b"\t\r").expect("Tab accepts ghost");
+    expect_out(&mut master, &mut t, "tab_ghost_target_line\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // ...and falls back to Readline completion when no ghost is active!
+    t.clear();
+    master
+        .write_all(b"echo unique_tab_file_\t\r")
+        .expect("Tab completes filename when no ghost");
+    expect_out(&mut master, &mut t, "unique_tab_file_xyz.txt\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 5. Manual `bind` run after `lumos init` is preserved across `lumos reload`, and valid reload is silent.
+    t.clear();
+    master
+        .write_all(b"bind '\"\\C-xs\": \"_MANUAL_AFTER\"'\r")
+        .expect("manual bind over Ctrl+X s");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    fs::write(
+        &cfg_path,
+        "[alias_expand]\n\
+         enabled = false\n\
+         [keybindings]\n\
+         toggle_sudo = \"Alt+S\"\n",
+    )
+    .expect("write valid Alt+S config");
+
+    t.clear();
+    master
+        .write_all(b"lumos reload 2>reload_err.txt && printf 'ERR_LEN=%s\\n' \"$(wc -c < reload_err.txt | tr -d ' ')\"\r")
+        .expect("silent valid reload");
+    expect_out(&mut master, &mut t, "ERR_LEN=0");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"echo keep\x18s\r")
+        .expect("manual bind preserved");
+    expect_out(&mut master, &mut t, "keep_MANUAL_AFTER\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 6. Invalid key spec + explicit-over-default collision emit warnings on `lumos reload` and `lumos doctor`,
+    //    and explicit `toggle_sudo = "Alt+E"` wins over default `expand_line`.
+    fs::write(
+        &cfg_path,
+        "[keybindings]\n\
+         toggle_sudo = \"Alt+E\"\n\
+         fuzzy_next = \"Alt+Bogus\"\n",
+    )
+    .expect("write conflicting/invalid config");
+
+    t.clear();
+    master
+        .write_all(b"lumos reload\r")
+        .expect("reload with warnings");
+    expect_out(&mut master, &mut t, "toggle_sudo");
+    expect_out(&mut master, &mut t, "expand_line");
+    expect_out(&mut master, &mut t, "Alt+Bogus");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"lumos doctor\r")
+        .expect("doctor surfaces keybinding warnings");
+    expect_out(&mut master, &mut t, "keybindings_warning:");
+    expect_out(&mut master, &mut t, "Alt+Bogus");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"echo explicit_wins\x1be\x01printf 'WIN=%s\\n' '\x05'\r")
+        .expect("Alt+E runs toggle_sudo");
+    expect_out(&mut master, &mut t, "WIN=sudo echo explicit_wins\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    // 7. In `set -o vi` insert mode, pressing Ctrl+F with no ghost must not insert a literal ^F byte,
+    //    and `enable -d lumos` restores pre-Lumos bindings (including menu-complete on Tab).
+    fs::write(&cfg_path, "").expect("reset config to defaults");
+    t.clear();
+    master
+        .write_all(b"lumos reload && set -o vi\r")
+        .expect("reload defaults + set -o vi");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"printf 'VIF=[%s]\\n' \"zz_no_ghost_here\x06\"\r")
+        .expect("Ctrl+F in vi-insert without ghost");
+    expect_out(&mut master, &mut t, "VIF=[zz_no_ghost_here]\r\n");
+    expect_out(&mut master, &mut t, "KB> ");
+
+    t.clear();
+    master
+        .write_all(b"set -o emacs && enable -d lumos && bind -q menu-complete\r")
+        .expect("unload lumos and check restored Tab binding");
+    expect_out(
+        &mut master,
+        &mut t,
+        "menu-complete can be invoked via \"\\C-i\"",
+    );
+    expect_out(&mut master, &mut t, "KB> ");
+
+    let _ = master.write_all(b"exit\r");
+    drop(master);
+    let _ = child.kill();
+    let _ = child.wait();
+}

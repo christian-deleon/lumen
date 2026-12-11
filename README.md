@@ -31,6 +31,8 @@ Lumos is a native Bash 5+ line-editor plugin (`enable -f`) written in Rust—fas
 | `Alt+X`                      | Apply suggested typo fix (on the current line, or insert the last failed command's fix on an empty prompt)                              |
 | `Enter`                      | Expand and execute                                                                                                                      |
 
+All shortcuts above (except `Enter`) can be remapped to custom keys, multi-key chords (such as `"Ctrl+X s"`), or `"none"` to keep stock Readline bindings under `[keybindings]` in `~/.config/lumos/config.toml` (auto-reloaded on save; see [docs/configuration.md](docs/configuration.md#keybindings)).
+
 ### `Ctrl+R` query filters & operators
 
 Combine structured execution filters and `fzf`-style match operators in the `Ctrl+R` query bar (e.g., `cwd:~/src exit:0 after:2026-01-01 duration:>5s ^cargo !clippy`):
@@ -105,7 +107,7 @@ just install-local
 
 ```bash
 lumos init                    # Attach Readline hooks and keybindings (idempotent)
-lumos reload                  # Reload config.toml and active theme immediately
+lumos reload                  # Reload config.toml, keybindings, and active theme immediately
 lumos status                  # Print version, config path, and active feature state
 lumos doctor                  # Print Bash/Readline/TERM/theme/hook diagnostics
 lumos config <default|diff|sync>  # Inspect defaults, see unset options, or sync commented keys

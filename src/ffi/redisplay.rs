@@ -21,10 +21,11 @@ use crate::suggest::{
 };
 use crate::typo::{TypoContext, suggest_typo_fix};
 
+use super::keys::sync_readline_bindings;
 use super::state::{
     LiveEnv, RuntimeState, effective_config, ensure_history_lines_cache, is_attached, lock_state,
     maybe_trigger_background_probe, refresh_aliases_map, refresh_caches, refresh_effective_config,
-    sync_hot_cache_from_db, sync_scoped_suggest_cache, try_lock_state,
+    reload_config, sync_hot_cache_from_db, sync_scoped_suggest_cache, try_lock_state,
 };
 use super::symbols::{
     RL_STATE_ISEARCH, RL_STATE_MOREINPUT, RL_STATE_NSEARCH, RL_STATE_NUMERICARG, RL_STATE_READSTR,
@@ -178,7 +179,11 @@ unsafe fn maybe_finalize_before_prompt(sym: &Symbols, outstream: *mut libc::FILE
         return;
     }
     let cwd = std::env::current_dir().ok();
+    reload_config(&mut st, false);
     let cfg = refresh_effective_config(&mut st);
+    if st.attached {
+        sync_readline_bindings(sym, &mut st, &cfg, false);
+    }
     let Some(finalized) = finalize_previous_command(sym, &mut st, &cfg) else {
         return;
     };
@@ -218,7 +223,8 @@ unsafe fn maybe_finalize_before_prompt(sym: &Symbols, outstream: *mut libc::FILE
         .filter(|s| !has_terminal_control_chars(s));
 
         if let Some(ref fixed) = fix {
-            unsafe { print_typo_hint(outstream, fixed, cfg.colors.ghost.as_deref()) };
+            let key_label = st_ref.bindings.typo_fix_label();
+            unsafe { print_typo_hint(outstream, fixed, key_label, cfg.colors.ghost.as_deref()) };
         }
         st.post_fail_typo_fix = fix;
     } else {
@@ -236,7 +242,12 @@ unsafe fn maybe_finalize_before_prompt(sym: &Symbols, outstream: *mut libc::FILE
     }
 }
 
-unsafe fn print_typo_hint(outstream: *mut libc::FILE, fixed_cmd: &str, muted_sgr: Option<&str>) {
+unsafe fn print_typo_hint(
+    outstream: *mut libc::FILE,
+    fixed_cmd: &str,
+    key_label: Option<&str>,
+    muted_sgr: Option<&str>,
+) {
     if outstream.is_null() {
         return;
     }
@@ -246,11 +257,13 @@ unsafe fn print_typo_hint(outstream: *mut libc::FILE, fixed_cmd: &str, muted_sgr
         "💡 did you mean:"
     };
     let safe_cmd = sanitize_for_terminal(fixed_cmd);
+    let key_suffix =
+        key_label.map_or_else(String::new, |k| format!("  ({})", sanitize_for_terminal(k)));
     let msg = if no_color_enabled() {
-        format!("{prefix} {safe_cmd}  (Alt+X)\r\n")
+        format!("{prefix} {safe_cmd}{key_suffix}\r\n")
     } else {
         let sgr = muted_sgr.unwrap_or("38;5;242");
-        format!("\x1b[{sgr}m{prefix} {safe_cmd}  (Alt+X)\x1b[0m\r\n")
+        format!("\x1b[{sgr}m{prefix} {safe_cmd}{key_suffix}\x1b[0m\r\n")
     };
     unsafe {
         let _ = libc::fwrite(msg.as_ptr().cast(), 1, msg.len(), outstream);

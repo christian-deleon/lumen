@@ -28,6 +28,7 @@ use super::help_probe::{
     is_windows_interop_binary, resolve_path_binary, stream_and_cache_tree,
     tree_entry_to_picker_item,
 };
+use super::keys::invoke_saved_fallback;
 use super::state::{
     LiveEnv, RuntimeState, current_effective_config, is_attached, lock_state, refresh_caches,
     refresh_catalog_cache, sync_hot_cache_from_db,
@@ -41,11 +42,9 @@ pub(super) unsafe extern "C" fn on_history_picker(count: c_int, key: c_int) -> c
             return 0;
         };
         let cfg = current_effective_config();
-        if !is_attached() || !sym.is_primary_prompt() || !cfg.features.history_picker {
-            if let Some(fallback) = sym.rl_reverse_search_history {
-                return fallback(count, key);
-            }
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !cfg.features.history_picker {
+            return invoke_saved_fallback(sym, count, key, sym.rl_reverse_search_history, primary);
         }
 
         let initial_query = sym.current_buffer().map(|(l, _)| l).unwrap_or_default();
@@ -483,14 +482,15 @@ fn delete_history_everywhere(sym: &Symbols, target_cmd: &str) {
     }
 }
 
-pub(super) unsafe extern "C" fn on_subcommand_tree(_count: c_int, _key: c_int) -> c_int {
+pub(super) unsafe extern "C" fn on_subcommand_tree(count: c_int, key: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some(sym) = symbols() else {
             return 0;
         };
         let cfg = current_effective_config();
-        if !is_attached() || !sym.is_primary_prompt() || !cfg.features.subcommand_tree {
-            return 0;
+        let primary = is_attached() && sym.is_primary_prompt();
+        if !primary || !cfg.features.subcommand_tree {
+            return invoke_saved_fallback(sym, count, key, None, primary);
         }
         let Some((line, _)) = sym.current_buffer() else {
             return 0;
